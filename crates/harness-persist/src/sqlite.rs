@@ -1,0 +1,495 @@
+//! SQLite (WAL) event store — the primary session backend (§5.4, §15, §17.1).
+//!
+//! Two properties drive the design:
+//!
+//!   * **One transaction per append.** `BEGIN IMMEDIATE` is taken before the
+//!     next `seq` is read, so seq allocation and the write of the event (plus
+//!     the `session_meta.last_flush_seq` watermark) commit atomically. Two
+//!     concurrent turns cannot observe the same seq or leave a gap, and the
+//!     log needs no application-level counter (§17.1).
+//!   * **Crash consistency is SQLite's job.** WAL makes a half-written commit
+//!     unobservable, which replaces M1's length-prefix/CRC torn-tail repair as
+//!     the recovery mechanism; the frame codec survives only in the JSONL
+//!     export / import path (`crate::jsonl`).
+//!
+//! The projection cache lives in its own table and is written only by
+//! `harness-core`'s derivation logic, so a stale row can never disagree with
+//! the log — `Session::derive_history` re-checks the watermark on every read.
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
+};
+use sqlx::Row;
+
+use harness_core::chat::ChatMessage;
+use harness_core::error::{CoreError, Result};
+use harness_core::event::payload::EventPayload;
+use harness_core::event::{frame, EventBuilder, SessionEvent};
+use harness_core::ids::{EventId, ScopeId, SessionId};
+use harness_core::persist::{
+    find_dangling_turns, now_ms, Projection, RecoveryReport, SessionMeta, SessionPersistence,
+    SessionStatus,
+};
+
+use crate::schema::{db_err, migrate};
+
+/// How to open a store.
+#[derive(Debug, Clone)]
+pub struct SqliteOptions {
+    pub path: PathBuf,
+    /// Pool size; every writer serializes on `BEGIN IMMEDIATE` anyway, so a
+    /// handful of readers is all the headroom worth paying for.
+    pub max_connections: u32,
+}
+
+impl SqliteOptions {
+    /// Open (creating if needed) a database at `path`.
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+            max_connections: 8,
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            path: PathBuf::from(":memory:"),
+            max_connections: 1,
+        }
+    }
+
+    pub fn with_max_connections(mut self, n: u32) -> Self {
+        self.max_connections = n.max(1);
+        self
+    }
+
+    fn connect(&self) -> SqliteConnectOptions {
+        let mut opts = SqliteConnectOptions::new()
+            .create_if_missing(true)
+            // §5.4 / §20: WAL keeps readers non-blocking while a turn writes.
+            .journal_mode(if self.path.as_path() == Path::new(":memory:") {
+                SqliteJournalMode::Memory
+            } else {
+                SqliteJournalMode::Wal
+            })
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        if self.path.as_path() == Path::new(":memory:") {
+            opts = opts.in_memory(true);
+        } else {
+            opts = opts.filename(&self.path);
+        }
+        opts
+    }
+}
+
+/// `SessionPersistence` on SQLite.
+pub struct SqlitePersistence {
+    pool: SqlitePool,
+    location: String,
+}
+
+impl SqlitePersistence {
+    /// Open the database and bring the schema up to date.
+    pub async fn connect(opts: SqliteOptions) -> Result<Self> {
+        if let Some(parent) = opts.path.parent() {
+            if !parent.as_os_str().is_empty() && opts.path != Path::new(":memory:") {
+                std::fs::create_dir_all(parent).map_err(CoreError::Io)?;
+            }
+        }
+        let pool = SqlitePoolOptions::new()
+            .max_connections(opts.max_connections)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(opts.connect())
+            .await
+            .map_err(db_err)?;
+        migrate(&pool).await?;
+        let location = if opts.path.as_path() == Path::new(":memory:") {
+            "sqlite:memory".to_string()
+        } else {
+            format!("sqlite:{}", opts.path.display())
+        };
+        Ok(Self { pool, location })
+    }
+
+    /// Convenience for the common `SqlitePersistence::connect(SqliteOptions::new(p))`.
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::connect(SqliteOptions::new(path)).await
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    async fn insert_event(&self, conn: &mut SqliteConnection, ev: &SessionEvent) -> Result<()> {
+        let (kind, data) = split_payload(&ev.payload)?;
+        sqlx::query(
+            "INSERT INTO events(session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(ev.session_id.to_string())
+        .bind(ev.seq as i64)
+        .bind(ev.ts)
+        .bind(kind)
+        .bind(data)
+        .bind(ev.branch.as_str())
+        .bind(ev.parent_event_id.map(|id| id.to_string()))
+        .bind(ev.task_id.map(|id| id.to_string()))
+        .bind(ev.scope.as_str())
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+/// Column values back to an envelope. `branch` is written as `main` by every
+/// append path in M2, so rebuilding through `EventBuilder` loses nothing.
+fn rows_to_events(rows: &[sqlx::sqlite::SqliteRow]) -> Result<Vec<SessionEvent>> {
+    rows.iter().map(event_from_row).collect()
+}
+
+/// `{"kind": ..., "data": ...}` is how the tagged payload union serializes
+/// (§17.1); the two columns keep it queryable without re-parsing JSON.
+fn split_payload(payload: &EventPayload) -> Result<(String, String)> {
+    let v = serde_json::to_value(payload).map_err(|e| CoreError::Persistence(e.to_string()))?;
+    let kind = v
+        .get("kind")
+        .and_then(|k| k.as_str())
+        .ok_or_else(|| CoreError::Persistence("payload missing kind tag".into()))?
+        .to_string();
+    let data = v
+        .get("data")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    Ok((
+        kind,
+        serde_json::to_string(&data).unwrap_or_else(|_| "{}".into()),
+    ))
+}
+
+fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionEvent> {
+    let seq: i64 = row.try_get("seq").map_err(db_err)?;
+    let ts: i64 = row.try_get("ts").map_err(db_err)?;
+    let session_id: String = row.try_get("session_id").map_err(db_err)?;
+    let session_id = session_id
+        .parse::<SessionId>()
+        .map_err(|e| CoreError::Persistence(format!("bad session id: {e}")))?;
+    let scope: String = row.try_get("scope").map_err(db_err)?;
+    let kind: String = row.try_get("kind").map_err(db_err)?;
+    let data: String = row.try_get("payload").map_err(db_err)?;
+    let parent: Option<String> = row.try_get("parent_event_id").map_err(db_err)?;
+    let task: Option<String> = row.try_get("task_id").map_err(db_err)?;
+    let payload: EventPayload = serde_json::from_value(serde_json::json!({"kind": kind, "data": serde_json::from_str::<serde_json::Value>(&data).unwrap_or(serde_json::Value::Null)}))
+        .map_err(|e| CoreError::Persistence(format!("bad payload for seq {seq}: {e}")))?;
+    let mut builder = EventBuilder::new(seq as u64, ts, session_id).scope(ScopeId::new(scope));
+    if let Some(p) = parent {
+        builder = builder.parent(
+            EventId::from_str(&p)
+                .map_err(|e| CoreError::Persistence(format!("bad parent_event_id: {e}")))?,
+        );
+    }
+    if let Some(t) = task {
+        builder = builder.task(
+            t.parse()
+                .map_err(|e| CoreError::Persistence(format!("bad task_id: {e}")))?,
+        );
+    }
+    Ok(builder.build(payload))
+}
+
+#[async_trait]
+impl SessionPersistence for SqlitePersistence {
+    async fn ensure_session(&self, session: SessionId, scope: ScopeId) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO session_meta(session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens)
+             VALUES (?, ?, ?, 0, 'idle', 0, 0)
+             ON CONFLICT(session_id) DO NOTHING",
+        )
+        .bind(session.to_string())
+        .bind(scope.as_str())
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn append(
+        &self,
+        session: SessionId,
+        scope: &ScopeId,
+        payload: EventPayload,
+        parent: Option<EventId>,
+    ) -> Result<SessionEvent> {
+        // `BEGIN IMMEDIATE` reserves the write lock up front: reading MAX(seq)
+        // and inserting then happen with no chance of another writer slipping a
+        // row in between (§17.1 dense, unique seq).
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+
+        let current: i64 =
+            sqlx::query("SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?")
+                .bind(session.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .try_get::<i64, _>("seq")
+                .map_err(db_err)?;
+        let seq = current as u64 + 1;
+
+        let mut builder = EventBuilder::new(seq, now_ms(), session).scope(scope.clone());
+        if let Some(p) = parent {
+            builder = builder.parent(p);
+        }
+        let ev = builder.build(payload);
+        self.insert_event(&mut tx, &ev).await?;
+
+        // Registration and watermark advance in the same transaction.
+        sqlx::query(
+            "INSERT INTO session_meta(session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens)
+             VALUES (?, ?, ?, ?, 'idle', 0, 0)
+             ON CONFLICT(session_id) DO UPDATE SET last_flush_seq = excluded.last_flush_seq",
+        )
+        .bind(session.to_string())
+        .bind(scope.as_str())
+        .bind(now_ms())
+        .bind(seq as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        Ok(ev)
+    }
+
+    async fn read(
+        &self,
+        session: SessionId,
+        after_seq: u64,
+        limit: Option<u64>,
+    ) -> Result<Vec<SessionEvent>> {
+        let sql = match limit {
+            Some(_) => {
+                "SELECT session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope
+                 FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?"
+            }
+            None => {
+                "SELECT session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope
+                 FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC"
+            }
+        };
+        let mut query = sqlx::query(sql)
+            .bind(session.to_string())
+            .bind(after_seq as i64);
+        if let Some(n) = limit {
+            query = query.bind(n as i64);
+        }
+        let rows = query.fetch_all(&self.pool).await.map_err(db_err)?;
+        rows_to_events(&rows)
+    }
+
+    async fn latest_seq(&self, session: SessionId) -> Result<u64> {
+        let v: i64 =
+            sqlx::query("SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?")
+                .bind(session.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)?
+                .try_get::<i64, _>("seq")
+                .map_err(db_err)?;
+        Ok(v as u64)
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
+        let rows = sqlx::query(
+            "SELECT session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens
+             FROM session_meta ORDER BY created_at ASC, session_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(meta_from_row).collect()
+    }
+
+    async fn meta(&self, session: SessionId) -> Result<Option<SessionMeta>> {
+        let row = sqlx::query(
+            "SELECT session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens
+             FROM session_meta WHERE session_id = ?",
+        )
+        .bind(session.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        match row {
+            Some(r) => meta_from_row(&r).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn set_status(&self, session: SessionId, status: SessionStatus) -> Result<()> {
+        let n = sqlx::query("UPDATE session_meta SET status = ? WHERE session_id = ?")
+            .bind(status.as_str())
+            .bind(session.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+        if n == 0 {
+            return Err(CoreError::SessionNotFound(session.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn record_usage(&self, session: SessionId, input: u64, output: u64) -> Result<()> {
+        let n = sqlx::query(
+            "UPDATE session_meta SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?
+             WHERE session_id = ?",
+        )
+        .bind(input as i64)
+        .bind(output as i64)
+        .bind(session.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if n == 0 {
+            return Err(CoreError::SessionNotFound(session.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn projection(&self, session: SessionId) -> Result<Option<Projection>> {
+        let row = sqlx::query(
+            "SELECT up_to_seq, messages, token_count, context_hash FROM session_projection WHERE session_id = ?",
+        )
+        .bind(session.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else { return Ok(None) };
+        let up_to_seq: i64 = row.try_get("up_to_seq").map_err(db_err)?;
+        let messages: String = row.try_get("messages").map_err(db_err)?;
+        let token_count: i64 = row.try_get("token_count").map_err(db_err)?;
+        let context_hash: String = row.try_get("context_hash").map_err(db_err)?;
+        let messages: Vec<ChatMessage> = serde_json::from_str(&messages)
+            .map_err(|e| CoreError::Persistence(format!("bad projection cache: {e}")))?;
+        Ok(Some(Projection {
+            up_to_seq: up_to_seq as u64,
+            messages,
+            token_count: token_count as u32,
+            context_hash,
+        }))
+    }
+
+    async fn save_projection(&self, session: SessionId, projection: &Projection) -> Result<()> {
+        let messages = serde_json::to_string(&projection.messages)
+            .map_err(|e| CoreError::Persistence(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO session_projection(session_id, up_to_seq, messages, token_count, context_hash, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(session_id) DO UPDATE SET
+               up_to_seq = excluded.up_to_seq,
+               messages = excluded.messages,
+               token_count = excluded.token_count,
+               context_hash = excluded.context_hash,
+               updated_at = excluded.updated_at",
+        )
+        .bind(session.to_string())
+        .bind(projection.up_to_seq as i64)
+        .bind(messages)
+        .bind(projection.token_count as i64)
+        .bind(&projection.context_hash)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// §15.2 steps 1-2-4.
+    async fn recover(&self) -> Result<RecoveryReport> {
+        let mut report = RecoveryReport::default();
+        for meta in self.list_sessions().await? {
+            let session = meta.session_id;
+            // Step 1: anything past the committed watermark is a write that
+            // never made it into a commit; drop it before reasoning about turns.
+            let truncated = sqlx::query("DELETE FROM events WHERE session_id = ? AND seq > ?")
+                .bind(session.to_string())
+                .bind(meta.last_flush_seq as i64)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+            report.truncated_events += truncated;
+
+            // Step 4: close turns that were still open when the process died.
+            let events = self.read(session, 0, None).await?;
+            let repairs = find_dangling_turns(&events);
+            if repairs.is_empty() {
+                continue;
+            }
+            report.interrupted_turns += 1;
+            for repair in repairs {
+                let payload = repair.payload.clone();
+                // Re-append so seq / ts are assigned by the store, not trusted
+                // from the in-memory computation.
+                self.append(session, &repair.scope, payload, repair.parent_event_id)
+                    .await?;
+            }
+            self.set_status(session, SessionStatus::Interrupted).await?;
+        }
+        // Step 2: the projection cache is only trustworthy against an intact
+        // log, so every cached view is dropped and rebuilt on next read.
+        sqlx::query("DELETE FROM session_projection")
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(report)
+    }
+
+    async fn export_jsonl(&self, session: SessionId) -> Result<Vec<u8>> {
+        let events = self.read(session, 0, None).await?;
+        let mut buf = Vec::new();
+        for ev in &events {
+            buf.extend(frame::encode_line(ev).map_err(CoreError::Frame)?);
+        }
+        Ok(buf)
+    }
+
+    fn location(&self) -> String {
+        self.location.clone()
+    }
+}
+
+fn meta_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionMeta> {
+    let session_id: String = row.try_get("session_id").map_err(db_err)?;
+    let session_id = session_id
+        .parse::<SessionId>()
+        .map_err(|e| CoreError::Persistence(format!("bad session id: {e}")))?;
+    let scope: String = row.try_get("scope").map_err(db_err)?;
+    let created_at: i64 = row.try_get("created_at").map_err(db_err)?;
+    let last_flush_seq: i64 = row.try_get("last_flush_seq").map_err(db_err)?;
+    let status: String = row.try_get("status").map_err(db_err)?;
+    let input_tokens: i64 = row.try_get("input_tokens").map_err(db_err)?;
+    let output_tokens: i64 = row.try_get("output_tokens").map_err(db_err)?;
+    Ok(SessionMeta {
+        session_id,
+        scope: ScopeId::new(scope),
+        created_at,
+        last_flush_seq: last_flush_seq as u64,
+        status: SessionStatus::parse(&status).unwrap_or(SessionStatus::Idle),
+        input_tokens: input_tokens.max(0) as u64,
+        output_tokens: output_tokens.max(0) as u64,
+    })
+}

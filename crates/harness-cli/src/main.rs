@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
-use harness_core::config::{HarnessConfig, LlmProviderKind};
-use harness_core::error::CoreError;
+use harness_core::config::{HarnessConfig, LlmProviderKind, StorageBackend};
+use harness_core::error::{CoreError, Result};
 use harness_core::event::decode_line;
 use harness_core::ids::SessionId;
 use harness_core::loop_engine::AgentLoop;
@@ -21,7 +21,7 @@ use harness_core::persist::SessionPersistence;
 use harness_core::session::manager::SessionManager;
 use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
-use harness_persist::InMemoryPersistence;
+use harness_persist::{InMemoryPersistence, SqlitePersistence};
 use harness_tools::{default_registry, RegistryInvoker};
 
 mod print;
@@ -89,11 +89,17 @@ enum ToolsCmd {
     List,
 }
 
-/// Build the session store for this run. SQLite becomes the default in
-/// `harness-persist` (§5.4); until then the CLI drives the in-memory backend
-/// through the same `SessionPersistence` contract.
-fn build_store(_cfg: &HarnessConfig) -> Arc<dyn SessionPersistence> {
-    Arc::new(InMemoryPersistence::new())
+/// Open the configured store. SQLite in WAL mode is the default backend and
+/// the only durable one (§5.4); `memory` stays available for throwaway runs
+/// and tests via `HARNESS_STORAGE_BACKEND=memory`.
+async fn build_store(cfg: &HarnessConfig) -> Result<Arc<dyn SessionPersistence>> {
+    match cfg.session.backend {
+        StorageBackend::Sqlite => {
+            let store = SqlitePersistence::open(&cfg.session.db_path).await?;
+            Ok(Arc::new(store))
+        }
+        StorageBackend::Memory => Ok(Arc::new(InMemoryPersistence::new())),
+    }
 }
 
 #[tokio::main]
@@ -118,7 +124,7 @@ fn load_config(cli: &Cli) -> HarnessConfig {
         cfg.workspace = w.clone();
     }
     if let Some(d) = &cli.session_dir {
-        cfg.session.dir = d.clone();
+        cfg.session.set_dir(d.clone());
     }
     cfg
 }
@@ -147,7 +153,7 @@ async fn run(
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?,
                 None => SessionId::new(),
             };
-            let mgr = SessionManager::new(build_store(&cfg));
+            let mgr = SessionManager::new(build_store(&cfg).await?);
             let session = mgr.open(sid).await?;
             let prompt = input.join(" ");
 
@@ -182,7 +188,7 @@ async fn run(
         }
         Cmd::Session { sub } => match sub {
             SessionCmd::List => {
-                let mgr = SessionManager::new(build_store(&cfg));
+                let mgr = SessionManager::new(build_store(&cfg).await?);
                 for meta in mgr.list().await? {
                     println!(
                         "{}  status={}  seq={}  created={}",
@@ -197,7 +203,7 @@ async fn run(
                 let sid = id
                     .parse::<SessionId>()
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
-                let mgr = SessionManager::new(build_store(&cfg));
+                let mgr = SessionManager::new(build_store(&cfg).await?);
                 if mgr.get(sid).await?.is_none() {
                     return Err(CoreError::SessionNotFound(sid.to_string()));
                 }

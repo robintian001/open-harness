@@ -157,4 +157,57 @@ fn cli_binary_chat_smoke() {
         assert!(v["kind"].is_string(), "missing kind in {v}");
         assert!(v["seq"].is_number(), "missing seq in {v}");
     }
+
+    // §5.4: the run must be durable in SQLite, visible to a *later* process.
+    let sid = serde_json::from_str::<serde_json::Value>(lines[0]).unwrap()["session_id"]
+        .as_str()
+        .expect("session_id in first event")
+        .to_string();
+    assert!(
+        dir.path().join("sessions.db").exists(),
+        "chat did not write the SQLite store"
+    );
+
+    let listed = Command::new(&bin)
+        .args([
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "session",
+            "list",
+        ])
+        .output()
+        .expect("run harness-cli session list");
+    assert!(listed.status.success());
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains(&sid),
+        "session list lost the persisted session: {}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+
+    let exported = Command::new(&bin)
+        .args([
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "session",
+            "export",
+            &sid,
+        ])
+        .output()
+        .expect("run harness-cli session export");
+    assert!(exported.status.success());
+    let export = String::from_utf8_lossy(&exported.stdout);
+    let events: Vec<serde_json::Value> = export
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("exported line is JSON"))
+        .collect();
+    assert_eq!(events.len(), 15, "export must replay the whole turn");
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect::<Vec<u64>>(),
+        (1..=15u64).collect::<Vec<u64>>(),
+        "exported seq must be dense and ordered"
+    );
 }
