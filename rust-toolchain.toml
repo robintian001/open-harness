@@ -1,6 +1,6 @@
 # Development toolchain. The supported floor is tracked separately as the
-# workspace `rust-version` (MSRV 1.89 — `uuid` 1.30 is what forces it) and is
-# checked by the `msrv` CI job with `cargo +1.89 check --workspace --all-targets`,
+# workspace `rust-version` (MSRV 1.94 — `sqlx` 0.9 is what forces it) and is
+# checked by the `msrv` CI job with `cargo +1.94 check --workspace --all-targets`,
 # so pinning `stable` here does not hide an MSRV regression.
 [toolchain]
 channel    = "stable"

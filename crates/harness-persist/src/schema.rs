@@ -114,7 +114,13 @@ pub async fn migrate(pool: &SqlitePool) -> Result<u32> {
         // Statements are split on `;` at the end of a line so one migration
         // step may carry several DDL statements.
         for stmt in split_statements(statement) {
-            sqlx::query(&stmt).execute(&mut *tx).await.map_err(db_err)?;
+            // `AssertSqlSafe` is sqlx 0.9's audit marker for non-literal SQL: the
+            // text comes from the `MIGRATIONS` const above, never from caller input,
+            // and it carries no bind parameters.
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
         sqlx::query("INSERT INTO schema_version(version, applied_at) VALUES (?, ?)")
             .bind(version)

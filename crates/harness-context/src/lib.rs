@@ -18,7 +18,9 @@
 //! [`ContextWiring::for_config`], which reads `HarnessConfig::context` and hands
 //! back the three pieces already pointed at the same spill directory:
 //!
-//! ```ignore
+//! ```text
+//! // Illustrative wiring, not a doctest: `cfg`, `store`, `adapter` and
+//! // `invoker` come from the consumer.
 //! let wiring = ContextWiring::for_config(&cfg);
 //! let manager = SessionManager::new(store).with_compaction_resolver(wiring.resolver());
 //! let loop_ = wiring.apply_to(AgentLoop::new(adapter, invoker));

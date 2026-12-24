@@ -7,11 +7,12 @@
 //!   * **warm** — the cache is current, so the same call reads
 //!     `session_projection` and folds only the events past `up_to_seq`.
 //!
-//! Measured on the reference machine, release build, 10 000 × ~170-byte messages:
-//! cold replay ≈ 236 ms, warm derive ≈ 17–21 ms. §20's `< 100 ms` is therefore
-//! met by the path a live process actually takes (warm), while the one-time cold
-//! replay stays above it — recorded in `docs/consumer-integration.md` §9 as a
-//! known gap rather than papered over with a moving threshold.
+//! Measured on the reference machine, release build, 10 000 × ~170-byte messages
+//! (bundled SQLite 3.54 via sqlx 0.9 / libsqlite3-sys 0.40): cold replay ≈ 218 ms,
+//! warm derive ≈ 13–21 ms. §20's `< 100 ms` is therefore met by the path a live
+//! process actually takes (warm), while the one-time cold replay stays above it —
+//! recorded in `docs/consumer-integration.md` §9 as a known gap rather than papered
+//! over with a moving threshold.
 //!
 //! The debug multipliers exist because an unoptimized build is ~2× slower here and
 //! 10–30× slower on other workloads; these tests keep the code path covered, they

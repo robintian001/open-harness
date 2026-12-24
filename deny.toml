@@ -22,13 +22,11 @@ skip-tree = []
 
 [advisories]
 version = 2
-# RUSTSEC-2026-0459: the SQLite bundled by libsqlite3-sys 0.30.x predates 3.54
-# and can return uninitialized page-cache bytes when a database is opened next
-# to a crafted `-wal` sibling. Local-only, and it requires the victim to open the
-# attacker's file pair; the sessions directory is owned by the harness user.
-# There is no in-range fix — sqlx 0.8 pins libsqlite3-sys ^0.30.1. Re-check when
-# the workspace moves to sqlx 0.9 (M3).
-ignore = ["RUSTSEC-2026-0459"]
+# RUSTSEC-2026-0459 (SQLite WAL page-cache read, CVE-2026-119375) is fixed by
+# libsqlite3-sys >= 0.39, which bundles SQLite 3.54+. sqlx-sqlite 0.9 accepts
+# `>= 0.30.1, < 0.41.0`, so this advisory is NOT ignored: the lock must stay at or
+# above 0.39 and `cargo deny` fails the build if a refresh rolls it back.
+ignore = []
 
 [licenses]
 version = 2

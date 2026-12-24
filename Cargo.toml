@@ -13,10 +13,12 @@ members = [
 [workspace.package]
 version      = "0.2.0"
 edition      = "2021"
-# MSRV: 1.89 — the floor the resolved dependency tree actually imposes (`uuid`
-# 1.30 asks for 1.89; `proptest` 1.12 for 1.88; `url`'s icu/idna chain for
-# 1.86+). Verified in CI with `cargo +1.89 check --workspace --all-targets`.
-rust-version = "1.89"
+# MSRV: 1.94 — the floor the resolved dependency tree actually imposes (`sqlx` 0.9
+# asks for 1.94; without it `uuid` 1.30 would still force 1.89, `proptest` 1.12
+# 1.88). Raised to 0.9 because `sqlx-sqlite` 0.9 accepts libsqlite3-sys >= 0.39,
+# which bundles the SQLite carrying the RUSTSEC-2026-0459 fix. Verified in CI with
+# `cargo +1.94 check --workspace --all-targets`.
+rust-version = "1.94"
 license      = "MIT OR Apache-2.0"
 repository   = "https://github.com/open-harness/open-harness"
 authors      = ["open-harness contributors"]
@@ -29,8 +31,10 @@ futures     = "0.3"
 async-trait = "0.1"
 tokio-util  = { version = "0.7", features = ["rt"] }
 
-# persistence (event log primary store, §5.4 / §15)
-sqlx = { version = "0.8", default-features = false, features = [
+# persistence (event log primary store, §5.4 / §15). 0.9 rather than 0.8 because
+# sqlx-sqlite 0.8 pins libsqlite3-sys ^0.30.1 (bundled SQLite < 3.54, which carries
+# RUSTSEC-2026-0459); 0.9 allows >= 0.39 where the fix lands.
+sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "sqlite",
     "macros",

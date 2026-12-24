@@ -51,9 +51,10 @@ event to the session log — is now covered against the durable backend by
 
 ## Build & Run
 
-Rust **1.89** is the MSRV (`workspace.package.rust-version`) — the floor the
-resolved dependency tree imposes, `uuid` 1.30 being the binding constraint. CI
-checks it in a dedicated `msrv` job; development stays on `stable` via
+Rust **1.94** is the MSRV (`workspace.package.rust-version`) — the floor the
+resolved dependency tree imposes, `sqlx` 0.9 being the binding constraint (0.9
+rather than 0.8 because 0.8 pins a bundled SQLite affected by RUSTSEC-2026-0459).
+CI checks it in a dedicated `msrv` job; development stays on `stable` via
 `rust-toolchain.toml`.
 
 ```bash
