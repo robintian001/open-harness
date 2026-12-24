@@ -126,6 +126,54 @@ impl ToolConfig {
     }
 }
 
+/// Retry policy for transient upstream failures (§7-2).
+///
+/// The agent loop re-issues an LLM request (and a tool call, in the §23
+/// pipeline) at most `max_retries` extra times, waiting
+/// `backoff_ms * backoff_factor^(n-1)` between attempts. The wait is always
+/// interruptible by the turn's cancellation token, so cancelling a turn never
+/// sleeps out a backoff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct RetryConfig {
+    pub max_retries: u32,
+    pub backoff_ms: u64,
+    pub backoff_factor: f64,
+}
+
+/// Ceiling on a single backoff wait; a runaway `backoff_factor` must not turn
+/// a turn into an hour-long sleep.
+const MAX_BACKOFF_MS: u64 = 30_000;
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: 2,
+            backoff_ms: 200,
+            backoff_factor: 2.0,
+        }
+    }
+}
+
+impl RetryConfig {
+    /// How long to wait before retry number `attempt` (1 = first retry).
+    pub fn backoff_for(&self, attempt: u32) -> std::time::Duration {
+        let factor = self
+            .backoff_factor
+            .max(1.0)
+            .powi(attempt.saturating_sub(1) as i32);
+        let ms = (self.backoff_ms as f64 * factor)
+            .clamp(0.0, MAX_BACKOFF_MS as f64)
+            .round() as u64;
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// Total number of tries: the first attempt plus the retries.
+    pub fn max_attempts(&self) -> u32 {
+        self.max_retries.saturating_add(1)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct HarnessConfig {
@@ -134,6 +182,7 @@ pub struct HarnessConfig {
     pub session: SessionConfig,
     pub llm: LlmConfig,
     pub tools: Vec<ToolConfig>,
+    pub retry: RetryConfig,
 }
 
 impl Default for HarnessConfig {
@@ -148,6 +197,7 @@ impl Default for HarnessConfig {
                 enabled: true,
                 max_concurrency: DEFAULT_TOOL_CONCURRENCY,
             }],
+            retry: RetryConfig::default(),
         }
     }
 }
@@ -244,6 +294,33 @@ mod tests {
         let mut s = SessionConfig::with_default_dir();
         s.set_dir(PathBuf::from("/tmp/other"));
         assert_eq!(s.db_path, PathBuf::from("/tmp/other/sessions.db"));
+    }
+
+    #[test]
+    fn retry_backoff_grows_exponentially_and_is_capped() {
+        let r = RetryConfig::default();
+        assert_eq!(r.max_attempts(), 3);
+        assert_eq!(r.backoff_for(0), std::time::Duration::from_millis(200));
+        assert_eq!(r.backoff_for(1), std::time::Duration::from_millis(200));
+        assert_eq!(r.backoff_for(2), std::time::Duration::from_millis(400));
+        assert_eq!(r.backoff_for(3), std::time::Duration::from_millis(800));
+        // A hostile factor cannot make the wait unbounded.
+        let wild = RetryConfig {
+            max_retries: 9,
+            backoff_ms: 1000,
+            backoff_factor: 1000.0,
+        };
+        assert_eq!(
+            wild.backoff_for(4),
+            std::time::Duration::from_millis(30_000)
+        );
+        // A factor below 1 still never waits negative time.
+        let flat = RetryConfig {
+            max_retries: 1,
+            backoff_ms: 50,
+            backoff_factor: 0.1,
+        };
+        assert_eq!(flat.backoff_for(2), std::time::Duration::from_millis(50));
     }
 
     #[test]

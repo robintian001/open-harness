@@ -280,3 +280,92 @@ fn cli_stream_and_no_stream_persist_the_same_events() {
         (1..=15u64).collect::<Vec<u64>>()
     );
 }
+
+/// §15.2 + `session cancel`: a turn that a previous process died inside is
+/// closed as `interrupted` by a later run, durably.
+#[tokio::test]
+async fn cli_session_cancel_closes_an_abandoned_turn() {
+    let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sessions.db");
+    let store = Arc::new(harness_persist::SqlitePersistence::open(&db).await.unwrap());
+    let sid = SessionId::new();
+    let session = Session::open(store.clone(), sid, ScopeId::default_local())
+        .await
+        .unwrap();
+    session
+        .append(EventPayload::UserMessage(
+            harness_core::event::payload::UserMessagePayload {
+                message_id: harness_core::ids::MessageId::new(),
+                content: harness_core::event::payload::Content::text("unfinished"),
+                attachments: Vec::new(),
+            },
+        ))
+        .await
+        .unwrap();
+    session
+        .append(EventPayload::TurnStart(
+            harness_core::event::payload::TurnStartPayload {
+                turn_id: harness_core::ids::TurnId::new(),
+                agent_id: harness_core::ids::AgentId::new(),
+                cause: harness_core::event::payload::TurnCause::UserInput,
+                input: None,
+            },
+        ))
+        .await
+        .unwrap();
+    // The process dies with the turn open: no turn/end@1 exists.
+    drop(session);
+    drop(store);
+
+    let cancelled = Command::new(&bin)
+        .args([
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "session",
+            "cancel",
+            &sid.to_string(),
+        ])
+        .output()
+        .expect("run harness-cli session cancel");
+    assert!(
+        cancelled.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    let note = String::from_utf8_lossy(&cancelled.stdout);
+    assert!(
+        note.contains("closed 1 dangling turn"),
+        "unexpected cancel output: {note}"
+    );
+    assert!(
+        note.contains("status=interrupted"),
+        "unexpected status: {note}"
+    );
+
+    // The repair is durable, not just a log line.
+    let exported = Command::new(&bin)
+        .args([
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "session",
+            "export",
+            &sid.to_string(),
+        ])
+        .output()
+        .expect("run harness-cli session export");
+    assert!(exported.status.success());
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&exported.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("exported line is JSON"))
+        .collect();
+    assert_eq!(events.len(), 4, "repairs must be persisted: {events:?}");
+    assert_eq!(events[2]["kind"], "assistant/attempt@1");
+    assert_eq!(events[2]["data"]["status"], "cancelled");
+    assert_eq!(events[3]["kind"], "turn/end@1");
+    assert_eq!(events[3]["data"]["status"], "interrupted");
+}

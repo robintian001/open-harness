@@ -44,6 +44,12 @@ pub mod codes {
     /// attribution range collision by using the persistence block.
     pub const PERSISTENCE_INTERRUPTED: i64 = 2001;
     pub const PERSISTENCE_BACKEND: i64 = 2002;
+    /// Upstream model failure carried by `assistant/attempt@1` and
+    /// `turn/end@1`. Not in the §24.2 RPC table: the code describes the
+    /// provider, not the harness.
+    pub const LLM_PROVIDER: i64 = 3001;
+    /// The turn was stopped by the caller (§22 cancel edge).
+    pub const TURN_CANCELLED: i64 = 3002;
 }
 
 /// Errors raised by the JSONL frame codec (§17.1 length prefix + checksum).

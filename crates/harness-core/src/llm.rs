@@ -87,8 +87,68 @@ pub enum LlmError {
     Serde(#[from] serde_json::Error),
 }
 
+impl LlmError {
+    /// Whether retrying the same request can plausibly succeed (§7-2 retry).
+    ///
+    /// Transport-level failures are transient by definition. A provider error
+    /// is only retried when its message carries an HTTP status that means
+    /// "try again" (429, 5xx) — `HTTP 429: ...` is the shape `harness-llm`
+    /// builds — because a 4xx bad request, a missing key or an unparseable
+    /// payload fails identically on the second attempt.
+    pub fn retryable(&self) -> bool {
+        match self {
+            LlmError::Http(_) | LlmError::Io(_) => true,
+            LlmError::Provider(msg) => {
+                matches!(provider_status_code(msg), Some(429) | Some(500..=599))
+            }
+            LlmError::Parse(_) | LlmError::MissingApiKey(_) | LlmError::Serde(_) => false,
+        }
+    }
+}
+
+/// First HTTP status code mentioned in a provider error message.
+pub fn provider_status_code(msg: &str) -> Option<u16> {
+    msg.split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| tok.len() == 3)
+        .filter_map(|tok| tok.parse::<u16>().ok())
+        .find(|code| (100..=599).contains(code))
+}
+
 #[async_trait]
 pub trait LlmAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     async fn chat_stream(&self, req: ChatRequest) -> Result<ChunkStream<'static>, LlmError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_failures_are_retryable() {
+        assert!(LlmError::Http("connection reset".into()).retryable());
+        assert!(LlmError::Io(std::io::Error::other("eof")).retryable());
+    }
+
+    #[test]
+    fn provider_status_code_drives_the_decision() {
+        assert_eq!(provider_status_code("HTTP 429: slow down"), Some(429));
+        assert_eq!(provider_status_code("HTTP 503: gone"), Some(503));
+        assert_eq!(provider_status_code("HTTP 400: bad body"), Some(400));
+        assert_eq!(provider_status_code("mock script exhausted"), None);
+        // Long digit runs are not statuses.
+        assert_eq!(provider_status_code("after 4294 ms"), None);
+
+        assert!(LlmError::Provider("HTTP 429: slow down".into()).retryable());
+        assert!(LlmError::Provider("HTTP 500: boom".into()).retryable());
+        assert!(!LlmError::Provider("HTTP 401: bad key".into()).retryable());
+        assert!(!LlmError::Provider("mock script exhausted".into()).retryable());
+    }
+
+    #[test]
+    fn deterministic_client_errors_are_not_retried() {
+        assert!(!LlmError::Parse("bad json".into()).retryable());
+        assert!(!LlmError::MissingApiKey("OPENAI_API_KEY".into()).retryable());
+        assert!(!LlmError::Serde(serde_json::Error::io(std::io::Error::other("x"))).retryable());
+    }
 }

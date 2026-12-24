@@ -23,6 +23,7 @@ pub mod manager;
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use crate::chat::{context_hash, estimate_tokens, ChatMessage};
 use crate::error::{CoreError, Result};
@@ -47,6 +48,9 @@ pub struct Session {
     /// Held for the duration of one turn; a failed `try_lock` is the BUSY
     /// signal (§24.2 1007) rather than a queue.
     turn_lock: tokio::sync::Mutex<()>,
+    /// Token of the turn that currently holds the slot, so another task — or
+    /// the CLI's `session cancel` — can ask it to stop (§22 cancel edge).
+    active_cancel: std::sync::Mutex<Option<CancellationToken>>,
     events_tx: broadcast::Sender<SessionEvent>,
 }
 
@@ -64,6 +68,7 @@ impl Session {
             store,
             compaction: None,
             turn_lock: tokio::sync::Mutex::new(()),
+            active_cancel: std::sync::Mutex::new(None),
             events_tx: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
         })
     }
@@ -149,10 +154,10 @@ impl Session {
 
     /// Claim the right to run a turn, or `None` if one is already running.
     pub fn try_begin_turn(&self) -> Option<TurnGuard<'_>> {
-        self.turn_lock
-            .try_lock()
-            .ok()
-            .map(|guard| TurnGuard { _guard: guard })
+        self.turn_lock.try_lock().ok().map(|guard| TurnGuard {
+            _guard: guard,
+            session: self,
+        })
     }
 
     /// Same as [`Session::try_begin_turn`] but reports
@@ -160,8 +165,40 @@ impl Session {
     pub async fn begin_turn(&self) -> Result<TurnGuard<'_>> {
         self.turn_lock
             .try_lock()
-            .map(|guard| TurnGuard { _guard: guard })
+            .map(|guard| TurnGuard {
+                _guard: guard,
+                session: self,
+            })
             .map_err(|_| CoreError::Busy)
+    }
+
+    /// Publish the cancellation token of the turn that just claimed the slot.
+    /// [`Session::cancel`] uses it; the slot clears itself when the turn's
+    /// [`TurnGuard`] drops, so a failed turn cannot leave a stale token behind.
+    pub fn attach_cancel(&self, token: &CancellationToken) {
+        *self.cancel_slot() = Some(token.clone());
+    }
+
+    /// Ask the in-flight turn to stop at its next await point (§7-2).
+    /// Returns `true` only when a turn was actually running here — cancelling
+    /// an idle session is a no-op the caller can ignore.
+    pub fn cancel(&self) -> bool {
+        match self.cancel_slot().clone() {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a turn currently holds this session's slot.
+    pub fn is_turn_active(&self) -> bool {
+        self.turn_lock.try_lock().is_err()
+    }
+
+    fn cancel_slot(&self) -> std::sync::MutexGuard<'_, Option<CancellationToken>> {
+        self.active_cancel.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub async fn set_status(&self, status: SessionStatus) -> Result<()> {
@@ -235,9 +272,17 @@ impl Session {
     }
 }
 
-/// RAII guard for the per-session turn slot; dropping it admits the next turn.
+/// RAII guard for the per-session turn slot; dropping it admits the next turn
+/// and forgets that turn's cancellation token.
 pub struct TurnGuard<'a> {
     _guard: tokio::sync::MutexGuard<'a, ()>,
+    session: &'a Session,
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        *self.session.cancel_slot() = None;
+    }
 }
 
 /// Turns the summary reference of a `compaction/apply@1` back into the message

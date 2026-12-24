@@ -84,7 +84,14 @@ enum ProviderFlag {
 #[derive(Subcommand)]
 enum SessionCmd {
     List,
-    Export { id: String },
+    Export {
+        id: String,
+    },
+    /// Stop a turn that is running in this process, or close one that a
+    /// previous process abandoned (§7-2 cancellation, §15.2 recovery).
+    Cancel {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -157,6 +164,15 @@ async fn run(
                 None => SessionId::new(),
             };
             let mgr = SessionManager::new(build_store(&cfg).await?);
+            // §15.2: a turn that was in flight when the last run died is closed
+            // as interrupted rather than replayed as if it had finished.
+            let report = mgr.recover().await?;
+            if report.interrupted_turns > 0 {
+                eprintln!(
+                    "warn: closed {} abandoned turn(s), truncated {} event(s)",
+                    report.interrupted_turns, report.truncated_events
+                );
+            }
             let session = mgr.open(sid).await?;
             let prompt = input.join(" ");
 
@@ -174,7 +190,8 @@ async fn run(
             };
             let invoker = Arc::new(RegistryInvoker::new(registry, cfg.workspace.clone()));
             let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm)
-                .with_tool_concurrency(cfg.max_tool_concurrency());
+                .with_tool_concurrency(cfg.max_tool_concurrency())
+                .with_retry(cfg.retry.clone());
             if cli.no_stream {
                 // One-shot path: nothing is printed until the turn is over.
                 let out = loop_engine
@@ -255,6 +272,29 @@ async fn run(
                 while let Some(ev) = decode_line(&mut reader).map_err(CoreError::Frame)? {
                     emit_json(&ev, &mut w);
                 }
+            }
+            SessionCmd::Cancel { id } => {
+                let sid = id
+                    .parse::<SessionId>()
+                    .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
+                let mgr = SessionManager::new(build_store(&cfg).await?);
+                if mgr.cancel(sid).await? {
+                    println!("cancelled the running turn of {sid}");
+                    return Ok(());
+                }
+                // Nothing is in flight inside this process, so the only turn
+                // left to stop is one an earlier process died inside (§15.2).
+                let report = mgr.recover().await?;
+                let status = mgr
+                    .store()
+                    .meta(sid)
+                    .await?
+                    .map(|m| m.status.as_str().to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                println!(
+                    "no live turn in this process; recovery closed {} dangling turn(s) — status={status}",
+                    report.interrupted_turns
+                );
             }
         },
         Cmd::Tools { sub } => match sub {

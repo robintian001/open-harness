@@ -21,12 +21,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{context_hash, estimate_tokens, ChatMessage};
-use crate::config::LlmConfig;
+use crate::config::{LlmConfig, RetryConfig};
 use crate::error::ErrorInfo;
 use crate::event::payload::{
-    AssistantMessagePayload, Content, EventPayload, FinishReason, ToolCallPayload, ToolCallRef,
-    ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus,
-    UserMessagePayload,
+    AssistantAttemptPayload, AssistantMessagePayload, AttemptStatus, Content, EventPayload,
+    FinishReason, StepStatus, ToolCallPayload, ToolCallRef, ToolResultPayload, ToolResultStatus,
+    TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
 };
 use crate::event::SessionEvent;
 use crate::ids::{AgentId, MessageId, StepId, ToolCallId, TurnId};
@@ -96,6 +96,36 @@ pub enum TurnUpdate {
 /// rather than growing memory without bound.
 const UPDATE_BUFFER: usize = 256;
 
+/// How [`AgentLoop::run_turn_with`] should drive one turn.
+///
+/// Both fields are optional: the default is a silent, uncancellable turn, which
+/// is exactly what [`AgentLoop::run_turn`] does.
+#[derive(Default)]
+pub struct TurnOptions {
+    /// Live feed of [`TurnUpdate`]; dropped when the turn ends.
+    pub updates: Option<mpsc::Sender<TurnUpdate>>,
+    /// Observed at every await point inside the turn (§7-2 cancellation).
+    pub cancel: CancellationToken,
+}
+
+impl TurnOptions {
+    /// A turn that streams but cannot be cancelled.
+    pub fn streaming(tx: mpsc::Sender<TurnUpdate>) -> Self {
+        Self {
+            updates: Some(tx),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// A turn that can be cancelled but is not streamed.
+    pub fn cancellable(cancel: CancellationToken) -> Self {
+        Self {
+            updates: None,
+            cancel,
+        }
+    }
+}
+
 /// Handle for a turn spawned by [`AgentLoop::start_turn`].
 ///
 /// Drain [`TurnHandle::updates`] (it closes when the turn ends) and then call
@@ -150,6 +180,8 @@ pub struct AgentLoop {
     pub system_prompt: Option<String>,
     /// Upper bound on tool calls executing at once inside one turn (§23).
     pub max_tool_concurrency: usize,
+    /// Transient-failure policy for LLM requests and retriable tool calls.
+    pub retry: RetryConfig,
 }
 
 /// Per-turn event collector.
@@ -228,7 +260,13 @@ impl AgentLoop {
             max_steps_per_turn: 8,
             system_prompt: None,
             max_tool_concurrency: crate::config::DEFAULT_TOOL_CONCURRENCY,
+            retry: RetryConfig::default(),
         }
+    }
+
+    pub fn with_retry(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
     }
 
     pub fn with_tool_concurrency(mut self, n: usize) -> Self {
@@ -256,24 +294,32 @@ impl AgentLoop {
         session: &Session,
         user_input: &str,
     ) -> Result<TurnOutcome, LoopError> {
-        self.run_turn_streaming(session, user_input, None).await
+        self.run_turn_with(session, user_input, TurnOptions::default())
+            .await
     }
 
-    /// Same turn, with a live feed of [`TurnUpdate`] alongside the log.
+    /// Run one turn with a live feed and/or a cancellation token.
     ///
-    /// Nothing about what gets persisted changes — the channel is additive, so
-    /// a streamed turn replays identically to a non-streamed one (§19).
-    pub async fn run_turn_streaming(
+    /// Nothing about what gets persisted changes because somebody is watching —
+    /// the channel is additive — and cancellation only appends the terminal
+    /// events a stopped turn needs, so a streamed turn replays identically to a
+    /// plain one (§19).
+    pub async fn run_turn_with(
         &self,
         session: &Session,
         user_input: &str,
-        updates: Option<mpsc::Sender<TurnUpdate>>,
+        opts: TurnOptions,
     ) -> Result<TurnOutcome, LoopError> {
-        let updates = match updates {
+        let _turn = session.begin_turn().await?;
+        // Register the token before the first await so [`Session::cancel`]
+        // reaches a turn that is already in flight.
+        session.attach_cancel(&opts.cancel);
+        let updates = match opts.updates {
             Some(tx) => TurnPublisher::live(tx),
             None => TurnPublisher::silent(),
         };
-        self.run_turn_inner(session, user_input, updates).await
+        self.run_turn_inner(session, user_input, updates, &opts.cancel)
+            .await
     }
 
     /// Spawn the turn so the caller can consume updates as they arrive and
@@ -284,10 +330,19 @@ impl AgentLoop {
         let engine = self.clone();
         let session = session.clone();
         let input = user_input.to_string();
-        let join =
-            tokio::spawn(
-                async move { engine.run_turn_streaming(&session, &input, Some(tx)).await },
-            );
+        let token = cancel.clone();
+        let join = tokio::spawn(async move {
+            engine
+                .run_turn_with(
+                    &session,
+                    &input,
+                    TurnOptions {
+                        updates: Some(tx),
+                        cancel: token,
+                    },
+                )
+                .await
+        });
         TurnHandle {
             updates: rx,
             cancel,
@@ -300,8 +355,8 @@ impl AgentLoop {
         session: &Session,
         user_input: &str,
         updates: TurnPublisher,
+        cancel: &CancellationToken,
     ) -> Result<TurnOutcome, LoopError> {
-        let _turn = session.begin_turn().await?;
         let turn_id = TurnId::new();
         let user_msg_id = MessageId::new();
         let mut rec = TurnRecorder::new(session, updates);
@@ -376,81 +431,44 @@ impl AgentLoop {
             ))
             .await?;
 
-            // 4. call LLM and stream chunks
+            // 4. call the LLM, retrying transient failures and stopping on a
+            // cancellation request (§7-2). Every attempt that did not yield the
+            // answer is recorded as `assistant/attempt@1`, so a retry or a
+            // crash leaves a trace instead of an invented message.
             let messages = self.build_messages(&history);
             let tools = self.tools.tool_specs();
             let mut req = ChatRequest::new(self.model.clone(), messages, tools);
             req.max_tokens = self.max_tokens;
-            let mut stream = match self.llm.chat_stream(req).await {
-                Ok(s) => s,
-                Err(e) => {
-                    status = TurnStatus::Error;
-                    err_info = Some(ErrorInfo::new(-1, e.to_string(), true));
-                    rec.emit(EventPayload::StepEnd(
-                        crate::event::payload::StepEndPayload {
-                            step_id,
-                            tool_calls: 0,
-                            status: crate::event::payload::StepStatus::Error,
-                        },
-                    ))
-                    .await?;
-                    break;
-                }
-            };
 
-            let mut text = String::new();
-            let mut calls: Vec<(ToolCallId, String, String)> = Vec::new(); // (id, name, args_json)
-            let mut finish: Option<FinishReason> = None;
-
-            while let Some(chunk) = stream.next().await {
-                match chunk? {
-                    ChatChunk::TextDelta(d) => {
-                        text.push_str(&d);
-                        rec.publish(TurnUpdate::TextDelta { step_id, delta: d })
-                            .await;
-                    }
-                    ChatChunk::ToolCallStart { tool_call_id, name } => {
-                        calls.push((tool_call_id, name, String::new()));
-                    }
-                    ChatChunk::ToolCallArgsDelta {
-                        tool_call_id,
-                        delta,
-                    } => {
-                        if let Some(last) = calls.iter_mut().rev().find(|c| c.0 == tool_call_id) {
-                            last.2.push_str(&delta);
-                        }
-                        rec.publish(TurnUpdate::ToolCallDelta {
-                            tool_call_id,
-                            delta,
-                        })
-                        .await;
-                    }
-                    ChatChunk::ToolCallEnd { .. } => {}
-                    ChatChunk::Usage { .. } => {}
-                    ChatChunk::Done => {
-                        finish = Some(if calls.is_empty() {
-                            FinishReason::Stop
-                        } else {
-                            FinishReason::ToolCalls
-                        });
+            let (text, tool_refs, finish) =
+                match self.run_step(&req, step_id, &mut rec, cancel).await? {
+                    StepOutcome::Answer {
+                        text,
+                        tool_calls,
+                        finish,
+                    } => (text, tool_calls, finish),
+                    StepOutcome::Cancelled => {
+                        status = TurnStatus::Interrupted;
+                        err_info = Some(ErrorInfo::new(
+                            crate::error::codes::TURN_CANCELLED,
+                            "turn cancelled by the caller",
+                            true,
+                        ));
+                        rec.emit(step_end(step_id, 0, StepStatus::Cancelled))
+                            .await?;
                         break;
                     }
-                }
-            }
-            let finish = finish.unwrap_or(FinishReason::Stop);
+                    StepOutcome::Failed { error } => {
+                        status = TurnStatus::Error;
+                        err_info = Some(error);
+                        rec.emit(step_end(step_id, 0, StepStatus::Error)).await?;
+                        break;
+                    }
+                };
 
             // 5. append assistant/message@1
-            let asst_msg_id = MessageId::new();
-            let tool_refs: Vec<ToolCallRef> = calls
-                .iter()
-                .map(|(id, name, args)| ToolCallRef {
-                    tool_call_id: *id,
-                    name: name.clone(),
-                    arguments: parse_args_loose(args),
-                })
-                .collect();
             rec.emit(EventPayload::AssistantMessage(AssistantMessagePayload {
-                message_id: asst_msg_id,
+                message_id: MessageId::new(),
                 content: if text.is_empty() {
                     Content::Empty
                 } else {
@@ -464,14 +482,8 @@ impl AgentLoop {
             // 6. no tool calls → step/end + turn/end
             if tool_refs.is_empty() {
                 final_text = text;
-                rec.emit(EventPayload::StepEnd(
-                    crate::event::payload::StepEndPayload {
-                        step_id,
-                        tool_calls: 0,
-                        status: crate::event::payload::StepStatus::Completed,
-                    },
-                ))
-                .await?;
+                rec.emit(step_end(step_id, 0, StepStatus::Completed))
+                    .await?;
                 break;
             }
 
@@ -522,53 +534,100 @@ impl AgentLoop {
                     (id, outcome)
                 });
             }
-            while let Some(joined) = set.join_next().await {
-                let (tool_call_id, outcome) = match joined {
-                    Ok(pair) => {
-                        awaiting.retain(|x| *x != pair.0);
-                        pair
+            // Results are collected as they finish. A cancellation wins over a
+            // finished task (biased) so stopping is prompt, and every
+            // `tool/call@1` already in the log still gets an answer (§15).
+            let mut interrupted = false;
+            loop {
+                if set.is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        interrupted = true;
+                        break;
                     }
-                    Err(e) => {
-                        // A panicked task cannot report its own id, so the
-                        // error is attributed to the first call still without a
-                        // result: `tool/call@1` never dangles unanswered (§15).
-                        let Some(id) = awaiting.first().copied() else {
+                    joined = set.join_next() => {
+                        let Some(joined) = joined else {
                             continue;
                         };
-                        awaiting.retain(|x| *x != id);
-                        let msg = if e.is_cancelled() {
-                            "tool task cancelled".to_string()
-                        } else {
-                            "tool task panicked".to_string()
+                        let (tool_call_id, outcome) = match joined {
+                            Ok(pair) => {
+                                awaiting.retain(|x| *x != pair.0);
+                                pair
+                            }
+                            Err(e) => {
+                                // A panicked task cannot report its own id, so the
+                                // error is attributed to the first call still without
+                                // a result: `tool/call@1` never dangles unanswered.
+                                let Some(id) = awaiting.first().copied() else {
+                                    continue;
+                                };
+                                awaiting.retain(|x| *x != id);
+                                let msg = if e.is_cancelled() {
+                                    "tool task cancelled".to_string()
+                                } else {
+                                    "tool task panicked".to_string()
+                                };
+                                (
+                                    id,
+                                    InvokeOutcome {
+                                        status: InvokeStatus::Error,
+                                        content: msg.clone(),
+                                        truncated: false,
+                                        duration_ms: 0,
+                                        error: Some(msg),
+                                    },
+                                )
+                            }
                         };
-                        (
-                            id,
-                            InvokeOutcome {
-                                status: InvokeStatus::Error,
-                                content: msg.clone(),
-                                truncated: false,
-                                duration_ms: 0,
-                                error: Some(msg),
-                            },
-                        )
+                        rec.emit(tool_result_event(tool_call_id, &outcome)).await?;
                     }
-                };
-                rec.emit(tool_result_event(tool_call_id, &outcome)).await?;
+                }
+            }
+            if interrupted {
+                // Abort the remaining calls and wait for the tasks to drop.
+                set.shutdown().await;
+                for id in awaiting.drain(..) {
+                    rec.emit(EventPayload::ToolResult(ToolResultPayload {
+                        tool_call_id: id,
+                        status: ToolResultStatus::Cancelled,
+                        output: Content::Empty,
+                        truncated: false,
+                        duration_ms: 0,
+                        error: Some(ErrorInfo::new(
+                            crate::error::codes::TURN_CANCELLED,
+                            "cancelled before the tool returned",
+                            true,
+                        )),
+                    }))
+                    .await?;
+                }
+                status = TurnStatus::Interrupted;
+                err_info = Some(ErrorInfo::new(
+                    crate::error::codes::TURN_CANCELLED,
+                    "turn cancelled by the caller",
+                    true,
+                ));
+                rec.emit(step_end(
+                    step_id,
+                    tool_refs.len() as u32,
+                    StepStatus::Cancelled,
+                ))
+                .await?;
+                break;
             }
 
             // History is re-derived from the event log rather than accumulated
             // by hand: the log is the single source of truth (§5.1), so the
             // next request always matches what a replay would produce.
-            // `harness-persist` turns this into an incremental projection
-            // update (M2 PR-3/4).
             history = session.derive_history().await?;
 
-            rec.emit(EventPayload::StepEnd(
-                crate::event::payload::StepEndPayload {
-                    step_id,
-                    tool_calls: tool_refs.len() as u32,
-                    status: crate::event::payload::StepStatus::Completed,
-                },
+            rec.emit(step_end(
+                step_id,
+                tool_refs.len() as u32,
+                StepStatus::Completed,
             ))
             .await?;
         }
@@ -599,6 +658,241 @@ impl AgentLoop {
         out.extend(history.iter().cloned());
         out
     }
+
+    /// Issue one request, retrying only transient failures (§7-2).
+    ///
+    /// Each attempt that does not produce the answer becomes an
+    /// `assistant/attempt@1`: `retry` while the budget lasts, `error` when it
+    /// does not or when the failure is deterministic, `cancelled` when the
+    /// caller stopped the turn. The backoff sleep is itself interruptible, so a
+    /// cancel is never delayed by the retry policy.
+    async fn run_step(
+        &self,
+        req: &ChatRequest,
+        step_id: StepId,
+        rec: &mut TurnRecorder<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<StepOutcome, LoopError> {
+        let max_attempts = self.retry.max_attempts().max(1);
+        let mut attempt_no: u32 = 0;
+        loop {
+            attempt_no += 1;
+            match self.try_attempt(req, step_id, rec, cancel).await {
+                AttemptOutcome::Ok {
+                    text,
+                    tool_calls,
+                    finish,
+                } => {
+                    return Ok(StepOutcome::Answer {
+                        text,
+                        tool_calls,
+                        finish,
+                    })
+                }
+                AttemptOutcome::Cancelled { partial } => {
+                    self.emit_attempt(rec, attempt_no, AttemptStatus::Cancelled, &partial, None)
+                        .await?;
+                    return Ok(StepOutcome::Cancelled);
+                }
+                AttemptOutcome::Failed {
+                    error,
+                    partial,
+                    retryable,
+                } => {
+                    let will_retry = retryable && attempt_no < max_attempts;
+                    let status = if will_retry {
+                        AttemptStatus::Retry
+                    } else {
+                        AttemptStatus::Error
+                    };
+                    self.emit_attempt(rec, attempt_no, status, &partial, Some(&error))
+                        .await?;
+                    if !will_retry {
+                        return Ok(StepOutcome::Failed { error });
+                    }
+                    let backoff = self.retry.backoff_for(attempt_no);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(StepOutcome::Cancelled),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// A single request + stream read. Errors and cancellation are returned as
+    /// values rather than propagated with `?`, which is what lets the loop
+    /// always reach a `turn/end@1` (§15.2: no dangling turn on a failed step).
+    async fn try_attempt(
+        &self,
+        req: &ChatRequest,
+        step_id: StepId,
+        rec: &mut TurnRecorder<'_>,
+        cancel: &CancellationToken,
+    ) -> AttemptOutcome {
+        if cancel.is_cancelled() {
+            return AttemptOutcome::Cancelled {
+                partial: String::new(),
+            };
+        }
+        let mut stream = match self.llm.chat_stream(req.clone()).await {
+            Ok(s) => s,
+            Err(e) => {
+                let retryable = e.retryable();
+                return AttemptOutcome::Failed {
+                    error: llm_error_info(&e, retryable),
+                    partial: String::new(),
+                    retryable,
+                };
+            }
+        };
+
+        let mut text = String::new();
+        // (tool_call_id, name, accumulated arguments)
+        let mut calls: Vec<(ToolCallId, String, String)> = Vec::new();
+        let mut finish: Option<FinishReason> = None;
+        let mut failed: Option<LlmError> = None;
+
+        loop {
+            if finish.is_some() || failed.is_some() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return AttemptOutcome::Cancelled { partial: text };
+                }
+                chunk = stream.next() => match chunk {
+                    None => break,
+                    Some(Err(e)) => {
+                        failed = Some(e);
+                    }
+                    Some(Ok(ChatChunk::TextDelta(d))) => {
+                        text.push_str(&d);
+                        rec.publish(TurnUpdate::TextDelta { step_id, delta: d })
+                            .await;
+                    }
+                    Some(Ok(ChatChunk::ToolCallStart { tool_call_id, name })) => {
+                        calls.push((tool_call_id, name, String::new()));
+                    }
+                    Some(Ok(ChatChunk::ToolCallArgsDelta {
+                        tool_call_id,
+                        delta,
+                    })) => {
+                        if let Some(last) = calls.iter_mut().rev().find(|c| c.0 == tool_call_id) {
+                            last.2.push_str(&delta);
+                        }
+                        rec.publish(TurnUpdate::ToolCallDelta {
+                            tool_call_id,
+                            delta,
+                        })
+                        .await;
+                    }
+                    Some(Ok(ChatChunk::ToolCallEnd { .. })) => {}
+                    // Real usage accounting is wired up with the token budget
+                    // (§12, PR-10); the estimator covers it until then.
+                    Some(Ok(ChatChunk::Usage { .. })) => {}
+                    Some(Ok(ChatChunk::Done)) => {
+                        finish = Some(if calls.is_empty() {
+                            FinishReason::Stop
+                        } else {
+                            FinishReason::ToolCalls
+                        });
+                    }
+                },
+            }
+        }
+
+        if let Some(e) = failed {
+            let retryable = e.retryable();
+            return AttemptOutcome::Failed {
+                error: llm_error_info(&e, retryable),
+                partial: text,
+                retryable,
+            };
+        }
+
+        let tool_calls = calls
+            .into_iter()
+            .map(|(tool_call_id, name, args)| ToolCallRef {
+                tool_call_id,
+                name,
+                arguments: parse_args_loose(&args),
+            })
+            .collect();
+        AttemptOutcome::Ok {
+            text,
+            tool_calls,
+            finish: finish.unwrap_or(FinishReason::Stop),
+        }
+    }
+
+    async fn emit_attempt(
+        &self,
+        rec: &mut TurnRecorder<'_>,
+        attempt_no: u32,
+        status: AttemptStatus,
+        partial: &str,
+        error: Option<&ErrorInfo>,
+    ) -> Result<(), LoopError> {
+        rec.emit(EventPayload::AssistantAttempt(AssistantAttemptPayload {
+            message_id: MessageId::new(),
+            attempt_no,
+            status,
+            // Only text that really streamed in is recorded, and never as an
+            // assistant message (§22 "不虚构历史").
+            partial: (!partial.is_empty()).then(|| Content::text(partial.to_string())),
+            error: error.cloned(),
+        }))
+        .await?;
+        Ok(())
+    }
+}
+
+/// How the LLM part of a step ended, after the retry policy was applied.
+enum StepOutcome {
+    Answer {
+        text: String,
+        tool_calls: Vec<ToolCallRef>,
+        finish: FinishReason,
+    },
+    /// The caller cancelled; an `assistant/attempt@1(cancelled)` is already in
+    /// the log for whatever partial output existed.
+    Cancelled,
+    /// The model failed and no retry is left.
+    Failed { error: ErrorInfo },
+}
+
+/// Result of a single request to the adapter, before the retry decision.
+enum AttemptOutcome {
+    Ok {
+        text: String,
+        tool_calls: Vec<ToolCallRef>,
+        finish: FinishReason,
+    },
+    Failed {
+        error: ErrorInfo,
+        partial: String,
+        retryable: bool,
+    },
+    Cancelled {
+        partial: String,
+    },
+}
+
+/// A `step/end@1` payload, so the three ways a step stops stay consistent.
+fn step_end(step_id: StepId, tool_calls: u32, status: StepStatus) -> EventPayload {
+    EventPayload::StepEnd(crate::event::payload::StepEndPayload {
+        step_id,
+        tool_calls,
+        status,
+    })
+}
+
+/// The `error` shape carried by `assistant/attempt@1` / `turn/end@1`.
+fn llm_error_info(e: &LlmError, retryable: bool) -> ErrorInfo {
+    ErrorInfo::new(crate::error::codes::LLM_PROVIDER, e.to_string(), retryable)
 }
 
 fn parse_args_loose(raw: &str) -> JsonValue {
@@ -630,7 +924,10 @@ fn tool_result_event(tool_call_id: ToolCallId, outcome: &InvokeOutcome) -> Event
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RetryConfig;
     use crate::ids::SessionId;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     struct ScriptedLlm {
@@ -1011,5 +1308,425 @@ mod tests {
         assert_eq!(out.status, TurnStatus::Completed);
         assert_eq!(out.final_text, "ok");
         assert_eq!(session.read_all().await.unwrap().len(), out.events.len());
+    }
+
+    // --- PR-7: failure, retry, cancellation --------------------------------
+
+    /// Fails the first `errors.len()` requests with those errors, then answers.
+    /// `mid_stream` delivers the error after some text instead of up front.
+    struct FailingLlm {
+        errors: Mutex<VecDeque<LlmError>>,
+        reply: String,
+        mid_stream: bool,
+        requests: AtomicUsize,
+    }
+
+    impl FailingLlm {
+        fn up_front(err: LlmError, reply: &str) -> Self {
+            Self {
+                errors: Mutex::new(VecDeque::from([err])),
+                reply: reply.into(),
+                mid_stream: false,
+                requests: AtomicUsize::new(0),
+            }
+        }
+
+        fn many(errs: Vec<LlmError>, reply: &str) -> Self {
+            Self {
+                errors: Mutex::new(VecDeque::from(errs)),
+                reply: reply.into(),
+                mid_stream: false,
+                requests: AtomicUsize::new(0),
+            }
+        }
+
+        fn in_stream(err: LlmError, reply: &str) -> Self {
+            Self {
+                errors: Mutex::new(VecDeque::from([err])),
+                reply: reply.into(),
+                mid_stream: true,
+                requests: AtomicUsize::new(0),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LlmAdapter for FailingLlm {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+        async fn chat_stream(
+            &self,
+            _req: ChatRequest,
+        ) -> Result<crate::llm::ChunkStream<'static>, LlmError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            let err = self.errors.lock().unwrap().pop_front();
+            let chunks: Vec<Result<ChatChunk, LlmError>> = match err {
+                Some(e) if self.mid_stream => {
+                    vec![Ok(ChatChunk::TextDelta("partial ".into())), Err(e)]
+                }
+                Some(e) => return Err(e),
+                None => vec![
+                    Ok(ChatChunk::TextDelta(self.reply.clone())),
+                    Ok(ChatChunk::Done),
+                ],
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+    }
+
+    /// Streams a first delta immediately, then stalls — the window a test
+    /// cancels inside.
+    struct SlowLlm;
+    #[async_trait]
+    impl LlmAdapter for SlowLlm {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        async fn chat_stream(
+            &self,
+            _req: ChatRequest,
+        ) -> Result<crate::llm::ChunkStream<'static>, LlmError> {
+            Ok(Box::pin(futures::stream::unfold(0u32, |i| async move {
+                match i {
+                    0 => Some((Ok(ChatChunk::TextDelta("he".into())), 1)),
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        Some((Ok(ChatChunk::TextDelta("llo".into())), 2))
+                    }
+                    2 => Some((Ok(ChatChunk::Done), 3)),
+                    _ => None,
+                }
+            })))
+        }
+    }
+
+    /// Tools that never return in time, so a cancel has to interrupt dispatch.
+    struct SleepingTools;
+    #[async_trait]
+    impl ToolInvoker for SleepingTools {
+        fn tool_specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "fs.read".into(),
+                description: "read".into(),
+                parameters: JsonValue::Object(JsonMap::new()),
+            }]
+        }
+        fn has_tool(&self, name: &str) -> bool {
+            name == "fs.read"
+        }
+        async fn invoke(&self, _name: &str, _args: JsonValue) -> InvokeOutcome {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            InvokeOutcome {
+                status: InvokeStatus::Ok,
+                content: "too late".into(),
+                truncated: false,
+                duration_ms: 500,
+                error: None,
+            }
+        }
+    }
+
+    fn fast_retry() -> RetryConfig {
+        RetryConfig {
+            max_retries: 2,
+            backoff_ms: 1,
+            backoff_factor: 1.0,
+        }
+    }
+
+    fn attempts(out: &TurnOutcome) -> Vec<crate::event::payload::AssistantAttemptPayload> {
+        out.events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::AssistantAttempt(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn last_two(out: &TurnOutcome) -> (Option<StepStatus>, Option<TurnStatus>) {
+        let step = out.events.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::StepEnd(p) => Some(p.status),
+            _ => None,
+        });
+        let turn = out.events.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::TurnEnd(p) => Some(p.status),
+            _ => None,
+        });
+        (step, turn)
+    }
+
+    fn engine_for(llm: Arc<ScriptedLlm>) -> AgentLoop {
+        AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default())
+    }
+
+    #[tokio::test]
+    async fn retryable_failure_retries_and_then_succeeds() {
+        let s = session().await;
+        let llm = Arc::new(FailingLlm::up_front(
+            LlmError::Http("connection reset".into()),
+            "recovered",
+        ));
+        let engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &LlmConfig::default())
+            .with_retry(fast_retry());
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.final_text, "recovered");
+        assert_eq!(llm.requests(), 2);
+        let attempts = attempts(&out);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, AttemptStatus::Retry);
+        assert_eq!(attempts[0].attempt_no, 1);
+        assert!(attempts[0].error.as_ref().unwrap().retryable);
+    }
+
+    #[tokio::test]
+    async fn retry_budget_is_bounded_and_the_turn_reports_error() {
+        let s = session().await;
+        let errs = (0..5)
+            .map(|_| LlmError::Provider("HTTP 503: unavailable".into()))
+            .collect();
+        let llm = Arc::new(FailingLlm::many(errs, "never"));
+        let engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &LlmConfig::default())
+            .with_retry(fast_retry());
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+
+        // 1 try + 2 retries.
+        assert_eq!(llm.requests(), 3);
+        let attempts = attempts(&out);
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].status, AttemptStatus::Retry);
+        assert_eq!(attempts[1].attempt_no, 2);
+        assert_eq!(attempts[2].status, AttemptStatus::Error);
+        assert_eq!(out.status, TurnStatus::Error);
+        assert_eq!(
+            out.error.as_ref().unwrap().code,
+            crate::error::codes::LLM_PROVIDER
+        );
+        // A failed step ends with step/end(error) and a committed turn/end, so
+        // §15.2 recovery never has to close a dangling turn.
+        assert_eq!(
+            last_two(&out),
+            (Some(StepStatus::Error), Some(TurnStatus::Error))
+        );
+        // Nothing was invented into the history.
+        assert_eq!(s.derive_history().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_retryable_failure_is_not_retried() {
+        let s = session().await;
+        let llm = Arc::new(FailingLlm::up_front(
+            LlmError::MissingApiKey("OPENAI_API_KEY".into()),
+            "never",
+        ));
+        let engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &LlmConfig::default())
+            .with_retry(fast_retry());
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+
+        assert_eq!(llm.requests(), 1);
+        let attempts = attempts(&out);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, AttemptStatus::Error);
+        assert!(!attempts[0].error.as_ref().unwrap().retryable);
+        assert_eq!(out.status, TurnStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_after_text_retries_the_step() {
+        let s = session().await;
+        let llm = Arc::new(FailingLlm::in_stream(
+            LlmError::Http("connection reset".into()),
+            "whole answer",
+        ));
+        let engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &LlmConfig::default())
+            .with_retry(fast_retry());
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.final_text, "whole answer");
+        let attempts = attempts(&out);
+        assert_eq!(attempts.len(), 1);
+        // The half-received text is on the attempt, not in the history (§22).
+        assert_eq!(
+            attempts[0].partial.as_ref().and_then(|c| c.as_text()),
+            Some("partial ")
+        );
+        let history = s.derive_history().await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].content.as_text(), Some("whole answer"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_streaming_turn_closes_it_as_interrupted() {
+        let s = Arc::new(session().await);
+        let engine = AgentLoop::new(
+            Arc::new(SlowLlm),
+            Arc::new(FixedTools),
+            &LlmConfig::default(),
+        );
+        let mut handle = engine.start_turn(&s, "ping");
+
+        // Wait until real output arrived, then stop the turn.
+        while let Some(update) = handle.updates.recv().await {
+            if matches!(update, TurnUpdate::TextDelta { .. }) {
+                break;
+            }
+        }
+        handle.cancel();
+        while handle.updates.recv().await.is_some() {}
+        let out = handle.join().await.unwrap();
+
+        assert_eq!(out.status, TurnStatus::Interrupted);
+        assert_eq!(
+            out.error.as_ref().unwrap().code,
+            crate::error::codes::TURN_CANCELLED
+        );
+        let kinds: Vec<&str> = out
+            .events
+            .iter()
+            .map(|e| match &e.payload {
+                EventPayload::AssistantAttempt(_) => "assistant/attempt@1",
+                EventPayload::AssistantMessage(_) => "assistant/message@1",
+                EventPayload::StepEnd(_) => "step/end@1",
+                EventPayload::TurnEnd(_) => "turn/end@1",
+                _ => "other",
+            })
+            .collect();
+        let n = kinds.len();
+        assert_eq!(
+            &kinds[n - 3..],
+            ["assistant/attempt@1", "step/end@1", "turn/end@1"]
+        );
+        assert!(!kinds.contains(&"assistant/message@1"));
+        assert_eq!(
+            last_two(&out),
+            (Some(StepStatus::Cancelled), Some(TurnStatus::Interrupted))
+        );
+        let attempts = attempts(&out);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, AttemptStatus::Cancelled);
+        assert_eq!(
+            attempts[0].partial.as_ref().and_then(|c| c.as_text()),
+            Some("he")
+        );
+        // The derived history holds the user input and nothing made up.
+        let history = s.derive_history().await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content.as_text(), Some("ping"));
+        // The slot was released, so the session is usable again.
+        assert!(s.try_begin_turn().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_tool_execution_answers_every_call() {
+        let s = Arc::new(session().await);
+        let tcid = ToolCallId::new();
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![vec![
+                ChatChunk::ToolCallStart {
+                    tool_call_id: tcid,
+                    name: "fs.read".into(),
+                },
+                ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                ChatChunk::Done,
+            ]]),
+        });
+        let engine = AgentLoop::new(llm, Arc::new(SleepingTools), &LlmConfig::default());
+        let mut handle = engine.start_turn(&s, "read x");
+        // Cancel once the call is on the log but before the tool returns, so
+        // the interrupt lands in the dispatch phase.
+        while let Some(update) = handle.updates.recv().await {
+            if matches!(update, TurnUpdate::Event(ev)
+                if matches!(ev.payload, EventPayload::ToolCall(_)))
+            {
+                break;
+            }
+        }
+        handle.cancel();
+        while handle.updates.recv().await.is_some() {}
+        let out = handle.join().await.unwrap();
+
+        assert_eq!(out.status, TurnStatus::Interrupted);
+        let called: Vec<ToolCallId> = out
+            .events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::ToolCall(p) => Some(p.tool_call_id),
+                _ => None,
+            })
+            .collect();
+        let results: Vec<(ToolCallId, ToolResultStatus)> = out
+            .events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::ToolResult(p) => Some((p.tool_call_id, p.status)),
+                _ => None,
+            })
+            .collect();
+        // No `tool/call@1` is left dangling (§15).
+        assert_eq!(called, vec![tcid]);
+        assert_eq!(results, vec![(tcid, ToolResultStatus::Cancelled)]);
+        assert_eq!(
+            last_two(&out),
+            (Some(StepStatus::Cancelled), Some(TurnStatus::Interrupted))
+        );
+        // A cancelled tool result still answers the call in the derived
+        // history: user, the assistant tool call, the cancellation.
+        let history = s.derive_history().await.unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].role, crate::chat::Role::Tool);
+    }
+
+    #[tokio::test]
+    async fn session_cancel_reaches_the_turn_that_is_running() {
+        let s = Arc::new(session().await);
+        // Idle: nobody to stop.
+        assert!(!s.cancel());
+        let engine = AgentLoop::new(
+            Arc::new(SlowLlm),
+            Arc::new(FixedTools),
+            &LlmConfig::default(),
+        );
+        let session = s.clone();
+        let run = tokio::spawn(async move {
+            // Give the turn a chance to claim the slot and publish its token.
+            while !session.is_turn_active() {
+                tokio::task::yield_now().await;
+            }
+            assert!(session.cancel());
+            session.cancel()
+        });
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+        assert!(run.await.unwrap(), "second cancel found a live turn");
+        assert_eq!(out.status, TurnStatus::Interrupted);
+        assert_eq!(attempts(&out)[0].status, AttemptStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_retry_policy_leaves_a_clean_turn_shape() {
+        // Guards the golden sequence: a turn that never fails emits no attempt
+        // event at all, however many retries are configured.
+        let s = session().await;
+        let engine = engine_for(Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![vec![
+                ChatChunk::TextDelta("ok".into()),
+                ChatChunk::Done,
+            ]]),
+        }))
+        .with_retry(RetryConfig {
+            max_retries: 9,
+            backoff_ms: 1,
+            backoff_factor: 1.0,
+        });
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+        assert!(attempts(&out).is_empty());
+        assert_eq!(out.events.len(), 8);
     }
 }

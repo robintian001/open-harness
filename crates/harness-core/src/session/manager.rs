@@ -88,6 +88,16 @@ impl SessionManager {
         Ok(report)
     }
 
+    /// Ask the turn running *in this process* for `id` to stop (§22 cancel
+    /// edge). Only a cached handle can own an in-flight turn, so a session that
+    /// was never opened here has nothing to cancel and reports `false`.
+    /// Abandoned turns from a crash are a different job — see
+    /// [`SessionManager::recover`].
+    pub async fn cancel(&self, id: SessionId) -> Result<bool> {
+        let handle = self.open.lock().await.get(&id).cloned();
+        Ok(handle.is_some_and(|session| session.cancel()))
+    }
+
     /// JSONL export of one session (§24 `session/export`).
     pub async fn export_jsonl(&self, id: SessionId) -> Result<Vec<u8>> {
         self.store.export_jsonl(id).await
