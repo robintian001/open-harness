@@ -32,6 +32,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # The workspace `rust-version` is the floor the resolved dependency tree
+  # actually imposes (uuid 1.30 asks for 1.89). Keep this in sync with
+  # Cargo.toml when a dependency raises its own MSRV.
+  msrv:
+    name: msrv (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +1.89 check --workspace --all-targets --locked
+
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -51,6 +63,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: cargo test --workspace --all-targets
 
+  # §20 latency budget: the projection assertions only mean something in an
+  # optimized build, and the debug thresholds are deliberately loose.
+  perf:
+    name: projection budget (§20)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p harness-persist --test projection -- --nocapture
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
@@ -59,7 +82,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check bans licenses sources
+          command: check bans licenses sources advisories
 
   # Architecture doc §35.2 rule: harness source must remain product-neutral.
   # Any literal `ADE` / `ade_` under crates/** fails the build.

@@ -1,6 +1,8 @@
-# cargo-deny configuration — M1 skeleton.
+# cargo-deny configuration.
 # See https://embarkstudios.github.io/cargo-deny/.
-# Tighten after M2 pulls in SQLite / axum / wasmtime.
+# Schema: cargo-deny 0.22+ (EmbarkStudios/cargo-deny#611) — anything not listed
+# under `[licenses].allow` is denied, so there is no `default`/`unlicensed` key
+# anymore.
 
 [graph]
 targets = [
@@ -18,9 +20,18 @@ wildcards = "allow"
 highlight = "all"
 skip-tree = []
 
+[advisories]
+version = 2
+# RUSTSEC-2026-0459: the SQLite bundled by libsqlite3-sys 0.30.x predates 3.54
+# and can return uninitialized page-cache bytes when a database is opened next
+# to a crafted `-wal` sibling. Local-only, and it requires the victim to open the
+# attacker's file pair; the sessions directory is owned by the harness user.
+# There is no in-range fix — sqlx 0.8 pins libsqlite3-sys ^0.30.1. Re-check when
+# the workspace moves to sqlx 0.9 (M3).
+ignore = ["RUSTSEC-2026-0459"]
+
 [licenses]
-default = "deny"
-unlicensed = "deny"
+version = 2
 confidence-threshold = 0.9
 allow = [
     "MIT",
@@ -30,9 +41,13 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-DFS-2016",
+    "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
     "MPL-2.0",
+    # webpki-roots (rustls trust anchors, via harness-llm's `openai` feature)
+    # ships the certificate bundle under this open data license.
+    "CDLA-Permissive-2.0",
 ]
 
 [[licenses.clarify]]

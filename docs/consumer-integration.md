@@ -56,6 +56,7 @@ harness-context = "0.2"
 **约定**
 
 - 版本号区间用语义化（`^0.2` 隐含 `>=0.2.0, <0.3.0`）；`0.x` 阶段的破坏性变更走 minor 号（M2 的 `SessionLog → Session`、`append` 变 async 即走此规则，见 §8）。
+- **MSRV = Rust 1.89**（`workspace.package.rust-version`），由依赖树本身决定（`uuid` 1.30 要求 1.89、`proptest` 1.12 要求 1.88、`url` 的 icu/idna 链要求 1.86+）；CI 有 `msrv` job 跑 `cargo +1.89 check --workspace --all-targets --locked`。提高 MSRV 走 minor。
 - **协议版本 ≠ 实现版本**：事件 payload 的 `@n` 后缀（`turn/start@1`）只随架构文档递增，与本 crate 版本独立。
 - 消费者**不得**通过 `path = "../open-harness/..."` 依赖内部路径（§35.5 禁止形态）。
 
@@ -264,6 +265,7 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
 
 | 项 | 状态 | 影响 |
 |---|---|---|
+| 投影性能 | 缓存路径达标（release 下 1 万事件 warm derive ≈ 17–21 ms，§20 门 100 ms）；**冷启动全量重放 ≈ 236 ms** 仍高于 §20 | 进程首次 `derive_history` 会走冷路径；消费者若想避开，自己保持 `session_projection` 不被 invalidate（或等 M8 的快照机制） |
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
 | 事件 `parent_event_id` | 写入通道已在 `Session::append_with_parent` 就绪，loop 仍不写 | 轨迹 DAG 视图在 §31.3-① 落地后才有意义 |
 | Scope 树（§16） | M2 恒 `local/default`，仅作为列存进 `events` / `session_meta` | 多租户鉴权走消费者自己那一层 |
@@ -272,6 +274,7 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
 | JSON-RPC 服务（§24） | 未落地（M3） | 能力已在库 / CLI 层可用，但没有跨进程通道 |
 | `replay_snapshots` 表 | 仅建表（§15.1 预留） | M2 不写入，消费者不要依赖其内容 |
 | Profile 层叠 / figment（§21） | 未接入 | 配置仍是 defaults + `HARNESS_*` env 覆盖，无 TOML 层叠 |
+| 依赖安全 | `sqlx 0.8` 锁定的 `libsqlite3-sys 0.30.x` 命中 RUSTSEC-2026-0459（SQLite < 3.54 的 WAL page-cache 未初始化内存），已在 `deny.toml` 显式 ignore 并写明理由 | 仅本地向量且需受害者主动打开攻击者的 `db` + `-wal` 配对；消费者若需立即修复，自带 `impl SessionPersistence` 并选已升级的依赖组合 |
 
 ---
 
@@ -288,7 +291,7 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
   - 上下文契约（estimator / budget / compaction）[`crates/harness-core/src/context.rs`](../crates/harness-core/src/context.rs) → 实现 [`crates/harness-context/src/compaction.rs`](../crates/harness-context/src/compaction.rs)、[`crates/harness-context/src/spill.rs`](../crates/harness-context/src/spill.rs)
   - 沙箱契约 [`crates/harness-sandbox/src/lib.rs`](../crates/harness-sandbox/src/lib.rs) → [`local.rs`](../crates/harness-sandbox/src/local.rs) / [`bwrap.rs`](../crates/harness-sandbox/src/bwrap.rs)
   - 工具流水线 [`crates/harness-tools/src/pipeline.rs`](../crates/harness-tools/src/pipeline.rs)、工具桥 [`crates/harness-tools/src/invoker.rs`](../crates/harness-tools/src/invoker.rs)
-- 端到端示例：[`crates/harness-cli/tests/e2e.rs`](../crates/harness-cli/tests/e2e.rs) 的 `golden_mock_chat_emits_expected_event_sequence`（SQLite 落盘 + 重新打开读回）与 `cli_exported_file_imports_back_event_for_event`（导出帧再导入）
+- 端到端示例：[`crates/harness-cli/tests/e2e.rs`](../crates/harness-cli/tests/e2e.rs) 的 `golden_mock_chat_emits_expected_event_sequence`（SQLite 落盘 + 重新打开读回）与 `cli_exported_file_imports_back_event_for_event`（导出帧再导入）；§20 投影延迟基准在 [`crates/harness-persist/tests/projection.rs`](../crates/harness-persist/tests/projection.rs)
 
 ---
 
@@ -298,3 +301,4 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
 |---|---|---|
 | 初稿 | 0.1.0（M1） | 首版；L1 嵌入式集成完整覆盖，L2/L3 契约表预留 |
 | M2 | 0.2.0 | 存储切到 SQLite 真源、会话 API 转 async；§4 示例重写，§5 补 `assistant/attempt@1` / `compaction/apply@1`，§6 标注能力已在库 / CLI 可用，§8 增加破坏性变更清单，§9 移除已落地条目（`derive_history` 线性限制、token 未计量、压缩未实现、`session/export` 未做） |
+| M2 收口 | 0.2.0 | MSRV 校正为 1.89（依赖树实测）+ CI `msrv` job；新增 §20 投影延迟基准，冷启动全量重放的超标值写进 §9 |

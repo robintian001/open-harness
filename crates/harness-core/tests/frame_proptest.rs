@@ -18,7 +18,7 @@ use harness_core::ids::{AgentId, MessageId, SessionId, TurnId};
 use proptest::prelude::*;
 
 fn sample_event(sid: SessionId, seq: u64) -> SessionEvent {
-    let payload = if seq % 2 == 0 {
+    let payload = if seq.is_multiple_of(2) {
         EventPayload::TurnStart(TurnStartPayload {
             turn_id: TurnId::new(),
             agent_id: AgentId::new(),

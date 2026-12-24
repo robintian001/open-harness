@@ -13,7 +13,10 @@ members = [
 [workspace.package]
 version      = "0.2.0"
 edition      = "2021"
-rust-version = "1.80"
+# MSRV: 1.89 — the floor the resolved dependency tree actually imposes (`uuid`
+# 1.30 asks for 1.89; `proptest` 1.12 for 1.88; `url`'s icu/idna chain for
+# 1.86+). Verified in CI with `cargo +1.89 check --workspace --all-targets`.
+rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
 repository   = "https://github.com/open-harness/open-harness"
 authors      = ["open-harness contributors"]

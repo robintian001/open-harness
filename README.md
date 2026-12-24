@@ -51,9 +51,16 @@ event to the session log — is now covered against the durable backend by
 
 ## Build & Run
 
+Rust **1.89** is the MSRV (`workspace.package.rust-version`) — the floor the
+resolved dependency tree imposes, `uuid` 1.30 being the binding constraint. CI
+checks it in a dedicated `msrv` job; development stays on `stable` via
+`rust-toolchain.toml`.
+
 ```bash
 cargo build --workspace
 cargo test  --workspace
+# §20 latency gate (projection over 10k events) — run it in release
+cargo test  --release -p harness-persist -- --nocapture
 cargo run   -p harness-cli -- chat --provider mock -- "读 README.md 内容"
 cargo run   -p harness-cli -- chat --provider mock --no-stream -- "读 README.md 内容"
 cargo run   -p harness-cli -- session list
