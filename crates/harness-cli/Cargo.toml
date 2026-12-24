@@ -18,6 +18,7 @@ harness-core  = { workspace = true }
 harness-llm   = { workspace = true }
 harness-tools = { workspace = true }
 harness-persist = { workspace = true }
+harness-sandbox = { workspace = true }
 tokio         = { workspace = true }
 anyhow        = { workspace = true }
 clap          = { workspace = true }

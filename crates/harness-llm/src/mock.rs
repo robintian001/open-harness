@@ -60,6 +60,48 @@ impl MockAdapter {
         Self::new(vec![turn1, turn2])
     }
 
+    /// Convenience for the §7-2 acceptance path: list the workspace, count the
+    /// lines of one file through the sandboxed shell, then answer. Only useful
+    /// when `bash` is enabled, since the second turn would otherwise be denied
+    /// by the pipeline's capability stage.
+    pub fn shell_scenario(path: impl Into<String>) -> Self {
+        let path = path.into();
+        let list = ToolCallId::new();
+        let shell = ToolCallId::new();
+        let turn1 = vec![
+            ChatChunk::TextDelta("先看看工作区里有什么。".into()),
+            ChatChunk::ToolCallStart {
+                tool_call_id: list,
+                name: "fs.list".into(),
+            },
+            ChatChunk::ToolCallArgsDelta {
+                tool_call_id: list,
+                delta: "{}".into(),
+            },
+            ChatChunk::ToolCallEnd { tool_call_id: list },
+            ChatChunk::Done,
+        ];
+        let turn2 = vec![
+            ChatChunk::ToolCallStart {
+                tool_call_id: shell,
+                name: "bash".into(),
+            },
+            ChatChunk::ToolCallArgsDelta {
+                tool_call_id: shell,
+                delta: format!("{{\"command\": \"wc -l < {path}\"}}"),
+            },
+            ChatChunk::ToolCallEnd {
+                tool_call_id: shell,
+            },
+            ChatChunk::Done,
+        ];
+        let turn3 = vec![
+            ChatChunk::TextDelta(format!("已列出工作区并统计了 {path} 的行数。")),
+            ChatChunk::Done,
+        ];
+        Self::new(vec![turn1, turn2, turn3])
+    }
+
     pub fn pop_turn(&self) -> Option<Vec<ChatChunk>> {
         let mut g = self.script.lock().expect("mock poisoned");
         if g.is_empty() {

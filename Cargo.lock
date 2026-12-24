@@ -778,6 +778,7 @@ dependencies = [
  "harness-core",
  "harness-llm",
  "harness-persist",
+ "harness-sandbox",
  "harness-tools",
  "serde_json",
  "tempfile",
@@ -887,6 +888,7 @@ dependencies = [
  "async-trait",
  "futures",
  "harness-core",
+ "harness-sandbox",
  "insta",
  "schemars",
  "serde",
@@ -895,6 +897,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

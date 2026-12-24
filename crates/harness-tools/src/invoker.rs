@@ -1,39 +1,82 @@
 //! Bridge from `harness_core::loop_engine::ToolInvoker` to our `ToolRegistry`.
 //!
-//! Lives here so `harness-core` does not need to depend on this crate.
+//! Lives here so `harness-core` does not need to depend on this crate. The
+//! invoker owns a §23 [`Pipeline`], which is where the workspace root, the
+//! sandbox backend, the capability set and the retry policy come from.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value as JsonValue;
-
+use harness_core::config::HarnessConfig;
 use harness_core::llm::ToolSpec;
 use harness_core::loop_engine::{InvokeOutcome, InvokeStatus, ToolInvoker};
+use harness_sandbox::Sandbox;
+use serde_json::Value as JsonValue;
 
-use crate::pipeline;
-use crate::registry::ToolRegistry;
+use crate::pipeline::{Pipeline, ToolStatus};
+use crate::registry::{ToolName, ToolRegistry};
 
 pub struct RegistryInvoker {
     registry: Arc<ToolRegistry>,
-    workspace_root: PathBuf,
+    pipeline: Pipeline,
 }
 
 impl RegistryInvoker {
-    pub fn new(registry: Arc<ToolRegistry>, workspace_root: impl Into<PathBuf>) -> Self {
-        Self {
-            registry,
-            workspace_root: workspace_root.into(),
-        }
+    /// The M1-shaped constructor: a workspace and, if the host has one, the
+    /// §5.2 backend dangerous tools must run behind.
+    pub fn new(
+        registry: Arc<ToolRegistry>,
+        workspace_root: impl Into<std::path::PathBuf>,
+        sandbox: Option<Arc<dyn Sandbox>>,
+    ) -> Self {
+        let pipeline = match sandbox {
+            Some(sb) => Pipeline::new(workspace_root).with_sandbox(sb),
+            None => Pipeline::new(workspace_root),
+        };
+        Self { registry, pipeline }
+    }
+
+    /// Full control over every §23 input.
+    pub fn with_pipeline(registry: Arc<ToolRegistry>, pipeline: Pipeline) -> Self {
+        Self { registry, pipeline }
+    }
+
+    /// Wire the invoker from a loaded configuration: capability, retry and
+    /// sandbox limits come from it (§29).
+    pub fn from_config(
+        cfg: &HarnessConfig,
+        registry: Arc<ToolRegistry>,
+        sandbox: Option<Arc<dyn Sandbox>>,
+    ) -> Self {
+        let pipeline = Pipeline::new(cfg.workspace.clone())
+            .with_sandbox_config(cfg.sandbox.clone())
+            .with_capabilities(&cfg.tools)
+            .with_retry(cfg.retry.clone());
+        let pipeline = match sandbox {
+            Some(sb) => pipeline.with_sandbox(sb),
+            None => pipeline,
+        };
+        Self { registry, pipeline }
+    }
+
+    pub fn pipeline(&self) -> &Pipeline {
+        &self.pipeline
     }
 }
 
 #[async_trait]
 impl ToolInvoker for RegistryInvoker {
+    /// Only tools the §23 `capability` stage would actually let through. The
+    /// model is not offered a shell it cannot use.
     fn tool_specs(&self) -> Vec<ToolSpec> {
         self.registry
             .schemas()
             .into_iter()
+            .filter(|s| {
+                self.pipeline
+                    .capability
+                    .permits(s.name.as_str(), s.dangerous)
+            })
             .map(|s| ToolSpec {
                 name: s.name.to_string(),
                 description: s.description,
@@ -43,18 +86,16 @@ impl ToolInvoker for RegistryInvoker {
     }
 
     fn has_tool(&self, name: &str) -> bool {
-        self.registry
-            .get(&crate::registry::ToolName::new(name))
-            .is_some()
+        self.registry.get(&ToolName::new(name)).is_some()
     }
 
     async fn invoke(&self, name: &str, arguments: JsonValue) -> InvokeOutcome {
-        let key = crate::registry::ToolName::new(name);
-        match pipeline::run(&self.registry, &self.workspace_root, &key, arguments).await {
+        let key = ToolName::new(name);
+        match crate::pipeline::run(&self.registry, &self.pipeline, &key, arguments).await {
             Ok(rec) => InvokeOutcome {
                 status: match rec.status {
-                    crate::pipeline::ToolStatus::Ok => InvokeStatus::Ok,
-                    crate::pipeline::ToolStatus::Error => InvokeStatus::Error,
+                    ToolStatus::Ok => InvokeStatus::Ok,
+                    ToolStatus::Error => InvokeStatus::Error,
                 },
                 content: rec.output.as_str().to_string(),
                 truncated: matches!(
@@ -67,13 +108,18 @@ impl ToolInvoker for RegistryInvoker {
                 duration_ms: rec.duration_ms,
                 error: rec.error,
             },
-            Err(e) => InvokeOutcome {
-                status: InvokeStatus::Error,
-                content: format!("error: {e}"),
-                truncated: false,
-                duration_ms: 0,
-                error: Some(e.to_string()),
-            },
+            Err(e) => {
+                // A refusal never reached the tool, so the stage is part of the
+                // message: `capability denied: ...` reads differently from an
+                // execution failure in `tool/result@1`.
+                InvokeOutcome {
+                    status: InvokeStatus::Error,
+                    content: format!("error: {e}"),
+                    truncated: false,
+                    duration_ms: 0,
+                    error: Some(e.to_string()),
+                }
+            }
         }
     }
 }
@@ -82,13 +128,84 @@ impl ToolInvoker for RegistryInvoker {
 mod tests {
     use super::*;
     use crate::default_registry;
+    use harness_core::config::ToolConfig;
+    use harness_sandbox::LocalSandbox;
+    use serde_json::json;
 
     #[test]
-    fn specs_include_fs_read() {
-        let inv = RegistryInvoker::new(Arc::new(default_registry()), std::env::temp_dir());
+    fn specs_include_the_file_tools_and_exclude_the_shell() {
+        let inv = RegistryInvoker::new(Arc::new(default_registry()), std::env::temp_dir(), None);
         let names: Vec<_> = inv.tool_specs().into_iter().map(|s| s.name).collect();
         assert!(names.iter().any(|n| n == "fs.read"));
+        assert!(names.iter().any(|n| n == "fs.write"));
+        assert!(names.iter().any(|n| n == "fs.list"));
+        // bash is not registered at all in the default registry.
+        assert!(!names.iter().any(|n| n == "bash"));
         assert!(inv.has_tool("fs.read"));
         assert!(!inv.has_tool("no.such"));
+    }
+
+    #[tokio::test]
+    async fn a_disabled_tool_is_offered_to_nobody_and_denied_anyway() {
+        let mut cfg = HarnessConfig::default();
+        cfg.tools = vec![
+            ToolConfig::new("fs.read", false),
+            ToolConfig::new("fs.list", true),
+        ];
+        let inv = RegistryInvoker::from_config(
+            &cfg,
+            Arc::new(crate::registry_for(&cfg)),
+            Some(Arc::new(LocalSandbox::new(cfg.workspace.clone()))),
+        );
+        let names: Vec<_> = inv.tool_specs().into_iter().map(|s| s.name).collect();
+        assert!(names.contains(&"fs.list".to_string()));
+        assert!(
+            !names.contains(&"fs.read".to_string()),
+            "a disabled tool must not be advertised: {names:?}"
+        );
+        assert!(!names.contains(&"bash".to_string()));
+
+        // And calling it directly is refused before the tool runs.
+        let out = inv.invoke("fs.read", json!({"path": "x"})).await;
+        assert_eq!(out.status, InvokeStatus::Error);
+        assert!(out.error.unwrap().contains("capability denied"));
+    }
+
+    #[tokio::test]
+    async fn a_configured_shell_call_runs_behind_the_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = HarnessConfig::default();
+        cfg.workspace = dir.path().to_path_buf();
+        cfg.tools = vec![ToolConfig::new("bash", true)];
+        cfg.sandbox.timeout_ms = 20_000;
+        let inv = RegistryInvoker::from_config(
+            &cfg,
+            Arc::new(crate::registry_for(&cfg)),
+            Some(Arc::new(LocalSandbox::new(dir.path()))),
+        );
+        assert!(inv.tool_specs().into_iter().any(|s| s.name == "bash"));
+        let out = inv
+            .invoke("bash", json!({"command": "echo from-bash"}))
+            .await;
+        assert_eq!(out.status, InvokeStatus::Ok, "{:?}", out.error);
+        assert_eq!(out.content.trim(), "from-bash");
+    }
+
+    #[tokio::test]
+    async fn a_shell_call_without_a_backend_reports_the_missing_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = HarnessConfig::default();
+        cfg.workspace = dir.path().to_path_buf();
+        cfg.tools = vec![ToolConfig::new("bash", true)];
+        let inv = RegistryInvoker::from_config(&cfg, Arc::new(crate::registry_for(&cfg)), None);
+        let out = inv.invoke("bash", json!({"command": "touch nope"})).await;
+        assert_eq!(out.status, InvokeStatus::Error);
+        assert!(
+            out.error.as_deref().is_some_and(|e| e.contains("sandbox")),
+            "{:?}",
+            out.error
+        );
+        // Refusing for lack of a boundary must not have run the command.
+        assert!(!dir.path().join("nope").exists());
     }
 }

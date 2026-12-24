@@ -1,18 +1,20 @@
 //! Tool trait + schema + context types (see architecture §5, §28).
 //!
-//! M1 keeps the surface minimal: `Tool::run` returns a text blob and a
-//! `truncated` flag; structured / binary output lands with the sandbox work
-//! in §5.2.
+//! `Tool::run` returns a text blob and a `truncated` flag. §5.2 landed with M2,
+//! so a tool now also receives the execution boundary it is allowed to use.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_sandbox::SandboxSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 
 use crate::registry::ToolName;
+use harness_sandbox::Sandbox;
 
 /// JSON-Schema describing a tool's arguments, embedded verbatim in the
 /// `tools[]` field sent to the LLM.
@@ -27,7 +29,7 @@ pub struct ToolSchema {
     pub dangerous: bool,
     #[serde(default)]
     pub needs_sandbox: bool,
-    /// Capability hint for §13 approval — M1 ignores.
+    /// Capability hint for §13 approval — M2 uses it to deny by default.
     #[serde(default)]
     pub network: bool,
 }
@@ -37,6 +39,31 @@ pub struct ToolContext<'a> {
     pub workspace_root: &'a Path,
     /// Optional per-tool scratch dir under `.harness/tool-scratch/<call_id>`.
     pub scratch_dir: Option<PathBuf>,
+    /// The §5.2 boundary a dangerous tool must run behind. `None` means the
+    /// host wired no sandbox, and such a tool has to refuse instead of
+    /// executing bare.
+    pub sandbox: Option<&'a Arc<dyn Sandbox>>,
+    /// Limits resolved by the §23 `sandbox_prepare` stage. A tool that runs
+    /// anything outside the process inherits these instead of picking its own.
+    pub sandbox_spec: SandboxSpec,
+}
+
+impl<'a> ToolContext<'a> {
+    pub fn new(workspace_root: &'a Path) -> Self {
+        Self {
+            workspace_root,
+            scratch_dir: None,
+            sandbox: None,
+            sandbox_spec: SandboxSpec::default(),
+        }
+    }
+
+    pub fn sandboxed(workspace_root: &'a Path, sandbox: &'a Arc<dyn Sandbox>) -> Self {
+        Self {
+            sandbox: Some(sandbox),
+            ..Self::new(workspace_root)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -69,8 +96,52 @@ pub enum ToolError {
     PathEscapesRoot,
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    /// The §23 `execute` stage may re-issue a call that hit this (§7-2).
+    /// `partial` keeps whatever the command printed before it ran out of time:
+    /// a truncated build log is still information (§12).
+    #[error("timed out after {ms} ms")]
+    TimedOut { ms: u64, partial: String },
+    /// The sandbox itself failed (missing backend, spawn or mount error).
+    #[error("sandbox failure: {0}")]
+    Sandbox(String),
     #[error("tool execution failed: {0}")]
     Other(String),
+}
+
+impl ToolError {
+    /// The message handed to the model: the failure plus any partial output.
+    pub fn detail(&self) -> String {
+        match self {
+            ToolError::TimedOut { ms, partial } if !partial.is_empty() => {
+                format!("timed out after {ms} ms; partial output:\n{partial}")
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// Transient enough that the `execute` stage should try again (§23).
+    pub fn retryable(&self) -> bool {
+        match self {
+            ToolError::TimedOut { .. } => true,
+            ToolError::Io(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            _ => false,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            ToolError::InvalidArguments(_) => "invalid_arguments",
+            ToolError::Io(_) => "io",
+            ToolError::PathEscapesRoot => "path_escapes_root",
+            ToolError::Serde(_) => "serde",
+            ToolError::TimedOut { .. } => "timed_out",
+            ToolError::Sandbox(_) => "sandbox",
+            ToolError::Other(_) => "other",
+        }
+    }
 }
 
 pub type ToolResult = Result<ToolOutput, ToolError>;

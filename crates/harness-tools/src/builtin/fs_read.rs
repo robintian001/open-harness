@@ -1,8 +1,7 @@
 //! `fs.read` — read a UTF-8 text file inside the workspace root.
 //!
-//! M1 keeps the sandbox guarantee minimal: reject any path that canonicalizes
-//! outside `ctx.workspace_root`. Full cap-std / WASI sandboxing lands in
-//! §5.2 (M3+).
+//! The §5.2 guarantee for reads is the workspace prefix: any path that
+//! canonicalizes outside `ctx.workspace_root` is rejected before it is opened.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -96,7 +95,9 @@ impl Tool for FsReadTool {
 /// Reject paths containing `..` at any segment, canonicalize the joined
 /// result, and require it to be a descendant of `root`. Returns the
 /// canonicalized path.
-fn resolve_within(root: &Path, rel: &Path) -> Result<PathBuf, ToolError> {
+///
+/// Shared by the file tools: every one of them promises the same prefix (§5.2).
+pub(crate) fn resolve_within(root: &Path, rel: &Path) -> Result<PathBuf, ToolError> {
     if rel.is_absolute() {
         return Err(ToolError::PathEscapesRoot);
     }
@@ -136,10 +137,7 @@ mod tests {
     use tempfile::tempdir;
 
     fn ctx(root: &Path) -> ToolContext<'_> {
-        ToolContext {
-            workspace_root: root,
-            scratch_dir: None,
-        }
+        ToolContext::new(root)
     }
 
     #[tokio::test]

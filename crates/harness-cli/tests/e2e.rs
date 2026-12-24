@@ -37,6 +37,7 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     let invoker = Arc::new(RegistryInvoker::new(
         Arc::new(default_registry()),
         workspace,
+        None,
     ));
     let cfg = HarnessConfig::default();
     let engine = AgentLoop::new(adapter, invoker, &cfg.llm);

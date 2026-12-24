@@ -70,6 +70,15 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// Inject the shell tool (§5.2).
+    ///
+    /// No backend handle is captured here: the pipeline hands the boundary to
+    /// the tool per call (§23 `sandbox_prepare`), so swapping bubblewrap for the
+    /// local backend — or refusing to give one — stays the host's decision.
+    pub fn register_bash(&mut self) -> Result<(), RegistryError> {
+        self.register(std::sync::Arc::new(crate::builtin::BashTool::new()))
+    }
+
     pub fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
     }

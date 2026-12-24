@@ -253,11 +253,30 @@ impl Default for HarnessConfig {
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             session: SessionConfig::with_default_dir(),
             llm: LlmConfig::default(),
-            tools: vec![ToolConfig {
-                name: "fs.read".into(),
-                enabled: true,
-                max_concurrency: DEFAULT_TOOL_CONCURRENCY,
-            }],
+            tools: vec![
+                ToolConfig {
+                    name: "fs.read".into(),
+                    enabled: true,
+                    max_concurrency: DEFAULT_TOOL_CONCURRENCY,
+                },
+                ToolConfig {
+                    name: "fs.write".into(),
+                    enabled: true,
+                    max_concurrency: DEFAULT_TOOL_CONCURRENCY,
+                },
+                ToolConfig {
+                    name: "fs.list".into(),
+                    enabled: true,
+                    max_concurrency: DEFAULT_TOOL_CONCURRENCY,
+                },
+                // §5.2/§13: a shell is only reachable when the operator opts in,
+                // so the entry exists but stays disabled by default.
+                ToolConfig {
+                    name: "bash".into(),
+                    enabled: false,
+                    max_concurrency: DEFAULT_TOOL_CONCURRENCY,
+                },
+            ],
             retry: RetryConfig::default(),
             sandbox: SandboxConfig::default(),
         }
@@ -305,6 +324,20 @@ impl HarnessConfig {
                 None => tracing::warn!(value = v, "ignoring unknown HARNESS_SANDBOX_BACKEND"),
             }
         }
+        if let Ok(v) = std::env::var("HARNESS_ENABLE_BASH") {
+            let on = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+            match cfg.tools.iter_mut().find(|t| t.name == "bash") {
+                Some(t) => t.enabled = on,
+                None => {
+                    let mut t = ToolConfig::new("bash", on);
+                    t.max_concurrency = DEFAULT_TOOL_CONCURRENCY;
+                    cfg.tools.push(t);
+                }
+            }
+        }
         if let Ok(v) = std::env::var("HARNESS_TOOL_CONCURRENCY") {
             match v.trim().parse::<usize>() {
                 Ok(n) if n > 0 => {
@@ -328,6 +361,12 @@ impl HarnessConfig {
             .filter(|n| *n > 0)
             .max()
             .unwrap_or(DEFAULT_TOOL_CONCURRENCY)
+    }
+
+    /// What the configuration says about one tool, `None` when it says nothing
+    /// (§23 `capability`).
+    pub fn tool(&self, name: &str) -> Option<&ToolConfig> {
+        self.tools.iter().find(|t| t.name == name)
     }
 }
 
@@ -403,18 +442,40 @@ mod tests {
     }
 
     #[test]
+    fn bash_is_registered_but_off_until_the_environment_enables_it() {
+        let cfg = HarnessConfig::default();
+        // The file tools ship enabled; the shell does not (§13 lands in M3).
+        for name in ["fs.read", "fs.write", "fs.list"] {
+            assert!(
+                cfg.tool(name).is_some_and(|t| t.enabled),
+                "{name} should be enabled by default"
+            );
+        }
+        assert!(cfg.tool("bash").is_some_and(|t| !t.enabled));
+    }
+
+    #[test]
     fn tool_concurrency_widest_wins_and_zero_inherits() {
         let mut cfg = HarnessConfig::default();
+        // Every built-in carries its own bound; the loop only has one semaphore.
+        assert_eq!(cfg.tools.len(), 4);
         assert_eq!(cfg.max_tool_concurrency(), DEFAULT_TOOL_CONCURRENCY);
-        cfg.tools[0].max_concurrency = 2;
+        for t in cfg.tools.iter_mut() {
+            t.max_concurrency = 2;
+        }
         assert_eq!(cfg.max_tool_concurrency(), 2);
-        cfg.tools[0].max_concurrency = 0;
+        for t in cfg.tools.iter_mut() {
+            t.max_concurrency = 0;
+        }
         assert_eq!(cfg.max_tool_concurrency(), DEFAULT_TOOL_CONCURRENCY);
         // The widest configured bound governs the shared semaphore.
         cfg.tools[0].max_concurrency = 3;
-        let mut bash = ToolConfig::new("bash", false);
-        bash.max_concurrency = 1;
-        cfg.tools.push(bash);
         assert_eq!(cfg.max_tool_concurrency(), 3);
+        // A disabled tool still contributes its bound, which is why the
+        // pipeline (not the loop) is the place that refuses it.
+        let mut extra = ToolConfig::new("custom", false);
+        extra.max_concurrency = 7;
+        cfg.tools.push(extra);
+        assert_eq!(cfg.max_tool_concurrency(), 7);
     }
 }

@@ -22,7 +22,8 @@ use harness_core::session::manager::SessionManager;
 use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
 use harness_persist::{InMemoryPersistence, SqlitePersistence};
-use harness_tools::{default_registry, RegistryInvoker};
+use harness_sandbox::Sandbox;
+use harness_tools::{registry_for, RegistryInvoker};
 
 mod print;
 
@@ -112,12 +113,31 @@ async fn build_store(cfg: &HarnessConfig) -> Result<Arc<dyn SessionPersistence>>
     }
 }
 
+/// The §5.2 boundary dangerous tools run behind. `auto` picks bubblewrap where
+/// it works and falls back to the in-process limiter elsewhere, so this never
+/// fails a run — the fallback itself is reported through `tracing::warn!`.
+async fn build_sandbox(cfg: &HarnessConfig) -> Arc<dyn Sandbox> {
+    harness_sandbox::build(&cfg.sandbox, cfg.workspace.clone()).await
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Warnings and above go to stderr, so `--json` stdout stays a clean event
+    // stream. `RUST_LOG` overrides the default when a caller wants more.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let cli = Cli::parse();
     let cfg = load_config(&cli);
 
-    let registry = Arc::new(default_registry());
+    // The registry follows the configuration: `bash` is only registered when the
+    // operator enabled it (§5.2, §29).
+    let registry = Arc::new(registry_for(&cfg));
     let result = run(cli, cfg, registry).await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -176,9 +196,15 @@ async fn run(
             let session = mgr.open(sid).await?;
             let prompt = input.join(" ");
 
-            // Mock path: use fs_read_scenario so a fresh user still gets a
-            // working turn. Real OpenAI path: build from env.
+            // Mock path: use a scripted tool-using reply so a fresh user still
+            // gets a working turn. With the shell enabled the script exercises
+            // the real §23 pipeline end to end (fs.list → bash → answer).
+            let bash_enabled = cfg.tool("bash").is_some_and(|t| t.enabled);
             let adapter = match cfg.llm.provider {
+                LlmProviderKind::Mock if bash_enabled => {
+                    Arc::new(MockAdapter::shell_scenario("README.md"))
+                        as Arc<dyn harness_core::llm::LlmAdapter>
+                }
                 LlmProviderKind::Mock => Arc::new(MockAdapter::fs_read_scenario(
                     "README.md",
                     "(mock reply to CLI)",
@@ -188,7 +214,12 @@ async fn run(
                     build_adapter(&cfg.llm).map_err(|e| CoreError::Config(e.to_string()))?
                 }
             };
-            let invoker = Arc::new(RegistryInvoker::new(registry, cfg.workspace.clone()));
+            let sandbox = build_sandbox(&cfg).await;
+            let invoker = Arc::new(RegistryInvoker::from_config(
+                &cfg,
+                registry.clone(),
+                Some(sandbox),
+            ));
             let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm)
                 .with_tool_concurrency(cfg.max_tool_concurrency())
                 .with_retry(cfg.retry.clone());
@@ -299,13 +330,45 @@ async fn run(
         },
         Cmd::Tools { sub } => match sub {
             ToolsCmd::List => {
+                let sandbox = build_sandbox(&cfg).await;
                 let schemas = registry.schemas();
-                let v = serde_json::to_value(&schemas).unwrap();
-                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                if cli.json {
+                    let v = serde_json::to_value(&schemas).unwrap();
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                    println!("# sandbox backend: {}", sandbox.name());
+                    return Ok(());
+                }
+                // §23 capability is what the pipeline would really allow, so a
+                // registered-but-disabled tool is visible instead of hidden.
+                let capability = harness_tools::Capability::from_configs(&cfg.tools);
+                println!("sandbox backend: {}", sandbox.name());
+                println!(
+                    "{:<10} {:<8} {:<10} {:<8} {:<8} {}",
+                    "NAME", "ENABLED", "DANGEROUS", "SANDBOX", "NETWORK", "DESCRIPTION"
+                );
+                for s in &schemas {
+                    println!(
+                        "{:<10} {:<8} {:<10} {:<8} {:<8} {}",
+                        s.name,
+                        yes(capability.permits(s.name.as_str(), s.dangerous)),
+                        yes(s.dangerous),
+                        yes(s.needs_sandbox),
+                        yes(s.network),
+                        s.description
+                    );
+                }
             }
         },
     }
     Ok(())
+}
+
+fn yes(flag: bool) -> &'static str {
+    if flag {
+        "yes"
+    } else {
+        "no"
+    }
 }
 
 fn emit_json<W: std::io::Write>(ev: &SessionEvent, w: &mut W) {
