@@ -5,9 +5,10 @@ pub mod payload;
 
 pub use frame::{decode_line, encode_line, MAX_FRAME_LEN};
 pub use payload::{
-    AssistantAttemptPayload, AssistantMessagePayload, AttachmentRef, AttemptStatus, Content,
-    EventPayload, FinishReason, IntentVersionRef, RequestContextPayload, RequestHeaderPayload,
-    StepEndPayload, StepStartPayload, StepStatus, ToolCallPayload, ToolCallRef, ToolResultPayload,
+    AssistantAttemptPayload, AssistantMessagePayload, AttachmentRef, AttemptStatus,
+    CompactionApplyPayload, CompactionStrategy, Content, EventPayload, FinishReason,
+    IntentVersionRef, RequestContextPayload, RequestHeaderPayload, StepEndPayload,
+    StepStartPayload, StepStatus, ToolCallPayload, ToolCallRef, ToolResultPayload,
     ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
 };
 

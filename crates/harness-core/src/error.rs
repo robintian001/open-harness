@@ -24,16 +24,26 @@ impl ErrorInfo {
     }
 }
 
-/// RPC / event error code constants (subset for M1; §24.2).
+/// RPC / event error code constants (§24.2).
 pub mod codes {
     pub const SESSION_NOT_FOUND: i64 = 1001;
     pub const UNAUTHORIZED: i64 = 1002;
     pub const SCOPE_DENIED: i64 = 1003;
     pub const APPROVAL_REQUIRED: i64 = 1004;
+    /// Also serves as `TOOL_CAPABILITY_DENIED` (§24.2 collapses both).
     pub const TOOL_NOT_FOUND: i64 = 1005;
     pub const BUDGET_EXCEEDED: i64 = 1006;
     pub const BUSY: i64 = 1007;
-    // 1008–1012 land with §31.3-⑤ consumers.
+    pub const INTENT_VERSION_STALE: i64 = 1008;
+    pub const TASK_GATE_UNMET: i64 = 1009;
+    pub const REPLAY_READONLY: i64 = 1010;
+    pub const CHECKPOINT_WAITING: i64 = 1011;
+    pub const ATTRIBUTION_MISS: i64 = 1012;
+    /// Storage-layer failures, including a turn closed by crash recovery
+    /// (§15.2). Not part of the §24.2 RPC table; kept out of the 10xx
+    /// attribution range collision by using the persistence block.
+    pub const PERSISTENCE_INTERRUPTED: i64 = 2001;
+    pub const PERSISTENCE_BACKEND: i64 = 2002;
 }
 
 /// Errors raised by the JSONL frame codec (§17.1 length prefix + checksum).
@@ -70,6 +80,8 @@ pub enum CoreError {
     UnknownTool(String),
     #[error("busy: a turn is already running in this session")]
     Busy,
+    #[error("persistence error: {0}")]
+    Persistence(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

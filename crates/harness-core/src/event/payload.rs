@@ -3,13 +3,16 @@
 //! M1 covers only the events needed to run a single turn with one tool call:
 //! `turn/start`, `turn/end`, `step/start`, `step/end`, `user/message`,
 //! `assistant/message`, `assistant/attempt`, `tool/call`, `tool/result`,
-//! `request/header`, `request/context`. Governance / orchestration events
-//! (`approval/*`, `subagent/*`, `update/*`, `file/change@1`, `gate/result@1`
-//! …) land in later milestones per §31.3.
+//! `request/header`, `request/context`, plus `compaction/apply` (§17.3, which
+//! the projection fold must understand from the moment cached projections
+//! exist). Governance / orchestration events (`approval/*`, `subagent/*`,
+//! `update/*`, `file/change@1`, `gate/result@1` …) land in later milestones
+//! per §31.3.
 
 use crate::error::ErrorInfo;
 use crate::ids::{
-    AgentId, IntentId, IntentVersion, MessageId, ModelId, StepId, ToolCallId, TurnId,
+    AgentId, CompactionId, ContentRef, IntentId, IntentVersion, MessageId, ModelId, StepId,
+    ToolCallId, TurnId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -223,6 +226,49 @@ pub struct RequestContextPayload {
 
 // --- envelope of the tagged payload union ---------------------------------
 
+/// Compression strategy that produced a `compaction/apply@1` (§17.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStrategy {
+    Basic,
+    ToolResultPrune,
+    ImageOffload,
+}
+
+impl CompactionStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompactionStrategy::Basic => "basic",
+            CompactionStrategy::ToolResultPrune => "tool_result_prune",
+            CompactionStrategy::ImageOffload => "image_offload",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "basic" => Some(CompactionStrategy::Basic),
+            "tool_result_prune" => Some(CompactionStrategy::ToolResultPrune),
+            "image_offload" => Some(CompactionStrategy::ImageOffload),
+            _ => None,
+        }
+    }
+}
+
+/// `compaction/apply@1` — fields exactly as §17.3. The summary body itself
+/// lives outside the log (spill file, §12); the event only carries the
+/// reference, so the log stays the single source of truth while remaining
+/// small enough to replay.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct CompactionApplyPayload {
+    pub compaction_id: CompactionId,
+    pub strategy: CompactionStrategy,
+    /// Inclusive `(from_seq, to_seq)` of the events folded away.
+    pub range: (u64, u64),
+    pub summary_ref: ContentRef,
+    pub saved_tokens: u32,
+}
+
 /// Discriminated union of every M1 event payload, tagged on-wire by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", content = "data")]
@@ -249,6 +295,8 @@ pub enum EventPayload {
     RequestHeader(RequestHeaderPayload),
     #[serde(rename = "request/context@1")]
     RequestContext(RequestContextPayload),
+    #[serde(rename = "compaction/apply@1")]
+    CompactionApply(CompactionApplyPayload),
 }
 
 /// Convenience for `(IntentId, IntentVersion)` stored in envelope when set.

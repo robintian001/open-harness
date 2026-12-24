@@ -18,7 +18,7 @@ use futures::StreamExt;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 
-use crate::chat::ChatMessage;
+use crate::chat::{context_hash, estimate_tokens, ChatMessage};
 use crate::config::LlmConfig;
 use crate::error::ErrorInfo;
 use crate::event::payload::{
@@ -29,7 +29,7 @@ use crate::event::payload::{
 use crate::event::SessionEvent;
 use crate::ids::{AgentId, MessageId, StepId, ToolCallId, TurnId};
 use crate::llm::{ChatChunk, ChatRequest, LlmAdapter, LlmError, ToolSpec};
-use crate::session::SessionLog;
+use crate::session::Session;
 
 /// Loop-facing abstraction over the tool registry so `harness-core` does not
 /// have to depend on `harness-tools`. Implemented by the CLI bridge.
@@ -98,12 +98,12 @@ pub struct AgentLoop {
 /// and may drive several sessions concurrently, so the events of one turn
 /// are accumulated here (owned by `run_turn`) instead of on the loop itself.
 struct TurnRecorder<'a> {
-    session: &'a SessionLog,
+    session: &'a Session,
     events: Vec<SessionEvent>,
 }
 
 impl<'a> TurnRecorder<'a> {
-    fn new(session: &'a SessionLog) -> Self {
+    fn new(session: &'a Session) -> Self {
         Self {
             session,
             events: Vec::new(),
@@ -111,8 +111,8 @@ impl<'a> TurnRecorder<'a> {
     }
 
     /// Append one event to the durable log and remember it for this turn.
-    fn emit(&mut self, payload: EventPayload) -> Result<SessionEvent, LoopError> {
-        let ev = self.session.append(payload)?;
+    async fn emit(&mut self, payload: EventPayload) -> Result<SessionEvent, LoopError> {
+        let ev = self.session.append(payload).await?;
         self.events.push(ev.clone());
         Ok(ev)
     }
@@ -148,7 +148,7 @@ impl AgentLoop {
     /// Execute one turn end-to-end, appending every event to `session`.
     pub async fn run_turn(
         &self,
-        session: &SessionLog,
+        session: &Session,
         user_input: &str,
     ) -> Result<TurnOutcome, LoopError> {
         let turn_id = TurnId::new();
@@ -160,7 +160,8 @@ impl AgentLoop {
             message_id: user_msg_id,
             content: Content::text(user_input),
             attachments: Vec::new(),
-        }))?;
+        }))
+        .await?;
 
         // 2. append turn/start@1
         rec.emit(EventPayload::TurnStart(TurnStartPayload {
@@ -168,9 +169,10 @@ impl AgentLoop {
             agent_id: self.agent_id,
             cause: TurnCause::UserInput,
             input: Some(user_msg_id),
-        }))?;
+        }))
+        .await?;
 
-        let mut history = session.derive_history()?;
+        let mut history = session.derive_history().await?;
         let mut step_count: u32 = 0;
         let mut final_text = String::new();
         let mut status = TurnStatus::Completed;
@@ -195,10 +197,11 @@ impl AgentLoop {
                     step_id,
                     model: self.model.clone(),
                 },
-            ))?;
+            ))
+            .await?;
 
             // 3. request/context@1 (context_hash = stable hash of history len + last seq)
-            let ctx_hash = derive_context_hash(&history);
+            let ctx_hash = context_hash(&history);
             let ctx_msg_ids: Vec<MessageId> = (0..history.len())
                 .map(|i| MessageId::from_uuid(uuid::Uuid::from_u128(i as u128)))
                 .collect();
@@ -209,7 +212,8 @@ impl AgentLoop {
                     messages: ctx_msg_ids,
                     tokens: estimate_tokens(&history),
                 },
-            ))?;
+            ))
+            .await?;
             rec.emit(EventPayload::RequestHeader(
                 crate::event::payload::RequestHeaderPayload {
                     step_id,
@@ -218,7 +222,8 @@ impl AgentLoop {
                     max_tokens: self.max_tokens,
                     budget_before: estimate_tokens(&history),
                 },
-            ))?;
+            ))
+            .await?;
 
             // 4. call LLM and stream chunks
             let messages = self.build_messages(&history);
@@ -236,7 +241,8 @@ impl AgentLoop {
                             tool_calls: 0,
                             status: crate::event::payload::StepStatus::Error,
                         },
-                    ))?;
+                    ))
+                    .await?;
                     break;
                 }
             };
@@ -292,7 +298,8 @@ impl AgentLoop {
                 },
                 finish_reason: finish,
                 tool_calls: tool_refs.clone(),
-            }))?;
+            }))
+            .await?;
 
             // 6. no tool calls → step/end + turn/end
             if tool_refs.is_empty() {
@@ -303,7 +310,8 @@ impl AgentLoop {
                         tool_calls: 0,
                         status: crate::event::payload::StepStatus::Completed,
                     },
-                ))?;
+                ))
+                .await?;
                 break;
             }
 
@@ -316,7 +324,8 @@ impl AgentLoop {
                     step_id,
                     tool_name: name.clone(),
                     arguments: tr.arguments.clone(),
-                }))?;
+                }))
+                .await?;
 
                 let outcome = if !self.tools.has_tool(&name) {
                     InvokeOutcome {
@@ -343,7 +352,8 @@ impl AgentLoop {
                     error: outcome.error.as_ref().map(|m| {
                         ErrorInfo::new(crate::error::codes::TOOL_NOT_FOUND, m.clone(), false)
                     }),
-                }))?;
+                }))
+                .await?;
             }
 
             // History is re-derived from the event log rather than accumulated
@@ -351,7 +361,7 @@ impl AgentLoop {
             // next request always matches what a replay would produce.
             // `harness-persist` turns this into an incremental projection
             // update (M2 PR-3/4).
-            history = session.derive_history()?;
+            history = session.derive_history().await?;
 
             rec.emit(EventPayload::StepEnd(
                 crate::event::payload::StepEndPayload {
@@ -359,7 +369,8 @@ impl AgentLoop {
                     tool_calls: tool_refs.len() as u32,
                     status: crate::event::payload::StepStatus::Completed,
                 },
-            ))?;
+            ))
+            .await?;
         }
 
         rec.emit(EventPayload::TurnEnd(TurnEndPayload {
@@ -367,7 +378,8 @@ impl AgentLoop {
             status,
             steps: step_count,
             error: err_info.clone(),
-        }))?;
+        }))
+        .await?;
 
         Ok(TurnOutcome {
             turn_id,
@@ -389,34 +401,6 @@ impl AgentLoop {
     }
 }
 
-fn derive_context_hash(history: &[ChatMessage]) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    history.len().hash(&mut h);
-    for m in history {
-        m.role.hash(&mut h);
-        if let Content::Text { text } = &m.content {
-            text.hash(&mut h);
-        }
-        for tc in &m.tool_calls {
-            tc.name.hash(&mut h);
-            tc.arguments.to_string().hash(&mut h);
-        }
-    }
-    format!("{:016x}", h.finish())
-}
-
-fn estimate_tokens(history: &[ChatMessage]) -> u32 {
-    let mut chars = 0usize;
-    for m in history {
-        if let Content::Text { text } = &m.content {
-            chars += text.len();
-        }
-    }
-    (chars / 4).max(1) as u32
-}
-
 fn parse_args_loose(raw: &str) -> JsonValue {
     if raw.trim().is_empty() {
         return JsonValue::Object(JsonMap::new());
@@ -429,7 +413,6 @@ mod tests {
     use super::*;
     use crate::ids::SessionId;
     use std::sync::Mutex;
-    use tempfile::tempdir;
 
     struct ScriptedLlm {
         turns: Mutex<Vec<Vec<ChatChunk>>>,
@@ -472,15 +455,21 @@ mod tests {
         }
     }
 
-    fn session_log(dir: &std::path::Path) -> SessionLog {
-        let (log, _) = SessionLog::open(dir.join("s.jsonl"), SessionId::new()).unwrap();
-        log
+    /// A session on the in-memory reference backend; the loop is agnostic to
+    /// which `SessionPersistence` it runs on.
+    async fn session() -> Session {
+        Session::open(
+            Arc::new(crate::persist::InMemoryPersistence::new()),
+            SessionId::new(),
+            crate::ids::ScopeId::default_local(),
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
     async fn plain_text_reply_completes_without_tools() {
-        let dir = tempdir().unwrap();
-        let log = session_log(dir.path());
+        let session = session().await;
         let llm = Arc::new(ScriptedLlm {
             turns: Mutex::new(vec![vec![
                 ChatChunk::TextDelta("ok".into()),
@@ -488,7 +477,7 @@ mod tests {
             ]]),
         });
         let loop_engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default());
-        let out = loop_engine.run_turn(&log, "ping").await.unwrap();
+        let out = loop_engine.run_turn(&session, "ping").await.unwrap();
         assert_eq!(out.status, TurnStatus::Completed);
         assert_eq!(out.final_text, "ok");
         assert_eq!(out.steps, 1);
@@ -512,8 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn tool_call_round_trip_emits_call_and_result() {
-        let dir = tempdir().unwrap();
-        let log = session_log(dir.path());
+        let session = session().await;
         let tcid = ToolCallId::new();
         let llm = Arc::new(ScriptedLlm {
             turns: Mutex::new(vec![
@@ -533,7 +521,7 @@ mod tests {
             ]),
         });
         let loop_engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default());
-        let out = loop_engine.run_turn(&log, "read x.txt").await.unwrap();
+        let out = loop_engine.run_turn(&session, "read x.txt").await.unwrap();
         assert_eq!(out.status, TurnStatus::Completed);
         assert_eq!(out.final_text, "done");
         let tool_calls: Vec<_> = out
@@ -583,11 +571,15 @@ mod tests {
     /// each other's events.
     #[tokio::test]
     async fn concurrent_turns_on_one_loop_keep_their_events_separate() {
-        let dir = tempdir().unwrap();
         let sid_a = SessionId::new();
         let sid_b = SessionId::new();
-        let (log_a, _) = SessionLog::open(dir.path().join("a.jsonl"), sid_a).unwrap();
-        let (log_b, _) = SessionLog::open(dir.path().join("b.jsonl"), sid_b).unwrap();
+        let store = Arc::new(crate::persist::InMemoryPersistence::new());
+        let log_a = Session::open(store.clone(), sid_a, crate::ids::ScopeId::default_local())
+            .await
+            .unwrap();
+        let log_b = Session::open(store.clone(), sid_b, crate::ids::ScopeId::default_local())
+            .await
+            .unwrap();
 
         let engine = AgentLoop::new(
             Arc::new(EchoLlm),
@@ -608,10 +600,34 @@ mod tests {
         assert_eq!(a.events.len(), 8);
         assert_eq!(b.events.len(), 8);
         // Each session log holds only its own turn.
-        assert_eq!(log_a.read_all().unwrap().len(), 8);
-        assert_eq!(log_b.read_all().unwrap().len(), 8);
+        assert_eq!(log_a.read_all().await.unwrap().len(), 8);
+        assert_eq!(log_b.read_all().await.unwrap().len(), 8);
         // Both starts the seq space at 1 — no cross-session counter leak.
         assert_eq!(a.events.first().unwrap().seq, 1);
         assert_eq!(b.events.first().unwrap().seq, 1);
+        // One shared backend still accounts 16 events across two sessions.
+        assert_eq!(store.event_count(), 16);
+    }
+
+    /// The history the loop sends must be what a replay of the log yields,
+    /// so a restart reproduces the same context (§5.1).
+    #[tokio::test]
+    async fn derived_history_matches_the_persisted_log() {
+        let session = session().await;
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![vec![
+                ChatChunk::TextDelta("ok".into()),
+                ChatChunk::Done,
+            ]]),
+        });
+        let engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default());
+        engine.run_turn(&session, "ping").await.unwrap();
+        let replay = session.rebuild_projection().await.unwrap();
+        let cached = session.derive_history().await.unwrap();
+        assert_eq!(replay, cached);
+        // user input + the assistant reply are both in the log.
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[0].content.as_text(), Some("ping"));
+        assert_eq!(replay[1].content.as_text(), Some("ok"));
     }
 }

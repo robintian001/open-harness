@@ -9,3 +9,7 @@
 //!   * `memory` — `InMemoryPersistence` (PR-3)
 //!   * `schema` / `sqlite` — WAL store, migrations, projection cache (PR-4)
 //!   * `jsonl` — export / import with torn-tail repair (PR-4)
+
+pub mod memory;
+
+pub use memory::InMemoryPersistence;

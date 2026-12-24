@@ -1,34 +1,38 @@
-//! End-to-end golden test for M1 (§7 M1 acceptance, §19 contract tests).
+//! End-to-end golden test for the mock chat pipeline (§20, §19).
 //!
-//! Runs `harness-cli chat --provider mock` against the repository workspace
-//! and asserts the event kind sequence, exit code, and one on-disk session
-//! log round-trip via `SessionLog::read_all`.
+//! Runs the in-process equivalent of `harness-cli chat --provider mock`
+//! against a `SessionPersistence` backend, asserts the event kind sequence,
+//! and round-trips the persisted log through the JSONL frame codec. A
+//! subprocess smoke test covers the real binary.
 
-use std::io::BufReader;
 use std::process::Command;
+use std::sync::Arc;
 
 use harness_core::config::HarnessConfig;
 use harness_core::event::{decode_line, EventPayload, SessionEvent};
-use harness_core::ids::SessionId;
+use harness_core::ids::{ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
-use harness_core::session::SessionLog;
+use harness_core::session::Session;
 use harness_llm::MockAdapter;
+use harness_persist::InMemoryPersistence;
 use harness_tools::{default_registry, RegistryInvoker};
-use std::sync::Arc;
 
 /// Deterministic, in-process equivalent of `harness-cli chat --provider
 /// mock`: runs a scripted two-turn mock (fs.read → final text) against the
 /// default registry and asserts the resulting event sequence matches the
-/// M1 golden shape.
+/// golden shape.
 #[tokio::test]
 async fn golden_mock_chat_emits_expected_event_sequence() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("README.md"), b"# hello harness\n").unwrap();
-    let log_path = dir.path().join("ses.jsonl");
 
-    let (log, _) = SessionLog::open(&log_path, SessionId::new()).unwrap();
+    let store = Arc::new(InMemoryPersistence::new());
+    let sid = SessionId::new();
+    let session = Session::open(store.clone(), sid, ScopeId::default_local())
+        .await
+        .unwrap();
     let adapter = Arc::new(MockAdapter::fs_read_scenario("README.md", "hi"));
     let invoker = Arc::new(RegistryInvoker::new(
         Arc::new(default_registry()),
@@ -37,7 +41,7 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     let cfg = HarnessConfig::default();
     let engine = AgentLoop::new(adapter, invoker, &cfg.llm);
 
-    let out = engine.run_turn(&log, "read README.md").await.unwrap();
+    let out = engine.run_turn(&session, "read README.md").await.unwrap();
 
     let kinds: Vec<&'static str> = out
         .events
@@ -54,6 +58,7 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
             EventPayload::StepEnd(_) => "step/end@1",
             EventPayload::TurnEnd(_) => "turn/end@1",
             EventPayload::AssistantAttempt(_) => "assistant/attempt@1",
+            EventPayload::CompactionApply(_) => "compaction/apply@1",
         })
         .collect();
 
@@ -78,10 +83,13 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     ];
     assert_eq!(kinds, expected, "actual: {kinds:?}");
 
-    // The log on disk must match the events the loop emitted, byte for byte
-    // once re-decoded (this proves the framing round-trip).
-    let file = std::fs::File::open(&log_path).unwrap();
-    let mut reader = BufReader::new(file);
+    // What the backend persisted must equal what the loop reported, and the
+    // JSONL export must decode back byte-for-byte to the same events.
+    let persisted = session.read_all().await.unwrap();
+    assert_eq!(persisted, out.events);
+
+    let bytes = session.export_jsonl().await.unwrap();
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
     let mut back: Vec<SessionEvent> = Vec::new();
     while let Some(ev) = decode_line(&mut reader).unwrap() {
         back.push(ev);
@@ -89,10 +97,18 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     assert_eq!(back.len(), out.events.len());
     for (a, b) in back.iter().zip(out.events.iter()) {
         assert_eq!(a.seq, b.seq);
-        // Compare the discriminant by matching on the same variant.
-        let same = std::mem::discriminant(&a.payload) == std::mem::discriminant(&b.payload);
-        assert!(same, "seq {} payload kind mismatch", a.seq);
+        assert_eq!(a, b);
     }
+
+    // The derived history is a replay of the log, not a hand-built list:
+    // user input, assistant tool call, tool result, final assistant text.
+    let history = session.derive_history().await.unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0].role, harness_core::chat::Role::User);
+    assert!(history[3]
+        .content
+        .as_text()
+        .is_some_and(|t| t.contains("hi")));
 }
 
 /// Verifies the `harness-cli` binary actually runs end-to-end via subprocess
@@ -115,6 +131,7 @@ fn cli_binary_chat_smoke() {
             workspace.to_str().unwrap(),
             "--session-dir",
             dir.path().to_str().unwrap(),
+            "--json",
             "chat",
             "--provider",
             "mock",
@@ -131,11 +148,13 @@ fn cli_binary_chat_smoke() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("turn/end@1"), "unexpected output: {stdout}");
-    // Session log file exists under the store dir.
-    let entries: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().map(|s| s == "jsonl").unwrap_or(false))
-        .collect();
-    assert!(!entries.is_empty(), "no session jsonl written");
+    // Every printed line is one decoded event envelope.
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 15, "unexpected event count: {lines:?}");
+    for line in &lines {
+        let v: serde_json::Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("not a JSON event ({e}): {line}"));
+        assert!(v["kind"].is_string(), "missing kind in {v}");
+        assert!(v["seq"].is_number(), "missing seq in {v}");
+    }
 }

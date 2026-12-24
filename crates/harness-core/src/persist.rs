@@ -1,0 +1,623 @@
+//! Session persistence contract (§5.4, §15, §17.1).
+//!
+//! The event log is the single source of truth (§5.1); everything else — the
+//! chat history sent to the model, the token accounting, the session status —
+//! is a derived view that a backend may cache. `harness-persist` implements
+//! this trait on SQLite (the primary store); the in-memory backend defined
+//! here doubles as the reference implementation and as the fixture other
+//! crates test against, which keeps `harness-core` free of a dependency on
+//! any concrete backend.
+//!
+//! Seq assignment lives in the backend, not in the caller: `append` takes a
+//! bare payload and returns the event with `seq` / `ts` filled in inside one
+//! atomic step (§17.1 requires `(session_id, seq)` to be dense and unique), so
+//! concurrent writers cannot race an application-level counter.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+
+use crate::chat::ChatMessage;
+use crate::error::{CoreError, ErrorInfo, Result};
+use crate::event::frame;
+use crate::event::payload::{
+    AssistantAttemptPayload, AttemptStatus, Content, EventPayload, TurnEndPayload, TurnStatus,
+};
+use crate::event::{EventBuilder, SessionEvent};
+use crate::ids::{EventId, MessageId, ScopeId, SessionId};
+
+/// Milliseconds since the UNIX epoch. Backends call this when they assign the
+/// envelope timestamp.
+pub fn now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Lifecycle state recorded in `session_meta.status`.
+///
+/// `Interrupted` is only ever set by crash recovery (§15.2): a turn that was
+/// in flight when the process died is closed out rather than replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Idle,
+    Active,
+    Interrupted,
+}
+
+impl SessionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionStatus::Idle => "idle",
+            SessionStatus::Active => "active",
+            SessionStatus::Interrupted => "interrupted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "idle" => Some(SessionStatus::Idle),
+            "active" => Some(SessionStatus::Active),
+            "interrupted" => Some(SessionStatus::Interrupted),
+            _ => None,
+        }
+    }
+}
+
+/// One row of the session index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub session_id: SessionId,
+    pub scope: ScopeId,
+    pub created_at: i64,
+    /// Highest seq durably flushed (§17.1 watermark for the projection cache).
+    pub last_flush_seq: u64,
+    pub status: SessionStatus,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl SessionMeta {
+    pub fn new(session_id: SessionId, scope: ScopeId) -> Self {
+        Self {
+            session_id,
+            scope,
+            created_at: now_ms(),
+            last_flush_seq: 0,
+            status: SessionStatus::Idle,
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+}
+
+/// Cached derived view of the event log (§5.4 "投影缓存").
+///
+/// `up_to_seq` is the watermark: the projection is exactly
+/// `events_to_history(events with seq <= up_to_seq)`, so a reader can fold
+/// only the tail and still reproduce a full replay bit for bit (§19 snapshot
+/// consistency).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Projection {
+    pub up_to_seq: u64,
+    pub messages: Vec<ChatMessage>,
+    pub token_count: u32,
+    pub context_hash: String,
+}
+
+impl Projection {
+    pub fn empty() -> Self {
+        Self {
+            up_to_seq: 0,
+            messages: Vec::new(),
+            token_count: 0,
+            context_hash: crate::chat::context_hash(&[]),
+        }
+    }
+
+    /// Build a projection from an already-derived history, computing the
+    /// derived columns so callers cannot store a self-inconsistent row.
+    pub fn of(up_to_seq: u64, messages: Vec<ChatMessage>) -> Self {
+        let token_count = crate::chat::estimate_tokens(&messages);
+        let context_hash = crate::chat::context_hash(&messages);
+        Self {
+            up_to_seq,
+            messages,
+            token_count,
+            context_hash,
+        }
+    }
+}
+
+/// Outcome of a crash-recovery pass (§15.2 steps 1-2-4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Turns that had a `turn/start@1` but no `turn/end@1` and were closed.
+    pub interrupted_turns: u64,
+    /// Events removed because they sat behind the last committed turn.
+    pub truncated_events: u64,
+}
+
+/// Durable event store for one or more sessions.
+#[async_trait]
+pub trait SessionPersistence: Send + Sync {
+    /// Register a session if it does not exist yet; idempotent.
+    async fn ensure_session(&self, session: SessionId, scope: ScopeId) -> Result<()>;
+
+    /// Atomically allocate `seq`, persist the event and advance the session
+    /// watermark. Returns the event as stored.
+    async fn append(
+        &self,
+        session: SessionId,
+        scope: &ScopeId,
+        payload: EventPayload,
+        parent: Option<EventId>,
+    ) -> Result<SessionEvent>;
+
+    /// Events with `seq > after_seq` in ascending order, capped at `limit`.
+    async fn read(
+        &self,
+        session: SessionId,
+        after_seq: u64,
+        limit: Option<u64>,
+    ) -> Result<Vec<SessionEvent>>;
+
+    /// Highest persisted seq (0 for an empty or unknown session).
+    async fn latest_seq(&self, session: SessionId) -> Result<u64>;
+
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>>;
+    async fn meta(&self, session: SessionId) -> Result<Option<SessionMeta>>;
+    async fn set_status(&self, session: SessionId, status: SessionStatus) -> Result<()>;
+
+    /// Add to the cumulative token counters (§12 usage accounting).
+    async fn record_usage(&self, session: SessionId, input: u64, output: u64) -> Result<()>;
+
+    async fn projection(&self, session: SessionId) -> Result<Option<Projection>>;
+    async fn save_projection(&self, session: SessionId, projection: &Projection) -> Result<()>;
+
+    /// §15.2 steps 1-2-4: close dangling turns, drop events past the last
+    /// committed turn, and invalidate projections whose watermark no longer
+    /// matches the log.
+    async fn recover(&self) -> Result<RecoveryReport>;
+
+    /// Serialize a session's events with the §17.1 JSONL frame codec. This is
+    /// an exchange format for debugging and migration, not the primary store.
+    async fn export_jsonl(&self, session: SessionId) -> Result<Vec<u8>>;
+
+    /// Human-readable storage description for CLI / log output.
+    fn location(&self) -> String {
+        "session store".to_string()
+    }
+}
+
+/// Reference `SessionPersistence` on plain HashMaps.
+///
+/// Not intended for production use — it has no crash semantics beyond atomic
+/// per-call mutation — but it enforces the same seq / watermark invariants, so
+/// backend tests and unit tests in other crates can assert against one shape.
+/// `harness-persist` re-exports it as `harness_persist::memory::InMemoryPersistence`.
+#[derive(Debug, Default)]
+pub struct InMemoryPersistence {
+    inner: Mutex<MemoryInner>,
+}
+
+#[derive(Debug, Default)]
+struct MemoryInner {
+    sessions: Vec<SessionMeta>,
+    events: HashMap<SessionId, Vec<SessionEvent>>,
+    projections: HashMap<SessionId, Projection>,
+}
+
+impl InMemoryPersistence {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Total events persisted across all sessions (test assertion helper).
+    pub fn event_count(&self) -> usize {
+        self.guard().events.values().map(|v| v.len()).sum()
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, MemoryInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn with_inner<T>(&self, f: impl FnOnce(&mut MemoryInner) -> Result<T>) -> Result<T> {
+        f(&mut self.guard())
+    }
+
+    fn find_meta_mut(inner: &mut MemoryInner, session: SessionId) -> Result<&mut SessionMeta> {
+        inner
+            .sessions
+            .iter_mut()
+            .find(|m| m.session_id == session)
+            .ok_or_else(|| CoreError::SessionNotFound(session.to_string()))
+    }
+}
+
+#[async_trait]
+impl SessionPersistence for InMemoryPersistence {
+    async fn ensure_session(&self, session: SessionId, scope: ScopeId) -> Result<()> {
+        self.with_inner(|inner| {
+            if !inner.sessions.iter().any(|m| m.session_id == session) {
+                inner.sessions.push(SessionMeta::new(session, scope));
+            }
+            Ok(())
+        })
+    }
+
+    async fn append(
+        &self,
+        session: SessionId,
+        scope: &ScopeId,
+        payload: EventPayload,
+        parent: Option<EventId>,
+    ) -> Result<SessionEvent> {
+        self.with_inner(|inner| {
+            if !inner.sessions.iter().any(|m| m.session_id == session) {
+                inner
+                    .sessions
+                    .push(SessionMeta::new(session, scope.clone()));
+            }
+            let seq = inner
+                .events
+                .get(&session)
+                .and_then(|v| v.last())
+                .map(|e| e.seq + 1)
+                .unwrap_or(1);
+            let mut builder = EventBuilder::new(seq, now_ms(), session).scope(scope.clone());
+            if let Some(p) = parent {
+                builder = builder.parent(p);
+            }
+            let ev = builder.build(payload);
+            inner.events.entry(session).or_default().push(ev.clone());
+            Self::find_meta_mut(inner, session)?.last_flush_seq = seq;
+            Ok(ev)
+        })
+    }
+
+    async fn read(
+        &self,
+        session: SessionId,
+        after_seq: u64,
+        limit: Option<u64>,
+    ) -> Result<Vec<SessionEvent>> {
+        self.with_inner(|inner| {
+            let empty = Vec::new();
+            let all = inner.events.get(&session).unwrap_or(&empty);
+            let mut out: Vec<SessionEvent> =
+                all.iter().filter(|e| e.seq > after_seq).cloned().collect();
+            if let Some(n) = limit {
+                out.truncate(n as usize);
+            }
+            Ok(out)
+        })
+    }
+
+    async fn latest_seq(&self, session: SessionId) -> Result<u64> {
+        self.with_inner(|inner| {
+            Ok(inner
+                .events
+                .get(&session)
+                .and_then(|v| v.last())
+                .map(|e| e.seq)
+                .unwrap_or(0))
+        })
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
+        self.with_inner(|inner| {
+            let mut out = inner.sessions.clone();
+            out.sort_by_key(|m| m.created_at);
+            Ok(out)
+        })
+    }
+
+    async fn meta(&self, session: SessionId) -> Result<Option<SessionMeta>> {
+        self.with_inner(|inner| {
+            Ok(inner
+                .sessions
+                .iter()
+                .find(|m| m.session_id == session)
+                .cloned())
+        })
+    }
+
+    async fn set_status(&self, session: SessionId, status: SessionStatus) -> Result<()> {
+        self.with_inner(|inner| {
+            Self::find_meta_mut(inner, session)?.status = status;
+            Ok(())
+        })
+    }
+
+    async fn record_usage(&self, session: SessionId, input: u64, output: u64) -> Result<()> {
+        self.with_inner(|inner| {
+            let meta = Self::find_meta_mut(inner, session)?;
+            meta.input_tokens += input;
+            meta.output_tokens += output;
+            Ok(())
+        })
+    }
+
+    async fn projection(&self, session: SessionId) -> Result<Option<Projection>> {
+        self.with_inner(|inner| Ok(inner.projections.get(&session).cloned()))
+    }
+
+    async fn save_projection(&self, session: SessionId, projection: &Projection) -> Result<()> {
+        self.with_inner(|inner| {
+            inner.projections.insert(session, projection.clone());
+            Ok(())
+        })
+    }
+
+    async fn recover(&self) -> Result<RecoveryReport> {
+        // An in-memory store cannot outlive the process, so there is no torn
+        // state to repair; the method keeps the contract uniform and lets
+        // `find_dangling_turns` be exercised without a disk backend.
+        Ok(RecoveryReport::default())
+    }
+
+    async fn export_jsonl(&self, session: SessionId) -> Result<Vec<u8>> {
+        let events = self.read(session, 0, None).await?;
+        let mut buf = Vec::new();
+        for ev in &events {
+            buf.extend(frame::encode_line(ev).map_err(CoreError::Frame)?);
+        }
+        Ok(buf)
+    }
+
+    fn location(&self) -> String {
+        "in-memory".to_string()
+    }
+}
+
+/// Finds turns that were opened but never closed (§15.2 step 1) and returns the
+/// repair events that would bring each to a terminal state.
+///
+/// A turn is dangling when its `turn/start@1` has no matching `turn/end@1`.
+/// Repairs continue the existing dense numbering, so the caller can append
+/// them verbatim and a later replay still sees a well-formed log.
+pub fn find_dangling_turns(events: &[SessionEvent]) -> Vec<SessionEvent> {
+    let mut open: Vec<SessionEvent> = Vec::new();
+    for ev in events {
+        match &ev.payload {
+            EventPayload::TurnStart(_) => open.push(ev.clone()),
+            EventPayload::TurnEnd(_) => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut max_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    let mut repairs = Vec::new();
+    for start in open {
+        let patch = interrupt_events(&start, events, max_seq + 1);
+        max_seq += patch.len() as u64;
+        repairs.extend(patch);
+    }
+    repairs
+}
+
+/// The `assistant/attempt@1` + `turn/end@1(interrupted)` pair that closes one
+/// unfinished turn (§15.2, §22 "不虚构历史": nothing is written that the log
+/// does not already prove happened).
+pub fn interrupt_events(
+    turn_start: &SessionEvent,
+    all: &[SessionEvent],
+    next_seq: u64,
+) -> Vec<SessionEvent> {
+    let EventPayload::TurnStart(p) = &turn_start.payload else {
+        return Vec::new();
+    };
+    let turn_id = p.turn_id;
+    let ts = now_ms();
+    let attempt = EventBuilder::new(next_seq, ts, turn_start.session_id)
+        .scope(turn_start.scope.clone())
+        .build(EventPayload::AssistantAttempt(AssistantAttemptPayload {
+            message_id: MessageId::new(),
+            attempt_no: 1,
+            status: AttemptStatus::Cancelled,
+            partial: Some(Content::Empty),
+            error: None,
+        }));
+    let steps_after_start = all
+        .iter()
+        .filter(|e| e.seq > turn_start.seq && matches!(e.payload, EventPayload::StepStart(_)))
+        .count() as u32;
+    let end = EventBuilder::new(next_seq + 1, ts, turn_start.session_id)
+        .scope(turn_start.scope.clone())
+        .build(EventPayload::TurnEnd(TurnEndPayload {
+            turn_id,
+            status: TurnStatus::Interrupted,
+            steps: steps_after_start,
+            error: Some(ErrorInfo::new(
+                crate::error::codes::PERSISTENCE_INTERRUPTED,
+                "turn interrupted by process exit",
+                false,
+            )),
+        }));
+    vec![attempt, end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::decode_line;
+    use crate::event::payload::{TurnCause, TurnStartPayload};
+    use crate::ids::{AgentId, TurnId};
+    use std::sync::Arc;
+
+    fn store() -> Arc<InMemoryPersistence> {
+        Arc::new(InMemoryPersistence::new())
+    }
+
+    fn turn_start(turn_id: TurnId) -> EventPayload {
+        EventPayload::TurnStart(TurnStartPayload {
+            turn_id,
+            agent_id: AgentId::new(),
+            cause: TurnCause::UserInput,
+            input: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn append_assigns_dense_seq_and_watermark() {
+        let s = store();
+        let sid = SessionId::new();
+        s.ensure_session(sid, ScopeId::default_local())
+            .await
+            .unwrap();
+        for i in 1..=3u64 {
+            let ev = s
+                .append(
+                    sid,
+                    &ScopeId::default_local(),
+                    turn_start(TurnId::new()),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(ev.seq, i);
+            assert_eq!(ev.session_id, sid);
+        }
+        assert_eq!(s.latest_seq(sid).await.unwrap(), 3);
+        assert_eq!(s.meta(sid).await.unwrap().unwrap().last_flush_seq, 3);
+    }
+
+    #[tokio::test]
+    async fn read_filters_by_watermark() {
+        let s = store();
+        let sid = SessionId::new();
+        for _ in 0..4 {
+            s.append(
+                sid,
+                &ScopeId::default_local(),
+                turn_start(TurnId::new()),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let tail = s.read(sid, 2, None).await.unwrap();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].seq, 3);
+        assert_eq!(s.read(sid, 0, Some(1)).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_appends_never_duplicate_or_skip_seq() {
+        let s = store();
+        let sid = SessionId::new();
+        let scope = ScopeId::default_local();
+        let mut handles = Vec::new();
+        for _ in 0..50 {
+            let s = s.clone();
+            let scope = scope.clone();
+            handles.push(tokio::spawn(async move {
+                s.append(sid, &scope, turn_start(TurnId::new()), None)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut seqs = Vec::new();
+        for h in handles {
+            seqs.push(h.await.unwrap().seq);
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=50u64).collect::<Vec<u64>>());
+    }
+
+    #[tokio::test]
+    async fn projection_roundtrips() {
+        let s = store();
+        let sid = SessionId::new();
+        assert!(s.projection(sid).await.unwrap().is_none());
+        let p = Projection::of(3, vec![ChatMessage::user("hi")]);
+        s.save_projection(sid, &p).await.unwrap();
+        assert_eq!(s.projection(sid).await.unwrap(), Some(p));
+    }
+
+    #[tokio::test]
+    async fn usage_accumulates() {
+        let s = store();
+        let sid = SessionId::new();
+        s.ensure_session(sid, ScopeId::default_local())
+            .await
+            .unwrap();
+        s.record_usage(sid, 10, 3).await.unwrap();
+        s.record_usage(sid, 5, 2).await.unwrap();
+        let m = s.meta(sid).await.unwrap().unwrap();
+        assert_eq!((m.input_tokens, m.output_tokens), (15, 5));
+    }
+
+    #[tokio::test]
+    async fn export_jsonl_decodes_back_to_the_same_events() {
+        let s = store();
+        let sid = SessionId::new();
+        let mut written = Vec::new();
+        for _ in 0..3 {
+            written.push(
+                s.append(
+                    sid,
+                    &ScopeId::default_local(),
+                    turn_start(TurnId::new()),
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let bytes = s.export_jsonl(sid).await.unwrap();
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut back = Vec::new();
+        while let Some(ev) = decode_line(&mut cursor).unwrap() {
+            back.push(ev);
+        }
+        assert_eq!(back, written);
+    }
+
+    #[test]
+    fn dangling_turn_is_closed_as_interrupted() {
+        let sid = SessionId::new();
+        let turn_id = TurnId::new();
+        let start = EventBuilder::new(1, 10, sid)
+            .scope(ScopeId::default_local())
+            .build(turn_start(turn_id));
+        let all = vec![start];
+        let repairs = find_dangling_turns(&all);
+        assert_eq!(repairs.len(), 2);
+        assert!(matches!(
+            repairs[0].payload,
+            EventPayload::AssistantAttempt(_)
+        ));
+        let EventPayload::TurnEnd(end) = &repairs[1].payload else {
+            panic!("expected turn/end@1");
+        };
+        assert_eq!(end.turn_id, turn_id);
+        assert_eq!(end.status, TurnStatus::Interrupted);
+        assert_eq!(repairs[0].seq, 2);
+        assert_eq!(repairs[1].seq, 3);
+    }
+
+    #[test]
+    fn committed_turn_needs_no_repair() {
+        let sid = SessionId::new();
+        let turn_id = TurnId::new();
+        let start = EventBuilder::new(1, 10, sid)
+            .scope(ScopeId::default_local())
+            .build(turn_start(turn_id));
+        let end = EventBuilder::new(2, 11, sid)
+            .scope(ScopeId::default_local())
+            .build(EventPayload::TurnEnd(TurnEndPayload {
+                turn_id,
+                status: TurnStatus::Completed,
+                steps: 1,
+                error: None,
+            }));
+        assert!(find_dangling_turns(&[start, end]).is_empty());
+    }
+}

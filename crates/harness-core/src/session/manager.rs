@@ -1,104 +1,150 @@
-//! In-memory registry of open `SessionLog`s.
+//! Session registry over a persistence backend (§5.4, §7-2 multi-session).
 //!
-//! M1 keeps sessions in a `HashMap<SessionId, Arc<SessionLog>>` guarded by a
-//! `std::sync::Mutex`. Multi-process durability is deferred to
-//! `harness-persist` (M2).
+//! M1 keyed sessions by directory files; M2 keys them by the backend, so
+//! `list()` reports what SQLite knows rather than scanning for `*.jsonl`. The
+//! map only holds *open* handles (their live event channels), which is why it
+//! is behind a `tokio::sync::Mutex` and never held across a store call.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::error::{CoreError, Result};
-use crate::ids::SessionId;
-use crate::session::SessionLog;
+use crate::error::Result;
+use crate::ids::{ScopeId, SessionId};
+use crate::persist::{RecoveryReport, SessionMeta, SessionPersistence};
+use crate::session::{CompactionResolver, Session};
 
 pub struct SessionManager {
-    dir: PathBuf,
-    sessions: Mutex<HashMap<SessionId, Arc<SessionLog>>>,
+    store: Arc<dyn SessionPersistence>,
+    compaction: Option<Arc<dyn CompactionResolver>>,
+    open: tokio::sync::Mutex<HashMap<SessionId, Arc<Session>>>,
 }
 
 impl SessionManager {
-    pub fn new(dir: impl AsRef<Path>) -> Self {
+    pub fn new(store: Arc<dyn SessionPersistence>) -> Self {
         Self {
-            dir: dir.as_ref().to_path_buf(),
-            sessions: Mutex::new(HashMap::new()),
+            store,
+            compaction: None,
+            open: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    pub fn store(&self) -> &Arc<dyn SessionPersistence> {
+        &self.store
     }
 
-    pub fn path_for(&self, id: SessionId) -> PathBuf {
-        self.dir.join(format!("{id}.jsonl"))
+    /// Where sessions are persisted (CLI header / `session list`).
+    pub fn location(&self) -> String {
+        self.store.location()
     }
 
-    /// Open an existing session (or create a new one) and register it.
-    pub fn open(&self, id: SessionId) -> Result<Arc<SessionLog>> {
-        if let Some(existing) = self.sessions.lock().unwrap().get(&id) {
+    /// Attach a spill-store resolver used to replay `compaction/apply@1`
+    /// (§12). Applies to sessions opened afterwards.
+    pub fn with_compaction_resolver(mut self, resolver: Arc<dyn CompactionResolver>) -> Self {
+        self.compaction = Some(resolver);
+        self
+    }
+
+    /// Open an existing session or register a new one, reusing the in-process
+    /// handle if it is already cached.
+    pub async fn open(&self, id: SessionId) -> Result<Arc<Session>> {
+        if let Some(existing) = self.open.lock().await.get(&id) {
             return Ok(existing.clone());
         }
-        let path = self.path_for(id);
-        std::fs::create_dir_all(&self.dir)?;
-        let (log, _) = SessionLog::open(path, id)?;
-        let arc = Arc::new(log);
-        self.sessions.lock().unwrap().insert(id, arc.clone());
-        Ok(arc)
+        let mut session = Session::open(self.store.clone(), id, ScopeId::default_local()).await?;
+        if let Some(resolver) = self.compaction.clone() {
+            session = session.with_compaction_resolver(resolver);
+        }
+        let session = Arc::new(session);
+        self.open.lock().await.insert(id, session.clone());
+        Ok(session)
     }
 
-    pub fn get(&self, id: SessionId) -> Option<Arc<SessionLog>> {
-        self.sessions.lock().unwrap().get(&id).cloned()
+    /// Mint a fresh session id and open it.
+    pub async fn create(&self) -> Result<Arc<Session>> {
+        self.open(SessionId::new()).await
     }
 
-    pub fn list(&self) -> Result<Vec<SessionId>> {
-        if !self.dir.exists() {
-            return Ok(Vec::new());
+    /// Cached handle if this process has the session open, otherwise `None`.
+    pub async fn get(&self, id: SessionId) -> Result<Option<Arc<Session>>> {
+        if let Some(existing) = self.open.lock().await.get(&id) {
+            return Ok(Some(existing.clone()));
         }
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            match stem.parse::<SessionId>() {
-                Ok(id) => out.push(id),
-                Err(_) => return Err(CoreError::Config(format!("bad session file name: {stem}"))),
-            }
+        match self.store.meta(id).await? {
+            Some(_) => Ok(Some(self.open(id).await?)),
+            None => Ok(None),
         }
-        out.sort_by_key(|id| id.to_string());
-        Ok(out)
+    }
+
+    /// Every session the backend knows about, oldest first.
+    pub async fn list(&self) -> Result<Vec<SessionMeta>> {
+        self.store.list_sessions().await
+    }
+
+    /// §15.2 crash recovery, run once at startup.
+    pub async fn recover(&self) -> Result<RecoveryReport> {
+        let report = self.store.recover().await?;
+        // Any handle cached before recovery may hold a stale projection.
+        self.open.lock().await.clear();
+        Ok(report)
+    }
+
+    /// JSONL export of one session (§24 `session/export`).
+    pub async fn export_jsonl(&self, id: SessionId) -> Result<Vec<u8>> {
+        self.store.export_jsonl(id).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
+    use crate::persist::InMemoryPersistence;
 
-    #[test]
-    fn open_creates_file_and_caches_handle() {
-        let dir = tempdir().unwrap();
-        let mgr = SessionManager::new(dir.path());
-        let id = SessionId::new();
-        let a = mgr.open(id).unwrap();
-        let b = mgr.open(id).unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
-        assert!(mgr.path_for(id).exists());
+    fn manager() -> SessionManager {
+        SessionManager::new(Arc::new(InMemoryPersistence::new()))
     }
 
-    #[test]
-    fn list_returns_session_ids_by_stem() {
-        let dir = tempdir().unwrap();
-        let mgr = SessionManager::new(dir.path());
-        let id1 = SessionId::new();
-        let id2 = SessionId::new();
-        mgr.open(id1).unwrap();
-        mgr.open(id2).unwrap();
-        let ids = mgr.list().unwrap();
+    #[tokio::test]
+    async fn open_caches_one_handle_per_session() {
+        let mgr = manager();
+        let id = SessionId::new();
+        let a = mgr.open(id).await.unwrap();
+        let b = mgr.open(id).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[tokio::test]
+    async fn list_reports_persisted_sessions() {
+        let mgr = manager();
+        let id1 = mgr.create().await.unwrap();
+        let id2 = mgr.create().await.unwrap();
+        // A session only shows up once it has been registered with the store.
+        let ids: Vec<SessionId> = mgr
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.session_id)
+            .collect();
         assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&id1));
-        assert!(ids.contains(&id2));
+        assert!(ids.contains(&id1.id()));
+        assert!(ids.contains(&id2.id()));
+    }
+
+    #[tokio::test]
+    async fn get_returns_none_for_unknown_session() {
+        let mgr = manager();
+        assert!(mgr.get(SessionId::new()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recover_clears_cached_handles() {
+        let mgr = manager();
+        let id = mgr.create().await.unwrap().id();
+        assert!(!mgr.open.lock().await.is_empty());
+        let report = mgr.recover().await.unwrap();
+        assert_eq!(report, RecoveryReport::default());
+        assert!(mgr.open.lock().await.is_empty());
+        // The session is still registered in the backend.
+        assert!(mgr.get(id).await.unwrap().is_some());
     }
 }

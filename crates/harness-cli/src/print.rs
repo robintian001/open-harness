@@ -4,13 +4,13 @@ use std::io::{self, Write};
 
 use harness_core::event::EventPayload;
 use harness_core::loop_engine::TurnOutcome;
-use harness_core::session::SessionLog;
+use harness_core::session::Session;
 
-pub fn render_turn(out: &TurnOutcome, log: &SessionLog) {
+pub fn render_turn(out: &TurnOutcome, session: &Session) {
     let stdout = io::stdout();
     let mut w = stdout.lock();
-    let _ = writeln!(&mut w, "session : {}", log.session_id());
-    let _ = writeln!(&mut w, "log     : {}", log.path().display());
+    let _ = writeln!(&mut w, "session : {}", session.session_id());
+    let _ = writeln!(&mut w, "store   : {}", session.location());
     let _ = writeln!(
         &mut w,
         "turn    : {}  status={:?}  steps={}",
@@ -79,6 +79,13 @@ fn summarize(payload: &EventPayload) -> String {
             p.tool_calls, p.status
         ),
         EventPayload::TurnEnd(p) => format!("turn/end@1        status={:?}", p.status),
+        EventPayload::CompactionApply(p) => format!(
+            "compaction/apply@1  strategy={} range={}..{} saved={}",
+            p.strategy.as_str(),
+            p.range.0,
+            p.range.1,
+            p.saved_tokens
+        ),
     }
 }
 

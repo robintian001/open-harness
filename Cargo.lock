@@ -777,6 +777,7 @@ dependencies = [
  "clap",
  "harness-core",
  "harness-llm",
+ "harness-persist",
  "harness-tools",
  "serde_json",
  "tempfile",

@@ -75,10 +75,61 @@ impl ChatMessage {
     }
 }
 
+/// Rough token count used until `harness-context` injects a real estimator
+/// (§12). Four characters per token is the usual English heuristic; the loop
+/// only compares this number against a budget, so consistency matters more
+/// than accuracy.
+pub fn estimate_tokens(history: &[ChatMessage]) -> u32 {
+    let mut chars = 0usize;
+    for m in history {
+        if let Some(text) = m.content.as_text() {
+            chars += text.len();
+        }
+        for tc in &m.tool_calls {
+            chars += tc.name.len() + tc.arguments.to_string().len();
+        }
+    }
+    (chars / 4).max(1) as u32
+}
+
+/// Stable fingerprint of a derived history. Recorded in `request/context@1`
+/// and in the projection cache so a replay can prove it reconstructed the
+/// same context (§15.2 step 2).
+pub fn context_hash(history: &[ChatMessage]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    history.len().hash(&mut h);
+    for m in history {
+        m.role.hash(&mut h);
+        if let Some(text) = m.content.as_text() {
+            text.hash(&mut h);
+        }
+        for tc in &m.tool_calls {
+            tc.name.hash(&mut h);
+            tc.arguments.to_string().hash(&mut h);
+        }
+        if let Some(id) = m.tool_call_id {
+            id.hash(&mut h);
+        }
+    }
+    format!("{:016x}", h.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_hash_is_stable_and_sensitive_to_content() {
+        let a = vec![ChatMessage::user("one")];
+        let b = vec![ChatMessage::user("one")];
+        let c = vec![ChatMessage::user("two")];
+        assert_eq!(context_hash(&a), context_hash(&b));
+        assert_ne!(context_hash(&a), context_hash(&c));
+        assert!(estimate_tokens(&a) >= 1);
+    }
 
     #[test]
     fn user_message_tagged_by_role() {

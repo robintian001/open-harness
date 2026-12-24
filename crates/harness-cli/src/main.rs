@@ -1,8 +1,8 @@
-//! `harness-cli` — command-line entrypoint (§7 M1).
+//! `harness-cli` — command-line entrypoint (§7).
 //!
 //! Subcommands:
 //!   chat          start a session, run one turn against the configured LLM
-//!   session list  list every session id under the store directory
+//!   session list  list every session the store knows about
 //!   session export print the raw JSONL bytes of one session
 //!   tools list    dump every registered tool schema
 
@@ -14,12 +14,14 @@ use clap::{Parser, Subcommand};
 
 use harness_core::config::{HarnessConfig, LlmProviderKind};
 use harness_core::error::CoreError;
-use harness_core::event::{decode_line, SessionEvent};
+use harness_core::event::decode_line;
 use harness_core::ids::SessionId;
 use harness_core::loop_engine::AgentLoop;
+use harness_core::persist::SessionPersistence;
 use harness_core::session::manager::SessionManager;
-use harness_core::session::SessionLog;
+use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
+use harness_persist::InMemoryPersistence;
 use harness_tools::{default_registry, RegistryInvoker};
 
 mod print;
@@ -87,6 +89,13 @@ enum ToolsCmd {
     List,
 }
 
+/// Build the session store for this run. SQLite becomes the default in
+/// `harness-persist` (§5.4); until then the CLI drives the in-memory backend
+/// through the same `SessionPersistence` contract.
+fn build_store(_cfg: &HarnessConfig) -> Arc<dyn SessionPersistence> {
+    Arc::new(InMemoryPersistence::new())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -138,8 +147,8 @@ async fn run(
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?,
                 None => SessionId::new(),
             };
-            let mgr = SessionManager::new(&cfg.session.dir);
-            let log = mgr.open(sid)?;
+            let mgr = SessionManager::new(build_store(&cfg));
+            let session = mgr.open(sid).await?;
             let prompt = input.join(" ");
 
             // Mock path: use fs_read_scenario so a fresh user still gets a
@@ -157,7 +166,7 @@ async fn run(
             let invoker = Arc::new(RegistryInvoker::new(registry, cfg.workspace.clone()));
             let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm);
             let out = loop_engine
-                .run_turn(&log, &prompt)
+                .run_turn(&session, &prompt)
                 .await
                 .map_err(|e| CoreError::Config(e.to_string()))?;
 
@@ -168,29 +177,33 @@ async fn run(
                     emit_json(ev, &mut w);
                 }
             } else {
-                print::render_turn(&out, &log);
+                print::render_turn(&out, &session);
             }
         }
         Cmd::Session { sub } => match sub {
             SessionCmd::List => {
-                let mgr = SessionManager::new(&cfg.session.dir);
-                for id in mgr.list()? {
-                    println!("{id}");
+                let mgr = SessionManager::new(build_store(&cfg));
+                for meta in mgr.list().await? {
+                    println!(
+                        "{}  status={}  seq={}  created={}",
+                        meta.session_id,
+                        meta.status.as_str(),
+                        meta.last_flush_seq,
+                        meta.created_at
+                    );
                 }
             }
             SessionCmd::Export { id } => {
                 let sid = id
                     .parse::<SessionId>()
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
-                let mgr = SessionManager::new(&cfg.session.dir);
-                let path = mgr.path_for(sid);
-                if !path.exists() {
+                let mgr = SessionManager::new(build_store(&cfg));
+                if mgr.get(sid).await?.is_none() {
                     return Err(CoreError::SessionNotFound(sid.to_string()));
                 }
-                let bytes = std::fs::read(&path)?;
+                let bytes = mgr.export_jsonl(sid).await?;
                 // Decode + re-emit so consumers see exactly the intact tail.
-                let mut cursor = std::io::Cursor::new(&bytes);
-                let mut reader = std::io::BufReader::new(&mut cursor);
+                let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
                 let stdout = std::io::stdout();
                 let mut w = stdout.lock();
                 while let Some(ev) = decode_line(&mut reader).map_err(CoreError::Frame)? {
@@ -219,8 +232,3 @@ fn emit_json<W: std::io::Write>(ev: &SessionEvent, w: &mut W) {
         }
     }
 }
-
-// Silence the "unused import" lint when SessionLog is only used in scope of
-// `mgr.open` return type.
-#[allow(dead_code)]
-fn _session_log_marker(_: &SessionLog) {}

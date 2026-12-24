@@ -114,6 +114,7 @@ newtype_str_id!(BranchId);
 newtype_str_id!(ScopeId);
 newtype_str_id!(SeedRef);
 newtype_str_id!(ContentRef);
+newtype_str_id!(CompactionId);
 
 /// Intent version, monotonic within an `IntentId`.
 #[derive(

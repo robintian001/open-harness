@@ -1,218 +1,410 @@
-//! Append-only JSONL session log with crash-safe truncation recovery.
+//! Session handle: durable event log + derived chat history (§5.1, §5.4, §17).
 //!
-//! §5.1 / §15 / §17.1 — a single writer task owns the file handle, assigns
-//! monotonic `seq`, and encodes each event with the length-prefix + CRC32
-//! frame codec. On open, a torn tail is truncated back to the last good
-//! frame boundary before appends resume.
+//! `Session` is a thin, cheap-to-share front on a [`SessionPersistence`]
+//! backend. It owns three things the backend does not:
+//!
+//!   * the in-process identity of the session (id + scope);
+//!   * the concurrency gate — one turn at a time per session, anything else
+//!     gets [`CoreError::Busy`] (§24.2 code 1007);
+//!   * the live event fan-out (`subscribe`), which mirrors appends to any
+//!     number of in-process listeners (§22 hooks, §24 `event/subscribe`).
+//!
+//! seq / ts are assigned by the backend inside its write transaction, so no
+//! counter lives here that two tasks could race.
+//!
+//! History derivation reads through the backend's projection cache and folds
+//! only the events past the watermark (§5.4 "投影缓存"). The result is provably
+//! identical to a full replay: the fold is a per-event append, and the one
+//! event kind that rewrites earlier output (`compaction/apply@1`) forces the
+//! full-replay path instead of an incremental one.
 
 pub mod manager;
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 
-use crate::chat::ChatMessage;
+use tokio::sync::broadcast;
+
+use crate::chat::{context_hash, estimate_tokens, ChatMessage};
 use crate::error::{CoreError, Result};
 use crate::event::payload::{
-    AssistantMessagePayload, EventPayload, ToolResultPayload, UserMessagePayload,
+    AssistantMessagePayload, CompactionApplyPayload, EventPayload, ToolResultPayload,
+    UserMessagePayload,
 };
-use crate::event::{frame, EventBuilder, SessionEvent};
-use crate::ids::{ScopeId, SessionId};
+use crate::event::SessionEvent;
+use crate::ids::{ContentRef, EventId, ScopeId, SessionId};
+use crate::persist::{Projection, SessionPersistence, SessionStatus};
 
-/// Timestamp source hook — overridable in tests for determinism.
-fn now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+/// Capacity of the per-session live event channel. A lagging subscriber loses
+/// the oldest updates (broadcast semantics) instead of blocking the loop.
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
-/// A durable, append-only event log for one session.
-///
-/// The mutex guards the file handle and seq counter; the writer never
-/// reorders appends. Callers may safely clone an `Arc<SessionLog>` across
-/// tasks — appends will serialize.
-pub struct SessionLog {
-    path: PathBuf,
-    session_id: SessionId,
+/// A session bound to a persistence backend.
+pub struct Session {
+    id: SessionId,
     scope: ScopeId,
-    inner: Mutex<LogInner>,
+    store: Arc<dyn SessionPersistence>,
+    compaction: Option<Arc<dyn CompactionResolver>>,
+    /// Held for the duration of one turn; a failed `try_lock` is the BUSY
+    /// signal (§24.2 1007) rather than a queue.
+    turn_lock: tokio::sync::Mutex<()>,
+    events_tx: broadcast::Sender<SessionEvent>,
 }
 
-struct LogInner {
-    file: File,
-    next_seq: u64,
-}
-
-impl SessionLog {
-    /// Open (or create) a session log at `path`, repairing any torn tail.
-    /// Returns the log and the events recovered from prior runs.
-    pub fn open(
-        path: impl AsRef<Path>,
-        session_id: SessionId,
-    ) -> Result<(Self, Vec<SessionEvent>)> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let repaired = Self::repair(&path)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(&path)?;
-        // Determine next_seq from the tail of the recovered events.
-        let next_seq = repaired.last().map(|e| e.seq + 1).unwrap_or(1);
-        file.seek(SeekFrom::End(0))?;
-        let log = Self {
-            path,
-            session_id,
-            scope: ScopeId::default_local(),
-            inner: Mutex::new(LogInner { file, next_seq }),
-        };
-        Ok((log, repaired))
+impl Session {
+    /// Bind `id` / `scope` to `store`, registering the session if new.
+    pub async fn open(
+        store: Arc<dyn SessionPersistence>,
+        id: SessionId,
+        scope: ScopeId,
+    ) -> Result<Self> {
+        store.ensure_session(id, scope.clone()).await?;
+        Ok(Self {
+            id,
+            scope,
+            store,
+            compaction: None,
+            turn_lock: tokio::sync::Mutex::new(()),
+            events_tx: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
+        })
     }
 
-    /// Truncate the file back to the last fully-decoded frame boundary;
-    /// returns the intact events read before truncation. Missing files are
-    /// treated as an empty log.
-    pub fn repair(path: impl AsRef<Path>) -> Result<Vec<SessionEvent>> {
-        let path = path.as_ref();
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let good = frame::last_good_offset(BufReader::new(&file))?;
-        drop(file);
-        if good != len {
-            // Truncate the torn tail.
-            let fw = OpenOptions::new().write(true).open(path)?;
-            fw.set_len(good)?;
-            drop(fw);
-            tracing::warn!(
-                path = %path.display(),
-                dropped = len - good,
-                "session log: truncated torn tail"
-            );
-        }
-        let file = File::open(path)?;
-        let events = frame::read_all(BufReader::new(file)).map_err(CoreError::Frame)?;
-        Ok(events)
+    /// Open a session behind an `Arc`, which is what
+    /// [`AgentLoop::start_turn`](crate::loop_engine::AgentLoop::start_turn)
+    /// takes.
+    pub async fn shared(
+        store: Arc<dyn SessionPersistence>,
+        id: SessionId,
+        scope: ScopeId,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self::open(store, id, scope).await?))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Attach the spill-store-backed summary resolver (§12). Without it a
+    /// `compaction/apply@1` cannot be replayed and the range stays expanded.
+    pub fn with_compaction_resolver(mut self, resolver: Arc<dyn CompactionResolver>) -> Self {
+        self.compaction = Some(resolver);
+        self
     }
+
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// Alias kept for M1 call sites.
     pub fn session_id(&self) -> SessionId {
-        self.session_id
+        self.id
     }
+
     pub fn scope(&self) -> ScopeId {
         self.scope.clone()
     }
-    pub fn next_seq(&self) -> u64 {
-        self.inner.lock().expect("session log poisoned").next_seq
+
+    pub fn store(&self) -> &Arc<dyn SessionPersistence> {
+        &self.store
     }
 
-    /// Append an event; the log owns seq + ts assignment. The caller passes
-    /// only the payload (plus optional parent for DAG semantics).
-    pub fn append(&self, payload: EventPayload) -> Result<SessionEvent> {
-        self.append_with_parent(payload, None)
+    /// Where the events actually go, for the CLI header line.
+    pub fn location(&self) -> String {
+        self.store.location()
     }
 
-    pub fn append_with_parent(
+    /// Append one event; the backend assigns seq / ts.
+    pub async fn append(&self, payload: EventPayload) -> Result<SessionEvent> {
+        self.append_with_parent(payload, None).await
+    }
+
+    /// Append with an explicit DAG parent (§17.1 `parent_event_id`).
+    pub async fn append_with_parent(
         &self,
         payload: EventPayload,
-        parent: Option<crate::ids::EventId>,
+        parent: Option<EventId>,
     ) -> Result<SessionEvent> {
-        let mut guard = self.inner.lock().expect("session log poisoned");
-        let seq = guard.next_seq;
-        let ev = {
-            let mut b = EventBuilder::new(seq, now_ms(), self.session_id).scope(self.scope.clone());
-            if let Some(p) = parent {
-                b = b.parent(p);
-            }
-            b.build(payload)
-        };
-        let bytes = frame::encode_line(&ev).map_err(CoreError::Frame)?;
-        guard.file.write_all(&bytes)?;
-        guard.file.flush()?;
-        guard.next_seq = seq + 1;
+        let ev = self
+            .store
+            .append(self.id, &self.scope, payload, parent)
+            .await?;
+        // A closed channel just means nobody was listening.
+        let _ = self.events_tx.send(ev.clone());
         Ok(ev)
     }
 
-    /// Read every intact event back from disk (does not include buffered
-    /// appends — flush is synchronous per append, so all past appends are
-    /// already visible).
-    pub fn read_all(&self) -> Result<Vec<SessionEvent>> {
-        let file = File::open(&self.path)?;
-        // Borrow the file independently of the writer mutex; appends flush
-        // before returning, so a fresh reader sees every completed append.
-        frame::read_all(BufReader::new(file)).map_err(CoreError::Frame)
+    /// Every persisted event, oldest first.
+    pub async fn read_all(&self) -> Result<Vec<SessionEvent>> {
+        self.store.read(self.id, 0, None).await
     }
 
-    /// M1 simplification: linear replay → chat history. No compaction, no
-    /// branch selection (single main branch guaranteed by loop).
-    pub fn derive_history(&self) -> Result<Vec<ChatMessage>> {
-        let events = self.read_all()?;
-        Ok(events_to_history(&events))
+    /// Events with `seq > after_seq`.
+    pub async fn read_after(&self, after_seq: u64) -> Result<Vec<SessionEvent>> {
+        self.store.read(self.id, after_seq, None).await
+    }
+
+    pub async fn latest_seq(&self) -> Result<u64> {
+        self.store.latest_seq(self.id).await
+    }
+
+    /// Live feed of events appended through this handle.
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Claim the right to run a turn, or `None` if one is already running.
+    pub fn try_begin_turn(&self) -> Option<TurnGuard<'_>> {
+        self.turn_lock
+            .try_lock()
+            .ok()
+            .map(|guard| TurnGuard { _guard: guard })
+    }
+
+    /// Same as [`Session::try_begin_turn`] but reports
+    /// [`CoreError::Busy`] instead of `None`.
+    pub async fn begin_turn(&self) -> Result<TurnGuard<'_>> {
+        self.turn_lock
+            .try_lock()
+            .map(|guard| TurnGuard { _guard: guard })
+            .map_err(|_| CoreError::Busy)
+    }
+
+    pub async fn set_status(&self, status: SessionStatus) -> Result<()> {
+        self.store.set_status(self.id, status).await
+    }
+
+    /// Session row: status plus cumulative token usage (§12).
+    pub async fn meta(&self) -> Result<Option<crate::persist::SessionMeta>> {
+        self.store.meta(self.id).await
+    }
+
+    /// Export the session's events as JSONL frames (§17.1 codec; a debug /
+    /// migration format — the backend is the source of truth).
+    pub async fn export_jsonl(&self) -> Result<Vec<u8>> {
+        self.store.export_jsonl(self.id).await
+    }
+
+    /// Derive the LLM-facing history (§5.1: the log is the truth, the history
+    /// is a view). Reads the cached projection and folds only the tail when the
+    /// watermark is usable; otherwise replays from seq 0 and refreshes the
+    /// cache.
+    pub async fn derive_history(&self) -> Result<Vec<ChatMessage>> {
+        let latest = self.store.latest_seq(self.id).await?;
+        let cached = self.store.projection(self.id).await?;
+        let watermark = cached.as_ref().map(|p| p.up_to_seq).unwrap_or(0);
+        let cache_usable = cached
+            .as_ref()
+            .map(|p| p.up_to_seq <= latest)
+            .unwrap_or(true);
+
+        if !cache_usable {
+            return self.rebuild_projection().await;
+        }
+
+        let tail = self.store.read(self.id, watermark, None).await?;
+        // A compaction sitting past the watermark has not been folded in yet,
+        // and applying it needs per-message provenance an incremental fold
+        // cannot carry — so it takes the full-replay path.
+        if tail
+            .iter()
+            .any(|ev| matches!(ev.payload, EventPayload::CompactionApply(_)))
+        {
+            return self.rebuild_projection().await;
+        }
+
+        let mut history = cached.map(|p| p.messages).unwrap_or_default();
+        fold_into_history(&mut history, &tail);
+
+        if watermark != latest {
+            let projection = Projection::of(latest, history.clone());
+            self.store.save_projection(self.id, &projection).await?;
+        }
+        Ok(history)
+    }
+
+    /// Full replay from seq 0, refreshing the cache. Also the recovery entry
+    /// point after a projection has been invalidated (§15.2 step 2).
+    pub async fn rebuild_projection(&self) -> Result<Vec<ChatMessage>> {
+        let events = self.store.read(self.id, 0, None).await?;
+        let history = self.replay(&events);
+        let latest = events.last().map(|e| e.seq).unwrap_or(0);
+        let projection = Projection::of(latest, history.clone());
+        self.store.save_projection(self.id, &projection).await?;
+        Ok(history)
+    }
+
+    /// Replay an event stream exactly as a cold reader would (§19 snapshot
+    /// consistency: this output is what the cache must match).
+    pub fn replay(&self, events: &[SessionEvent]) -> Vec<ChatMessage> {
+        events_to_history_with(events, self.compaction.as_deref())
     }
 }
 
-/// Convert a linear event stream into the LLM-facing message list.
-pub fn events_to_history(events: &[SessionEvent]) -> Vec<ChatMessage> {
-    let mut out = Vec::new();
+/// RAII guard for the per-session turn slot; dropping it admits the next turn.
+pub struct TurnGuard<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+/// Turns the summary reference of a `compaction/apply@1` back into the message
+/// that replaced the folded range.
+///
+/// The body lives outside the log (§12 spill), so a replay needs whoever owns
+/// the spill store to hand it back. `harness-context` implements this on its
+/// `SpillStore`; without a resolver the fold leaves the range expanded, which
+/// is correct but over budget.
+pub trait CompactionResolver: Send + Sync {
+    fn resolve(&self, reference: &ContentRef) -> Option<ChatMessage>;
+}
+
+/// Fold events into an existing history, appending what they imply.
+///
+/// Append-only on purpose: `fold(fold(∅, e₁..eₙ), eₙ₊₁..)` equals
+/// `fold(∅, e₁..eₙ₊₁)`, which is what lets a cached projection and a cold
+/// replay agree. `compaction/apply@1` is skipped here — it rewrites earlier
+/// output, so [`Session::derive_history`] routes it through the full-replay
+/// path instead.
+pub fn fold_into_history(history: &mut Vec<ChatMessage>, events: &[SessionEvent]) {
     for ev in events {
-        match &ev.payload {
-            EventPayload::UserMessage(UserMessagePayload { content, .. }) => {
-                if !content.is_empty() {
-                    out.push(ChatMessage {
-                        role: crate::chat::Role::User,
-                        content: content.clone(),
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                    });
-                }
-            }
-            EventPayload::AssistantMessage(AssistantMessagePayload {
-                content,
-                tool_calls,
-                ..
-            }) => {
-                if content.is_empty() && tool_calls.is_empty() {
-                    continue;
-                }
-                out.push(ChatMessage {
-                    role: crate::chat::Role::Assistant,
-                    content: content.clone(),
-                    tool_calls: tool_calls.clone(),
-                    tool_call_id: None,
-                });
-            }
-            EventPayload::ToolResult(ToolResultPayload {
-                tool_call_id,
-                output,
-                ..
-            }) => {
-                out.push(ChatMessage {
-                    role: crate::chat::Role::Tool,
-                    content: output.clone(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some(*tool_call_id),
-                });
-            }
-            _ => {}
+        if let Some(m) = message_from(ev) {
+            history.push(m);
         }
     }
-    out
 }
 
-// Silence an unused-import warning when `events_to_history` is reached
-// through `derive_history` in production code but not exercised directly.
-#[allow(dead_code)]
-fn _unused_marker() {}
+/// The single message an event contributes to the derived history, if any.
+fn message_from(ev: &SessionEvent) -> Option<ChatMessage> {
+    match &ev.payload {
+        EventPayload::UserMessage(UserMessagePayload { content, .. }) => {
+            if content.is_empty() {
+                return None;
+            }
+            Some(ChatMessage {
+                role: crate::chat::Role::User,
+                content: content.clone(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            })
+        }
+        EventPayload::AssistantMessage(AssistantMessagePayload {
+            content,
+            tool_calls,
+            ..
+        }) => {
+            if content.is_empty() && tool_calls.is_empty() {
+                return None;
+            }
+            Some(ChatMessage {
+                role: crate::chat::Role::Assistant,
+                content: content.clone(),
+                tool_calls: tool_calls.clone(),
+                tool_call_id: None,
+            })
+        }
+        EventPayload::ToolResult(ToolResultPayload {
+            tool_call_id,
+            output,
+            ..
+        }) => Some(ChatMessage {
+            role: crate::chat::Role::Tool,
+            content: output.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(*tool_call_id),
+        }),
+        _ => None,
+    }
+}
+
+/// Convert a linear event stream into the LLM-facing message list, with no
+/// spill store available to resolve compaction summaries.
+pub fn events_to_history(events: &[SessionEvent]) -> Vec<ChatMessage> {
+    events_to_history_with(events, None)
+}
+
+/// Full replay: fold every event and apply each `compaction/apply@1` to the
+/// messages its range covers.
+///
+/// Provenance is tracked alongside the fold so a range maps back to the exact
+/// messages the folded events produced; the summary is inserted where the
+/// first replaced message sat, keeping user / assistant order intact.
+pub fn events_to_history_with(
+    events: &[SessionEvent],
+    resolver: Option<&dyn CompactionResolver>,
+) -> Vec<ChatMessage> {
+    let mut history: Vec<ChatMessage> = Vec::new();
+    let mut origin: Vec<u64> = Vec::new();
+    for ev in events {
+        match &ev.payload {
+            EventPayload::CompactionApply(p) => {
+                apply_compaction(&mut history, &mut origin, ev.seq, p, resolver)
+            }
+            _ => {
+                if let Some(m) = message_from(ev) {
+                    history.push(m);
+                    origin.push(ev.seq);
+                }
+            }
+        }
+    }
+    history
+}
+
+fn apply_compaction(
+    history: &mut Vec<ChatMessage>,
+    origin: &mut Vec<u64>,
+    apply_seq: u64,
+    plan: &CompactionApplyPayload,
+    resolver: Option<&dyn CompactionResolver>,
+) {
+    let (from, to) = plan.range;
+    let hits: Vec<usize> = origin
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s >= from && **s <= to)
+        .map(|(i, _)| i)
+        .collect();
+    if hits.is_empty() {
+        return;
+    }
+    let Some(summary) = resolver.and_then(|r| r.resolve(&plan.summary_ref)) else {
+        tracing::warn!(
+            seq = apply_seq,
+            compaction = %plan.compaction_id,
+            "compaction summary reference unresolved; derived history left expanded"
+        );
+        return;
+    };
+    let at = hits[0];
+    let replaced: std::collections::HashSet<usize> = hits.into_iter().collect();
+    let mut next: Vec<ChatMessage> = Vec::with_capacity(history.len() - replaced.len() + 1);
+    let mut next_origin: Vec<u64> = Vec::with_capacity(history.len() - replaced.len() + 1);
+    let mut inserted = false;
+    for i in 0..history.len() {
+        if replaced.contains(&i) {
+            // The summary takes the slot of the first replaced message so the
+            // collapsed prefix stays at the front.
+            if !inserted {
+                next.push(summary.clone());
+                next_origin.push(apply_seq.max(at as u64));
+                inserted = true;
+            }
+            continue;
+        }
+        next.push(history[i].clone());
+        next_origin.push(origin[i]);
+    }
+    if !inserted {
+        next.push(summary);
+        next_origin.push(apply_seq);
+    }
+    *history = next;
+    *origin = next_origin;
+}
+
+/// Token count of a derived history, matching what `request/context@1`
+/// records so a cached projection and a fresh replay agree (§12).
+pub fn history_tokens(history: &[ChatMessage]) -> u32 {
+    estimate_tokens(history)
+}
+
+/// Fingerprint of a derived history (§15.2 step 2 watermark check).
+pub fn history_hash(history: &[ChatMessage]) -> String {
+    context_hash(history)
+}
 
 #[cfg(test)]
 mod tests {
@@ -221,9 +413,9 @@ mod tests {
         Content, FinishReason, ToolCallRef, ToolResultStatus, TurnCause, TurnEndPayload,
         TurnStartPayload, TurnStatus,
     };
+    use crate::event::EventBuilder;
     use crate::ids::{AgentId, MessageId, ToolCallId, TurnId};
     use serde_json::json;
-    use tempfile::tempdir;
 
     fn user_text(sid: SessionId, seq: u64, text: &str) -> SessionEvent {
         EventBuilder::new(seq, 1_700_000_000_000 + seq as i64, sid).build(
@@ -235,82 +427,113 @@ mod tests {
         )
     }
 
-    #[test]
-    fn open_creates_and_appends_flushes_immediately() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("s1.jsonl");
-        let sid = SessionId::new();
-        let (log, _) = SessionLog::open(&path, sid).unwrap();
-        let ev = log
+    async fn session() -> Session {
+        Session::open(
+            Arc::new(crate::persist::InMemoryPersistence::new()),
+            SessionId::new(),
+            ScopeId::default_local(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn append_returns_dense_seq_and_is_readable() {
+        let s = session().await;
+        let ev = s
             .append(EventPayload::UserMessage(UserMessagePayload {
                 message_id: MessageId::new(),
                 content: Content::text("hi"),
                 attachments: Vec::new(),
             }))
+            .await
             .unwrap();
         assert_eq!(ev.seq, 1);
-        let on_disk = std::fs::read(&path).unwrap();
-        assert!(!on_disk.is_empty());
-        let back = log.read_all().unwrap();
+        let back = s.read_all().await.unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(back[0], ev);
+        assert_eq!(s.latest_seq().await.unwrap(), 1);
     }
 
-    #[test]
-    fn seq_is_monotonic_across_appends() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("s2.jsonl");
-        let (log, _) = SessionLog::open(&path, SessionId::new()).unwrap();
+    #[tokio::test]
+    async fn appended_events_reach_subscribers() {
+        let s = session().await;
+        let mut rx = s.subscribe();
+        s.append(EventPayload::TurnStart(TurnStartPayload {
+            turn_id: TurnId::new(),
+            agent_id: AgentId::new(),
+            cause: TurnCause::UserInput,
+            input: None,
+        }))
+        .await
+        .unwrap();
+        let got = rx.recv().await.unwrap();
+        assert!(matches!(got.payload, EventPayload::TurnStart(_)));
+    }
+
+    #[tokio::test]
+    async fn only_one_turn_at_a_time() {
+        let s = session().await;
+        let guard = s.try_begin_turn().expect("first claim wins");
+        assert!(s.try_begin_turn().is_none());
+        assert!(matches!(s.begin_turn().await, Err(CoreError::Busy)));
+        drop(guard);
+        assert!(s.try_begin_turn().is_some());
+    }
+
+    #[tokio::test]
+    async fn cached_projection_equals_full_replay() {
+        let s = session().await;
+        for i in 0..5u64 {
+            s.append(EventPayload::UserMessage(UserMessagePayload {
+                message_id: MessageId::new(),
+                content: Content::text(format!("q{i}")),
+                attachments: Vec::new(),
+            }))
+            .await
+            .unwrap();
+            // Read mid-stream so the incremental path is the one being fed.
+            if i == 2 {
+                s.derive_history().await.unwrap();
+            }
+        }
+        let incremental = s.derive_history().await.unwrap();
+        let full = s.rebuild_projection().await.unwrap();
+        assert_eq!(incremental, full);
+        assert_eq!(incremental.len(), 5);
+        assert_eq!(
+            history_hash(&incremental),
+            s.store()
+                .projection(s.id())
+                .await
+                .unwrap()
+                .unwrap()
+                .context_hash
+        );
+    }
+
+    #[tokio::test]
+    async fn seq_keeps_climbing_across_turns() {
+        let s = session().await;
         for _ in 0..3 {
-            log.append(EventPayload::TurnStart(TurnStartPayload {
+            s.append(EventPayload::TurnStart(TurnStartPayload {
                 turn_id: TurnId::new(),
                 agent_id: AgentId::new(),
                 cause: TurnCause::UserInput,
                 input: None,
             }))
+            .await
             .unwrap();
         }
-        assert_eq!(log.next_seq(), 4);
-        assert_eq!(log.read_all().unwrap().len(), 3);
+        assert_eq!(s.latest_seq().await.unwrap(), 3);
+        assert_eq!(s.read_all().await.unwrap().len(), 3);
     }
 
-    #[test]
-    fn repair_truncates_torn_tail_and_returns_intact_events() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("s3.jsonl");
-        let sid = SessionId::new();
-        {
-            let (log, _) = SessionLog::open(&path, sid).unwrap();
-            log.append(EventPayload::TurnStart(TurnStartPayload {
-                turn_id: TurnId::new(),
-                agent_id: AgentId::new(),
-                cause: TurnCause::UserInput,
-                input: None,
-            }))
-            .unwrap();
-            log.append(EventPayload::TurnEnd(TurnEndPayload {
-                turn_id: TurnId::new(),
-                status: TurnStatus::Completed,
-                steps: 1,
-                error: None,
-            }))
-            .unwrap();
+    struct FixedSummary(ChatMessage);
+    impl CompactionResolver for FixedSummary {
+        fn resolve(&self, _reference: &ContentRef) -> Option<ChatMessage> {
+            Some(self.0.clone())
         }
-        // Simulate a half-written third event: append 5 junk bytes.
-        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(&[0x00, 0x00, 0x01, 0x02, 0x03]).unwrap();
-        f.flush().unwrap();
-        drop(f);
-
-        let (log, repaired) = SessionLog::open(&path, sid).unwrap();
-        assert_eq!(repaired.len(), 2);
-        // The file was truncated back to the last good frame boundary.
-        let after = std::fs::metadata(&path).unwrap().len();
-        let intact_len = frame::encode_line(&repaired[0]).unwrap().len()
-            + frame::encode_line(&repaired[1]).unwrap().len();
-        assert_eq!(after as usize, intact_len);
-        // next_seq continues after the recovered events.
-        assert_eq!(log.next_seq(), 3);
     }
 
     #[test]
@@ -350,5 +573,94 @@ mod tests {
         assert_eq!(hist[1].tool_calls.len(), 1);
         assert_eq!(hist[2].role, crate::chat::Role::Tool);
         assert_eq!(hist[2].tool_call_id, Some(tcid));
+    }
+
+    #[test]
+    fn compaction_apply_replaces_the_folded_range() {
+        let sid = SessionId::new();
+        let mut evs = vec![
+            user_text(sid, 1, "first"),
+            user_text(sid, 2, "second"),
+            user_text(sid, 3, "third"),
+        ];
+        // No resolver: the range stays expanded rather than being guessed at.
+        let plan = EventBuilder::new(4, 10, sid).build(EventPayload::CompactionApply(
+            CompactionApplyPayload {
+                compaction_id: crate::ids::CompactionId::new("cmp_1"),
+                strategy: crate::event::payload::CompactionStrategy::Basic,
+                range: (1, 2),
+                summary_ref: ContentRef::new("spill/1"),
+                saved_tokens: 7,
+            },
+        ));
+        let without = events_to_history_with(&[evs.clone(), vec![plan.clone()]].concat(), None);
+        assert_eq!(without.len(), 3);
+
+        evs.push(plan);
+        let resolver = FixedSummary(ChatMessage::system("summary of 1-2"));
+        let hist = events_to_history_with(&evs, Some(&resolver));
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].content.as_text(), Some("summary of 1-2"));
+        assert_eq!(hist[1].content.as_text(), Some("third"));
+    }
+
+    #[tokio::test]
+    async fn compaction_past_the_watermark_forces_a_replay() {
+        let s = Session::open(
+            Arc::new(crate::persist::InMemoryPersistence::new()),
+            SessionId::new(),
+            ScopeId::default_local(),
+        )
+        .await
+        .unwrap()
+        .with_compaction_resolver(Arc::new(FixedSummary(ChatMessage::system("s"))));
+        for text in ["a", "b", "c"] {
+            s.append(EventPayload::UserMessage(UserMessagePayload {
+                message_id: MessageId::new(),
+                content: Content::text(text),
+                attachments: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        }
+        // Prime the cache, then compact the first two events.
+        assert_eq!(s.derive_history().await.unwrap().len(), 3);
+        s.append(EventPayload::CompactionApply(CompactionApplyPayload {
+            compaction_id: crate::ids::CompactionId::new("cmp_2"),
+            strategy: crate::event::payload::CompactionStrategy::Basic,
+            range: (1, 2),
+            summary_ref: ContentRef::new("spill/2"),
+            saved_tokens: 4,
+        }))
+        .await
+        .unwrap();
+        let hist = s.derive_history().await.unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].content.as_text(), Some("s"));
+        assert_eq!(hist[1].content.as_text(), Some("c"));
+    }
+
+    #[tokio::test]
+    async fn turn_end_closes_the_log_and_status_moves() {
+        let s = session().await;
+        let turn_id = TurnId::new();
+        s.append(EventPayload::TurnStart(TurnStartPayload {
+            turn_id,
+            agent_id: AgentId::new(),
+            cause: TurnCause::UserInput,
+            input: None,
+        }))
+        .await
+        .unwrap();
+        s.append(EventPayload::TurnEnd(TurnEndPayload {
+            turn_id,
+            status: TurnStatus::Completed,
+            steps: 1,
+            error: None,
+        }))
+        .await
+        .unwrap();
+        s.set_status(SessionStatus::Idle).await.unwrap();
+        assert_eq!(s.meta().await.unwrap().unwrap().status, SessionStatus::Idle);
     }
 }
