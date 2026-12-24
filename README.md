@@ -114,3 +114,20 @@ approval flow and credential handling (§13), and the plugin host (§4).
 Fields already reserved inside the event envelope (`parent_event_id`,
 `branch`, `task_id`, `intent_version`) are written by the log today and start
 being consumed by those subsystems.
+
+## License
+
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)
+  <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT)
+  <http://opensource.org/licenses/MIT>)
+
+at your option. This matches `workspace.package.license = "MIT OR Apache-2.0"`;
+the two texts are committed because a declared license with no accompanying text
+is unusable for a consumer's legal review or distribution tooling.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this crate by you, as defined in the Apache-2.0 license, shall
+be dual licensed as above, without any additional terms or conditions.

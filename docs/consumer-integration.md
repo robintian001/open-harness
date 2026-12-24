@@ -65,6 +65,7 @@ harness-context = "0.2"
 
 - 版本号区间用语义化（`^0.2` 隐含 `>=0.2.0, <0.3.0`）；`0.x` 阶段的破坏性变更走 minor 号（M2 的 `SessionLog → Session`、`append` 变 async 即走此规则，见 §8）。
 - **MSRV = Rust 1.94**（`workspace.package.rust-version`），由依赖树本身决定（`sqlx` 0.9 要求 1.94，否则 `uuid` 1.30 要求 1.89）；CI 有 `msrv` job 跑 `cargo +1.94 check --workspace --all-targets --locked`。提高 MSRV 走 minor。
+- **许可**：`MIT OR Apache-2.0` 双许可（正文见仓库根 `LICENSE-MIT` / `LICENSE-APACHE`），消费者自行选一即可使用、修改、再分发；无 CLA，提 PR 默认按同一双许可回流。
 - **协议版本 ≠ 实现版本**：事件 payload 的 `@n` 后缀（`turn/start@1`）只随架构文档递增，与本 crate 版本独立。
 - 消费者**不得**通过 `path = "../open-harness/..."` 依赖内部路径（§35.5 禁止形态）。
 
@@ -310,3 +311,4 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
 | M2 | 0.2.0 | 存储切到 SQLite 真源、会话 API 转 async；§4 示例重写，§5 补 `assistant/attempt@1` / `compaction/apply@1`，§6 标注能力已在库 / CLI 可用，§8 增加破坏性变更清单，§9 移除已落地条目（`derive_history` 线性限制、token 未计量、压缩未实现、`session/export` 未做） |
 | M2 收口 | 0.2.0 | MSRV 校正（依赖树实测）+ CI `msrv` job；新增 §20 投影延迟基准，冷启动全量重放的超标值写进 §9 |
 | 依赖升级 | 0.2.0 | `sqlx` 0.8 → 0.9（`libsqlite3-sys` 0.30 → 0.40），清掉 RUSTSEC-2026-0459 并把 `[advisories]` 纳入 CI；MSRV 随之 → 1.94 |
+| 许可正文 | 0.2.0 | 补上 `LICENSE-APACHE` / `LICENSE-MIT`（之前只有 `license = "MIT OR Apache-2.0"` 声明，无正文），§2 写明双许可与无 CLA |
