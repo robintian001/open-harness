@@ -170,7 +170,8 @@ async fn run(
                 }
             };
             let invoker = Arc::new(RegistryInvoker::new(registry, cfg.workspace.clone()));
-            let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm);
+            let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm)
+                .with_tool_concurrency(cfg.max_tool_concurrency());
             let out = loop_engine
                 .run_turn(&session, &prompt)
                 .await

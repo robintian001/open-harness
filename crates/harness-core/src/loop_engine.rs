@@ -90,6 +90,8 @@ pub struct AgentLoop {
     pub max_steps_per_turn: u32,
     /// Optional system prompt prepended to every request.
     pub system_prompt: Option<String>,
+    /// Upper bound on tool calls executing at once inside one turn (§23).
+    pub max_tool_concurrency: usize,
 }
 
 /// Per-turn event collector.
@@ -132,7 +134,13 @@ impl AgentLoop {
             max_tokens: llm_cfg.max_tokens,
             max_steps_per_turn: 8,
             system_prompt: None,
+            max_tool_concurrency: crate::config::DEFAULT_TOOL_CONCURRENCY,
         }
+    }
+
+    pub fn with_tool_concurrency(mut self, n: usize) -> Self {
+        self.max_tool_concurrency = n.max(1);
+        self
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -146,11 +154,16 @@ impl AgentLoop {
     }
 
     /// Execute one turn end-to-end, appending every event to `session`.
+    ///
+    /// Claims the session's single turn slot first: a second concurrent call on
+    /// the same session fails with [`CoreError::Busy`] (RPC 1007) instead of
+    /// interleaving events. Different sessions are independent (§7-2).
     pub async fn run_turn(
         &self,
         session: &Session,
         user_input: &str,
     ) -> Result<TurnOutcome, LoopError> {
+        let _turn = session.begin_turn().await?;
         let turn_id = TurnId::new();
         let user_msg_id = MessageId::new();
         let mut rec = TurnRecorder::new(session);
@@ -315,45 +328,85 @@ impl AgentLoop {
                 break;
             }
 
-            // 7. dispatch each tool call, append tool/call@1 + tool/result@1
+            // 7. dispatch the tool calls (§23). Every `tool/call@1` is recorded
+            // first in the model's order; the invocations then run concurrently
+            // under a semaphore and each `tool/result@1` is appended as it
+            // finishes, so the log records completion order — which is what a
+            // replay must reproduce, and seq stays monotonic either way.
             for tr in &tool_refs {
-                let tc_id = tr.tool_call_id;
-                let name = tr.name.clone();
                 rec.emit(EventPayload::ToolCall(ToolCallPayload {
-                    tool_call_id: tc_id,
+                    tool_call_id: tr.tool_call_id,
                     step_id,
-                    tool_name: name.clone(),
+                    tool_name: tr.name.clone(),
                     arguments: tr.arguments.clone(),
                 }))
                 .await?;
+            }
 
-                let outcome = if !self.tools.has_tool(&name) {
-                    InvokeOutcome {
-                        status: InvokeStatus::Error,
-                        content: format!("unknown tool: {name}"),
-                        truncated: false,
-                        duration_ms: 0,
-                        error: Some(format!("unknown tool: {name}")),
+            let permits = Arc::new(tokio::sync::Semaphore::new(
+                self.max_tool_concurrency.max(1),
+            ));
+            let mut set = tokio::task::JoinSet::new();
+            let mut awaiting: Vec<ToolCallId> = Vec::new();
+            for tr in &tool_refs {
+                let id = tr.tool_call_id;
+                let name = tr.name.clone();
+                let arguments = tr.arguments.clone();
+                let tools = self.tools.clone();
+                let permits = permits.clone();
+                awaiting.push(id);
+                set.spawn(async move {
+                    if !tools.has_tool(&name) {
+                        return (
+                            id,
+                            InvokeOutcome {
+                                status: InvokeStatus::Error,
+                                content: format!("unknown tool: {name}"),
+                                truncated: false,
+                                duration_ms: 0,
+                                error: Some(format!("unknown tool: {name}")),
+                            },
+                        );
                     }
-                } else {
-                    self.tools.invoke(&name, tr.arguments.clone()).await
+                    // A closed semaphore (impossible here, but cheap to honour)
+                    // still runs the call rather than dropping it.
+                    let _permit = permits.acquire_owned().await.ok();
+                    let outcome = tools.invoke(&name, arguments).await;
+                    (id, outcome)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                let (tool_call_id, outcome) = match joined {
+                    Ok(pair) => {
+                        awaiting.retain(|x| *x != pair.0);
+                        pair
+                    }
+                    Err(e) => {
+                        // A panicked task cannot report its own id, so the
+                        // error is attributed to the first call still without a
+                        // result: `tool/call@1` never dangles unanswered (§15).
+                        let Some(id) = awaiting.first().copied() else {
+                            continue;
+                        };
+                        awaiting.retain(|x| *x != id);
+                        let msg = if e.is_cancelled() {
+                            "tool task cancelled".to_string()
+                        } else {
+                            "tool task panicked".to_string()
+                        };
+                        (
+                            id,
+                            InvokeOutcome {
+                                status: InvokeStatus::Error,
+                                content: msg.clone(),
+                                truncated: false,
+                                duration_ms: 0,
+                                error: Some(msg),
+                            },
+                        )
+                    }
                 };
-
-                rec.emit(EventPayload::ToolResult(ToolResultPayload {
-                    tool_call_id: tc_id,
-                    status: if outcome.status == InvokeStatus::Ok {
-                        ToolResultStatus::Ok
-                    } else {
-                        ToolResultStatus::Error
-                    },
-                    output: Content::text(outcome.content.clone()),
-                    truncated: outcome.truncated,
-                    duration_ms: outcome.duration_ms,
-                    error: outcome.error.as_ref().map(|m| {
-                        ErrorInfo::new(crate::error::codes::TOOL_NOT_FOUND, m.clone(), false)
-                    }),
-                }))
-                .await?;
+                rec.emit(tool_result_event(tool_call_id, &outcome)).await?;
             }
 
             // History is re-derived from the event log rather than accumulated
@@ -406,6 +459,25 @@ fn parse_args_loose(raw: &str) -> JsonValue {
         return JsonValue::Object(JsonMap::new());
     }
     serde_json::from_str(raw).unwrap_or_else(|_| JsonValue::String(raw.to_string()))
+}
+
+/// The `tool/result@1` an invocation outcome contributes to the log.
+fn tool_result_event(tool_call_id: ToolCallId, outcome: &InvokeOutcome) -> EventPayload {
+    EventPayload::ToolResult(ToolResultPayload {
+        tool_call_id,
+        status: if outcome.status == InvokeStatus::Ok {
+            ToolResultStatus::Ok
+        } else {
+            ToolResultStatus::Error
+        },
+        output: Content::text(outcome.content.clone()),
+        truncated: outcome.truncated,
+        duration_ms: outcome.duration_ms,
+        error: outcome
+            .error
+            .as_ref()
+            .map(|m| ErrorInfo::new(crate::error::codes::TOOL_NOT_FOUND, m.clone(), false)),
+    })
 }
 
 #[cfg(test)]

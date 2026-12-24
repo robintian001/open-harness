@@ -101,12 +101,29 @@ impl SessionConfig {
     }
 }
 
+/// Default cap on concurrently executing tool calls inside one turn (§23).
+pub const DEFAULT_TOOL_CONCURRENCY: usize = 4;
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ToolConfig {
     pub name: String,
     #[serde(default)]
     pub enabled: bool,
+    /// Upper bound while this tool runs in parallel; `0` inherits
+    /// [`DEFAULT_TOOL_CONCURRENCY`].
+    #[serde(default)]
+    pub max_concurrency: usize,
+}
+
+impl ToolConfig {
+    pub fn new(name: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            name: name.into(),
+            enabled,
+            max_concurrency: DEFAULT_TOOL_CONCURRENCY,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -129,6 +146,7 @@ impl Default for HarnessConfig {
             tools: vec![ToolConfig {
                 name: "fs.read".into(),
                 enabled: true,
+                max_concurrency: DEFAULT_TOOL_CONCURRENCY,
             }],
         }
     }
@@ -169,7 +187,29 @@ impl HarnessConfig {
         if let Ok(v) = std::env::var("HARNESS_WORKSPACE") {
             cfg.workspace = PathBuf::from(v);
         }
+        if let Ok(v) = std::env::var("HARNESS_TOOL_CONCURRENCY") {
+            match v.trim().parse::<usize>() {
+                Ok(n) if n > 0 => {
+                    for t in cfg.tools.iter_mut() {
+                        t.max_concurrency = n;
+                    }
+                }
+                _ => tracing::warn!(value = v, "ignoring invalid HARNESS_TOOL_CONCURRENCY"),
+            }
+        }
         cfg
+    }
+
+    /// Parallelism the loop's tool semaphore should allow: the widest
+    /// configured bound, since a per-tool cap below the loop's would be
+    /// enforced by the tool itself (§23 `capability`).
+    pub fn max_tool_concurrency(&self) -> usize {
+        self.tools
+            .iter()
+            .map(|t| t.max_concurrency)
+            .filter(|n| *n > 0)
+            .max()
+            .unwrap_or(DEFAULT_TOOL_CONCURRENCY)
     }
 }
 
@@ -204,5 +244,21 @@ mod tests {
         let mut s = SessionConfig::with_default_dir();
         s.set_dir(PathBuf::from("/tmp/other"));
         assert_eq!(s.db_path, PathBuf::from("/tmp/other/sessions.db"));
+    }
+
+    #[test]
+    fn tool_concurrency_widest_wins_and_zero_inherits() {
+        let mut cfg = HarnessConfig::default();
+        assert_eq!(cfg.max_tool_concurrency(), DEFAULT_TOOL_CONCURRENCY);
+        cfg.tools[0].max_concurrency = 2;
+        assert_eq!(cfg.max_tool_concurrency(), 2);
+        cfg.tools[0].max_concurrency = 0;
+        assert_eq!(cfg.max_tool_concurrency(), DEFAULT_TOOL_CONCURRENCY);
+        // The widest configured bound governs the shared semaphore.
+        cfg.tools[0].max_concurrency = 3;
+        let mut bash = ToolConfig::new("bash", false);
+        bash.max_concurrency = 1;
+        cfg.tools.push(bash);
+        assert_eq!(cfg.max_tool_concurrency(), 3);
     }
 }
