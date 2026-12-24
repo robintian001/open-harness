@@ -174,6 +174,66 @@ impl RetryConfig {
     }
 }
 
+/// Which execution boundary a dangerous tool runs behind (§5.2).
+///
+/// `Auto` prefers bubblewrap on Linux and degrades to the restricted local
+/// process when the binary is missing; the explicit variants never fall back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBackend {
+    #[default]
+    Auto,
+    Local,
+    Bwrap,
+}
+
+impl SandboxBackend {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "local" => Some(Self::Local),
+            "bwrap" => Some(Self::Bwrap),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Local => "local",
+            Self::Bwrap => "bwrap",
+        }
+    }
+}
+
+/// Defaults for the sandboxed execution boundary (§5.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct SandboxConfig {
+    pub backend: SandboxBackend,
+    /// Hard kill limit for one command.
+    pub timeout_ms: u64,
+    /// stdout and stderr are each capped to this many bytes (§12 pruning).
+    pub max_output_bytes: usize,
+    /// Off by default: `--unshare-net` under bwrap, and the local backend
+    /// documents that it cannot enforce this (§5.2 red line).
+    pub network: bool,
+    /// Extra environment variables passed through the allowlist.
+    pub env_passthrough: Vec<String>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            backend: SandboxBackend::default(),
+            timeout_ms: 60_000,
+            max_output_bytes: 64 * 1024,
+            network: false,
+            env_passthrough: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct HarnessConfig {
@@ -183,6 +243,7 @@ pub struct HarnessConfig {
     pub llm: LlmConfig,
     pub tools: Vec<ToolConfig>,
     pub retry: RetryConfig,
+    pub sandbox: SandboxConfig,
 }
 
 impl Default for HarnessConfig {
@@ -198,6 +259,7 @@ impl Default for HarnessConfig {
                 max_concurrency: DEFAULT_TOOL_CONCURRENCY,
             }],
             retry: RetryConfig::default(),
+            sandbox: SandboxConfig::default(),
         }
     }
 }
@@ -236,6 +298,12 @@ impl HarnessConfig {
         }
         if let Ok(v) = std::env::var("HARNESS_WORKSPACE") {
             cfg.workspace = PathBuf::from(v);
+        }
+        if let Ok(v) = std::env::var("HARNESS_SANDBOX_BACKEND") {
+            match SandboxBackend::parse(&v) {
+                Some(b) => cfg.sandbox.backend = b,
+                None => tracing::warn!(value = v, "ignoring unknown HARNESS_SANDBOX_BACKEND"),
+            }
         }
         if let Ok(v) = std::env::var("HARNESS_TOOL_CONCURRENCY") {
             match v.trim().parse::<usize>() {
@@ -294,6 +362,17 @@ mod tests {
         let mut s = SessionConfig::with_default_dir();
         s.set_dir(PathBuf::from("/tmp/other"));
         assert_eq!(s.db_path, PathBuf::from("/tmp/other/sessions.db"));
+    }
+
+    #[test]
+    fn sandbox_backend_defaults_to_auto_and_parses_env_form() {
+        let cfg = HarnessConfig::default();
+        assert_eq!(cfg.sandbox.backend, SandboxBackend::Auto);
+        // Network is off unless the operator asks, and output is capped.
+        assert!(!cfg.sandbox.network);
+        assert!(cfg.sandbox.max_output_bytes > 0);
+        assert_eq!(SandboxBackend::parse("Bwrap"), Some(SandboxBackend::Bwrap));
+        assert_eq!(SandboxBackend::parse("jail"), None);
     }
 
     #[test]

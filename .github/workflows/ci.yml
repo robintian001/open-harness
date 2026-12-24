@@ -43,6 +43,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        # The sandbox escape tests use bubblewrap when it works and skip when
+        # the runner cannot create namespaces (§5.2, §19).
+      - name: install bubblewrap (Linux)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: cargo test --workspace --all-targets
 
   deny:
