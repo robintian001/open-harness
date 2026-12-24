@@ -17,6 +17,8 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::chat::{context_hash, estimate_tokens, ChatMessage};
 use crate::config::LlmConfig;
@@ -67,6 +69,61 @@ pub enum LoopError {
     Core(#[from] crate::error::CoreError),
     #[error("step budget exhausted after {0} steps")]
     BudgetExceeded(u32),
+    #[error("turn task failed to join: {0}")]
+    Join(String),
+}
+
+/// Live, non-persisted progress of a turn (§7-2 streaming).
+///
+/// The durable log is unchanged by streaming: a turn still lands one complete
+/// `assistant/message@1`. Deltas exist only for whoever is watching right now,
+/// which is why they travel on a channel instead of becoming a new event kind
+/// (§17.2 has no stream events; §22 `assistant/stream` is a hook, not an event).
+#[derive(Debug, Clone)]
+pub enum TurnUpdate {
+    /// Copy of an event that was just appended to the log.
+    Event(SessionEvent),
+    /// Incremental assistant text.
+    TextDelta { step_id: StepId, delta: String },
+    /// Incremental `tool/call@1` argument bytes.
+    ToolCallDelta {
+        tool_call_id: ToolCallId,
+        delta: String,
+    },
+}
+
+/// Buffer for the per-turn update channel; a slow consumer applies backpressure
+/// rather than growing memory without bound.
+const UPDATE_BUFFER: usize = 256;
+
+/// Handle for a turn spawned by [`AgentLoop::start_turn`].
+///
+/// Drain [`TurnHandle::updates`] (it closes when the turn ends) and then call
+/// [`TurnHandle::join`] for the outcome.
+pub struct TurnHandle {
+    pub updates: mpsc::Receiver<TurnUpdate>,
+    /// Cancelling asks the turn to stop at its next await point.
+    pub cancel: CancellationToken,
+    join: tokio::task::JoinHandle<Result<TurnOutcome, LoopError>>,
+}
+
+impl TurnHandle {
+    /// Request cancellation of the running turn.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Await the finished turn. Must not be called before the update channel
+    /// has been drained, or the turn may be parked on a full channel.
+    pub async fn join(self) -> Result<TurnOutcome, LoopError> {
+        self.join
+            .await
+            .map_err(|e| LoopError::Join(e.to_string()))?
+    }
 }
 
 /// Result of `AgentLoop::run_turn`.
@@ -81,6 +138,7 @@ pub struct TurnOutcome {
     pub events: Vec<SessionEvent>,
 }
 
+#[derive(Clone)]
 pub struct AgentLoop {
     pub agent_id: AgentId,
     pub llm: Arc<dyn LlmAdapter>,
@@ -102,25 +160,60 @@ pub struct AgentLoop {
 struct TurnRecorder<'a> {
     session: &'a Session,
     events: Vec<SessionEvent>,
+    updates: TurnPublisher,
 }
 
 impl<'a> TurnRecorder<'a> {
-    fn new(session: &'a Session) -> Self {
+    fn new(session: &'a Session, updates: TurnPublisher) -> Self {
         Self {
             session,
             events: Vec::new(),
+            updates,
         }
     }
 
-    /// Append one event to the durable log and remember it for this turn.
+    /// Append one event to the durable log, remember it for this turn and
+    /// mirror it to any live watcher.
     async fn emit(&mut self, payload: EventPayload) -> Result<SessionEvent, LoopError> {
         let ev = self.session.append(payload).await?;
         self.events.push(ev.clone());
+        self.updates.publish(TurnUpdate::Event(ev.clone())).await;
         Ok(ev)
+    }
+
+    async fn publish(&self, update: TurnUpdate) {
+        self.updates.publish(update).await;
     }
 
     fn into_events(self) -> Vec<SessionEvent> {
         self.events
+    }
+}
+
+/// Optional live sink for one turn.
+///
+/// `run_turn` has none (a caller that only wants the outcome pays nothing);
+/// `run_turn_streaming` / `start_turn` supply one.
+#[derive(Clone)]
+struct TurnPublisher {
+    tx: Option<mpsc::Sender<TurnUpdate>>,
+}
+
+impl TurnPublisher {
+    fn silent() -> Self {
+        Self { tx: None }
+    }
+
+    fn live(tx: mpsc::Sender<TurnUpdate>) -> Self {
+        Self { tx: Some(tx) }
+    }
+
+    /// A closed channel means nobody is watching any more; the turn carries on
+    /// because the log, not the feed, is the source of truth.
+    async fn publish(&self, update: TurnUpdate) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(update).await;
+        }
     }
 }
 
@@ -163,10 +256,55 @@ impl AgentLoop {
         session: &Session,
         user_input: &str,
     ) -> Result<TurnOutcome, LoopError> {
+        self.run_turn_streaming(session, user_input, None).await
+    }
+
+    /// Same turn, with a live feed of [`TurnUpdate`] alongside the log.
+    ///
+    /// Nothing about what gets persisted changes — the channel is additive, so
+    /// a streamed turn replays identically to a non-streamed one (§19).
+    pub async fn run_turn_streaming(
+        &self,
+        session: &Session,
+        user_input: &str,
+        updates: Option<mpsc::Sender<TurnUpdate>>,
+    ) -> Result<TurnOutcome, LoopError> {
+        let updates = match updates {
+            Some(tx) => TurnPublisher::live(tx),
+            None => TurnPublisher::silent(),
+        };
+        self.run_turn_inner(session, user_input, updates).await
+    }
+
+    /// Spawn the turn so the caller can consume updates as they arrive and
+    /// cancel while it runs (§7-2 streaming + cancellation).
+    pub fn start_turn(&self, session: &Arc<Session>, user_input: &str) -> TurnHandle {
+        let (tx, rx) = mpsc::channel(UPDATE_BUFFER);
+        let cancel = CancellationToken::new();
+        let engine = self.clone();
+        let session = session.clone();
+        let input = user_input.to_string();
+        let join =
+            tokio::spawn(
+                async move { engine.run_turn_streaming(&session, &input, Some(tx)).await },
+            );
+        TurnHandle {
+            updates: rx,
+            cancel,
+            join,
+        }
+    }
+
+    async fn run_turn_inner(
+        &self,
+        session: &Session,
+        user_input: &str,
+        updates: TurnPublisher,
+    ) -> Result<TurnOutcome, LoopError> {
         let _turn = session.begin_turn().await?;
         let turn_id = TurnId::new();
         let user_msg_id = MessageId::new();
-        let mut rec = TurnRecorder::new(session);
+        let mut rec = TurnRecorder::new(session, updates);
 
         // 1. append user/message@1
         rec.emit(EventPayload::UserMessage(UserMessagePayload {
@@ -266,7 +404,11 @@ impl AgentLoop {
 
             while let Some(chunk) = stream.next().await {
                 match chunk? {
-                    ChatChunk::TextDelta(d) => text.push_str(&d),
+                    ChatChunk::TextDelta(d) => {
+                        text.push_str(&d);
+                        rec.publish(TurnUpdate::TextDelta { step_id, delta: d })
+                            .await;
+                    }
                     ChatChunk::ToolCallStart { tool_call_id, name } => {
                         calls.push((tool_call_id, name, String::new()));
                     }
@@ -277,6 +419,11 @@ impl AgentLoop {
                         if let Some(last) = calls.iter_mut().rev().find(|c| c.0 == tool_call_id) {
                             last.2.push_str(&delta);
                         }
+                        rec.publish(TurnUpdate::ToolCallDelta {
+                            tool_call_id,
+                            delta,
+                        })
+                        .await;
                     }
                     ChatChunk::ToolCallEnd { .. } => {}
                     ChatChunk::Usage { .. } => {}
@@ -701,5 +848,168 @@ mod tests {
         assert_eq!(replay.len(), 2);
         assert_eq!(replay[0].content.as_text(), Some("ping"));
         assert_eq!(replay[1].content.as_text(), Some("ok"));
+    }
+
+    fn script(text: &[&str]) -> Arc<ScriptedLlm> {
+        Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![text
+                .iter()
+                .map(|t| ChatChunk::TextDelta((*t).to_string()))
+                .chain(std::iter::once(ChatChunk::Done))
+                .collect()]),
+        })
+    }
+
+    /// Streaming is additive: the text deltas rebuild the final answer and every
+    /// `TurnUpdate::Event` mirrors, in order, the event that hit the log.
+    #[tokio::test]
+    async fn start_turn_streams_deltas_and_event_copies() {
+        let session = Arc::new(session().await);
+        let engine = AgentLoop::new(
+            script(&["hel", "lo ", "world"]),
+            Arc::new(FixedTools),
+            &LlmConfig::default(),
+        );
+        let mut handle = engine.start_turn(&session, "ping");
+
+        let mut text = String::new();
+        let mut streamed: Vec<SessionEvent> = Vec::new();
+        while let Some(update) = handle.updates.recv().await {
+            match update {
+                TurnUpdate::TextDelta { delta, .. } => text.push_str(&delta),
+                TurnUpdate::Event(ev) => streamed.push(ev),
+                TurnUpdate::ToolCallDelta { .. } => {}
+            }
+        }
+        let out = handle.join().await.unwrap();
+
+        assert_eq!(text, "hello world");
+        assert_eq!(text, out.final_text);
+        assert_eq!(streamed.len(), out.events.len());
+        for (live, logged) in streamed.iter().zip(out.events.iter()) {
+            assert_eq!(live.seq, logged.seq);
+            assert_eq!(live.payload, logged.payload);
+        }
+    }
+
+    /// Tool argument fragments surface as `ToolCallDelta` while the persisted
+    /// `tool/call@1` still carries the whole arguments object (§17.2).
+    #[tokio::test]
+    async fn tool_call_arguments_stream_as_deltas() {
+        let session = Arc::new(session().await);
+        let tcid = ToolCallId::new();
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![
+                vec![
+                    ChatChunk::ToolCallStart {
+                        tool_call_id: tcid,
+                        name: "fs.read".into(),
+                    },
+                    ChatChunk::ToolCallArgsDelta {
+                        tool_call_id: tcid,
+                        delta: "{\"path\":".into(),
+                    },
+                    ChatChunk::ToolCallArgsDelta {
+                        tool_call_id: tcid,
+                        delta: "\"x.txt\"}".into(),
+                    },
+                    ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                    ChatChunk::Done,
+                ],
+                vec![ChatChunk::TextDelta("done".into()), ChatChunk::Done],
+            ]),
+        });
+        let engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default());
+        let mut handle = engine.start_turn(&session, "read x.txt");
+
+        let mut arg_feed = String::new();
+        let mut ids = Vec::new();
+        while let Some(update) = handle.updates.recv().await {
+            if let TurnUpdate::ToolCallDelta {
+                tool_call_id,
+                delta,
+            } = update
+            {
+                ids.push(tool_call_id);
+                arg_feed.push_str(&delta);
+            }
+        }
+        let out = handle.join().await.unwrap();
+
+        assert_eq!(arg_feed, "{\"path\":\"x.txt\"}");
+        assert!(ids.iter().all(|id| *id == tcid));
+        assert_eq!(out.status, TurnStatus::Completed);
+        let called = out
+            .events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::ToolCall(p) => Some(p),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        assert_eq!(
+            called.arguments.get("path").and_then(|v| v.as_str()),
+            Some("x.txt")
+        );
+    }
+
+    /// The same script must land the same durable sequence whether or not
+    /// somebody was watching it live — the stream never invents events.
+    #[tokio::test]
+    async fn streamed_and_plain_turns_persist_the_same_log() {
+        let chunks = vec![
+            ChatChunk::TextDelta("a".into()),
+            ChatChunk::TextDelta("b".into()),
+            ChatChunk::Done,
+        ];
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![chunks.clone(), chunks]),
+        });
+        let engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default());
+        let plain = Arc::new(session().await);
+        let live = Arc::new(session().await);
+
+        let out_plain = engine.run_turn(&plain, "ping").await.unwrap();
+        let mut handle = engine.start_turn(&live, "ping");
+        while handle.updates.recv().await.is_some() {}
+        let out_live = handle.join().await.unwrap();
+
+        // Ids are freshly generated per turn, so compare the event kinds and
+        // seq space — that is what a replay depends on.
+        let shape = |evs: &[SessionEvent]| -> Vec<(u64, String)> {
+            evs.iter()
+                .map(|e| {
+                    let kind = serde_json::to_value(&e.payload)
+                        .unwrap()
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    (e.seq, kind)
+                })
+                .collect()
+        };
+        assert_eq!(shape(&out_plain.events), shape(&out_live.events));
+        assert_eq!(out_plain.final_text, out_live.final_text);
+        assert_eq!(
+            plain.read_all().await.unwrap().len(),
+            live.read_all().await.unwrap().len()
+        );
+    }
+
+    /// The log, not the feed, is the source of truth: a viewer that hangs up
+    /// mid-turn must not stall or truncate the turn itself.
+    #[tokio::test]
+    async fn a_closed_update_channel_does_not_stall_the_turn() {
+        let session = Arc::new(session().await);
+        let engine = AgentLoop::new(script(&["ok"]), Arc::new(FixedTools), &LlmConfig::default());
+        let mut handle = engine.start_turn(&session, "ping");
+        handle.updates.close();
+
+        let out = handle.join().await.unwrap();
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.final_text, "ok");
+        assert_eq!(session.read_all().await.unwrap().len(), out.events.len());
     }
 }

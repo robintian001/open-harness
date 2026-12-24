@@ -3,8 +3,44 @@
 use std::io::{self, Write};
 
 use harness_core::event::EventPayload;
+use harness_core::event::SessionEvent;
 use harness_core::loop_engine::TurnOutcome;
 use harness_core::session::Session;
+
+/// Progress line for a live event during a streamed turn.
+///
+/// Assistant text is already on its way out through the delta channel, so the
+/// `assistant/message@1` line only closes that paragraph; tool activity is what
+/// is worth narrating while the turn runs.
+pub fn render_stream_event(ev: &SessionEvent, w: &mut impl Write) {
+    match &ev.payload {
+        EventPayload::AssistantMessage(_) => {
+            let _ = writeln!(w);
+        }
+        EventPayload::ToolCall(_) | EventPayload::ToolResult(_) => {
+            let _ = writeln!(w, "  {:>3}  {}", ev.seq, summarize(&ev.payload));
+        }
+        _ => {}
+    }
+}
+
+/// Closing summary of a streamed turn. The reply body has already been printed
+/// incrementally, so it is deliberately not repeated here.
+pub fn render_stream_tail(out: &TurnOutcome, session: &Session) {
+    let stdout = io::stdout();
+    let mut w = stdout.lock();
+    let _ = writeln!(w);
+    let _ = writeln!(w, "session : {}", session.session_id());
+    let _ = writeln!(w, "store   : {}", session.location());
+    let _ = writeln!(
+        w,
+        "turn    : {}  status={:?}  steps={}",
+        out.turn_id, out.status, out.steps
+    );
+    if let Some(err) = &out.error {
+        let _ = writeln!(w, "error   : {err:?}");
+    }
+}
 
 pub fn render_turn(out: &TurnOutcome, session: &Session) {
     let stdout = io::stdout();

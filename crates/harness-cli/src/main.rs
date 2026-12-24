@@ -16,7 +16,7 @@ use harness_core::config::{HarnessConfig, LlmProviderKind, StorageBackend};
 use harness_core::error::{CoreError, Result};
 use harness_core::event::decode_line;
 use harness_core::ids::SessionId;
-use harness_core::loop_engine::AgentLoop;
+use harness_core::loop_engine::{AgentLoop, TurnUpdate};
 use harness_core::persist::SessionPersistence;
 use harness_core::session::manager::SessionManager;
 use harness_core::SessionEvent;
@@ -42,6 +42,9 @@ struct Cli {
     /// Print raw JSONL events instead of a human summary.
     #[arg(long, global = true)]
     json: bool,
+    /// Buffer the whole turn and print it once it is finished (§7-2).
+    #[arg(long, global = true)]
+    no_stream: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -172,19 +175,55 @@ async fn run(
             let invoker = Arc::new(RegistryInvoker::new(registry, cfg.workspace.clone()));
             let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm)
                 .with_tool_concurrency(cfg.max_tool_concurrency());
-            let out = loop_engine
-                .run_turn(&session, &prompt)
-                .await
-                .map_err(|e| CoreError::Config(e.to_string()))?;
-
-            if cli.json {
-                let stdout = std::io::stdout();
-                let mut w = stdout.lock();
-                for ev in &out.events {
-                    emit_json(ev, &mut w);
+            if cli.no_stream {
+                // One-shot path: nothing is printed until the turn is over.
+                let out = loop_engine
+                    .run_turn(&session, &prompt)
+                    .await
+                    .map_err(|e| CoreError::Config(e.to_string()))?;
+                if cli.json {
+                    let stdout = std::io::stdout();
+                    let mut w = stdout.lock();
+                    for ev in &out.events {
+                        emit_json(ev, &mut w);
+                    }
+                } else {
+                    print::render_turn(&out, &session);
                 }
             } else {
-                print::render_turn(&out, &session);
+                // Streaming path: events surface as they are appended and text
+                // deltas as they arrive. The log is untouched by this choice —
+                // the same turn replays identically either way (§19).
+                let mut handle = loop_engine.start_turn(&session, &prompt);
+                {
+                    let stdout = std::io::stdout();
+                    let mut w = stdout.lock();
+                    while let Some(update) = handle.updates.recv().await {
+                        match update {
+                            TurnUpdate::Event(ev) => {
+                                if cli.json {
+                                    emit_json(&ev, &mut w);
+                                } else {
+                                    print::render_stream_event(&ev, &mut w);
+                                }
+                            }
+                            TurnUpdate::TextDelta { delta, .. } if !cli.json => {
+                                use std::io::Write;
+                                let _ = w.write_all(delta.as_bytes());
+                                let _ = w.flush();
+                            }
+                            // Argument deltas are display-only detail.
+                            _ => {}
+                        }
+                    }
+                }
+                let out = handle
+                    .join()
+                    .await
+                    .map_err(|e| CoreError::Config(e.to_string()))?;
+                if !cli.json {
+                    print::render_stream_tail(&out, &session);
+                }
             }
         }
         Cmd::Session { sub } => match sub {

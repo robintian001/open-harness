@@ -211,3 +211,72 @@ fn cli_binary_chat_smoke() {
         "exported seq must be dense and ordered"
     );
 }
+
+/// §7-2: the default streaming path prints each event the moment it lands, but
+/// the durable log must be indistinguishable from `--no-stream` (§19).
+#[test]
+fn cli_stream_and_no_stream_persist_the_same_events() {
+    let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("README.md"), b"hi\n").unwrap();
+
+    let chat = |extra: &str| {
+        let mut args = vec![
+            "--workspace".to_string(),
+            workspace.to_str().unwrap().to_string(),
+            "--session-dir".to_string(),
+            dir.path().to_str().unwrap().to_string(),
+            "--json".to_string(),
+        ];
+        if !extra.is_empty() {
+            args.push(extra.to_string());
+        }
+        args.extend([
+            "chat".to_string(),
+            "--provider".to_string(),
+            "mock".to_string(),
+            "--".to_string(),
+            "read README.md".to_string(),
+        ]);
+        let out = Command::new(&bin)
+            .args(&args)
+            .output()
+            .expect("run harness-cli chat");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let streamed = chat("");
+    let buffered = chat("--no-stream");
+
+    let kinds = |raw: &str| -> Vec<(u64, String)> {
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("event line is JSON"))
+            .map(|v| {
+                (
+                    v["seq"].as_u64().unwrap(),
+                    v["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let a = kinds(&streamed);
+    let b = kinds(&buffered);
+    assert_eq!(a.len(), 15, "streamed stdout: {streamed}");
+    assert_eq!(a, b, "streaming changed the emitted events");
+    assert_eq!(
+        a.iter().map(|(seq, _)| *seq).collect::<Vec<u64>>(),
+        (1..=15u64).collect::<Vec<u64>>()
+    );
+}
