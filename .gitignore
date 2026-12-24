@@ -1,6 +1,8 @@
 /target/
 **/*.rs.bk
 /.harness/
+# scratch dirs used for manual CLI verification runs
+/.tmp-*/
 .env
 .env.local
 .idea/
