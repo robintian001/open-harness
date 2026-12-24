@@ -88,6 +88,9 @@ enum SessionCmd {
     List,
     Export {
         id: String,
+        /// Write the frames to a file instead of decoding them to stdout (§5.4).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Stop a turn that is running in this process, or close one that a
     /// previous process abandoned (§7-2 cancellation, §15.2 recovery).
@@ -296,7 +299,7 @@ async fn run(
                     );
                 }
             }
-            SessionCmd::Export { id } => {
+            SessionCmd::Export { id, out } => {
                 let sid = id
                     .parse::<SessionId>()
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
@@ -305,12 +308,35 @@ async fn run(
                     return Err(CoreError::SessionNotFound(sid.to_string()));
                 }
                 let bytes = mgr.export_jsonl(sid).await?;
-                // Decode + re-emit so consumers see exactly the intact tail.
-                let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
-                let stdout = std::io::stdout();
-                let mut w = stdout.lock();
-                while let Some(ev) = decode_line(&mut reader).map_err(CoreError::Frame)? {
-                    emit_json(&ev, &mut w);
+                // A frame is `[len][crc][json][nl]`, so the newline count is not
+                // the frame count — decode the stream to learn what round-trips.
+                let mut events = Vec::new();
+                {
+                    let mut reader = std::io::BufReader::new(std::io::Cursor::new(&bytes));
+                    while let Some(ev) = decode_line(&mut reader).map_err(CoreError::Frame)? {
+                        events.push(ev);
+                    }
+                }
+                match out {
+                    // The archived file is the frame stream itself, so it can be
+                    // imported or repaired later without touching the store.
+                    Some(path) => {
+                        std::fs::write(&path, &bytes)?;
+                        println!(
+                            "wrote {} frame(s) ({} bytes, every frame decoded back) to {}",
+                            events.len(),
+                            bytes.len(),
+                            path.display()
+                        );
+                    }
+                    None => {
+                        // Decoded + re-emitted, so consumers see exactly the intact tail.
+                        let stdout = std::io::stdout();
+                        let mut w = stdout.lock();
+                        for ev in &events {
+                            emit_json(ev, &mut w);
+                        }
+                    }
                 }
             }
             SessionCmd::Cancel { id } => {

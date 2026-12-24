@@ -18,14 +18,13 @@ serde        = { workspace = true }
 serde_json   = { workspace = true }
 schemars     = { workspace = true }
 thiserror    = { workspace = true }
-anyhow       = { workspace = true }
 tracing      = { workspace = true }
+# Retained but unused until M3: §21 profile layering is wired through figment
+# (defaults + env overrides today, no TOML layer).
 figment      = { workspace = true }
 uuid         = { workspace = true }
 crc32fast    = { workspace = true }
-chrono       = { workspace = true }
 url          = { workspace = true }
-dirs         = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

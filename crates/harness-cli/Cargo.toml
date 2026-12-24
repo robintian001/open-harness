@@ -21,7 +21,6 @@ harness-persist = { workspace = true }
 harness-sandbox = { workspace = true }
 harness-context = { workspace = true }
 tokio         = { workspace = true }
-anyhow        = { workspace = true }
 clap          = { workspace = true }
 serde_json    = { workspace = true }
 tracing       = { workspace = true }

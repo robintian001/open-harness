@@ -1,9 +1,10 @@
 //! End-to-end golden test for the mock chat pipeline (§20, §19).
 //!
-//! Runs the in-process equivalent of `harness-cli chat --provider mock`
-//! against a `SessionPersistence` backend, asserts the event kind sequence,
-//! and round-trips the persisted log through the JSONL frame codec. A
-//! subprocess smoke test covers the real binary.
+//! Runs the in-process equivalent of `harness-cli chat --provider mock` against
+//! the durable SQLite backend, asserts the event kind sequence, reads the log
+//! back through a *second* handle (what a later process would see) and
+//! round-trips it through the JSONL frame codec. A subprocess smoke test covers
+//! the real binary.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -12,9 +13,10 @@ use harness_core::config::HarnessConfig;
 use harness_core::event::{decode_line, EventPayload, SessionEvent};
 use harness_core::ids::{ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
+use harness_core::persist::SessionPersistence;
 use harness_core::session::Session;
 use harness_llm::MockAdapter;
-use harness_persist::InMemoryPersistence;
+use harness_persist::{import_jsonl_file, InMemoryPersistence, SqlitePersistence};
 use harness_tools::{default_registry, RegistryInvoker};
 
 /// Deterministic, in-process equivalent of `harness-cli chat --provider
@@ -28,9 +30,13 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("README.md"), b"# hello harness\n").unwrap();
 
-    let store = Arc::new(InMemoryPersistence::new());
+    // §5.4: SQLite is the source of truth, so the golden runs against it — an
+    // in-memory log could only prove the loop is self-consistent.
+    let store = SqlitePersistence::open(dir.path().join("sessions.db"))
+        .await
+        .unwrap();
     let sid = SessionId::new();
-    let session = Session::open(store.clone(), sid, ScopeId::default_local())
+    let session = Session::open(Arc::new(store), sid, ScopeId::default_local())
         .await
         .unwrap();
     let adapter = Arc::new(MockAdapter::fs_read_scenario("README.md", "hi"));
@@ -89,6 +95,18 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     let persisted = session.read_all().await.unwrap();
     assert_eq!(persisted, out.events);
 
+    // A fresh handle on the same file is what the next process reads: durable,
+    // same order, nothing that only lived in this one's cache (§15).
+    let reopened = SqlitePersistence::open(dir.path().join("sessions.db"))
+        .await
+        .unwrap();
+    let reread = reopened.read(sid, 0, None).await.unwrap();
+    assert_eq!(reread, out.events);
+    assert_eq!(
+        reopened.latest_seq(sid).await.unwrap(),
+        out.events.len() as u64
+    );
+
     let bytes = session.export_jsonl().await.unwrap();
     let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
     let mut back: Vec<SessionEvent> = Vec::new();
@@ -113,8 +131,8 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
 }
 
 /// Verifies the `harness-cli` binary actually runs end-to-end via subprocess
-/// with `--provider mock`. Skipped if the binary is unavailable (e.g. when
-/// running `cargo test --lib` in isolation).
+/// with `--provider mock --no-stream`. Skipped if the binary is unavailable
+/// (e.g. when running `cargo test --lib` in isolation).
 #[test]
 fn cli_binary_chat_smoke() {
     let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
@@ -136,6 +154,7 @@ fn cli_binary_chat_smoke() {
             "chat",
             "--provider",
             "mock",
+            "--no-stream",
             "--",
             "read README.md",
         ])
@@ -369,4 +388,102 @@ async fn cli_session_cancel_closes_an_abandoned_turn() {
     assert_eq!(events[2]["data"]["status"], "cancelled");
     assert_eq!(events[3]["kind"], "turn/end@1");
     assert_eq!(events[3]["data"]["status"], "interrupted");
+}
+
+/// §5.4: `session export --out FILE` archives the frame stream, and that file is
+/// a complete description of the session — importing it into an empty store
+/// rebuilds the same events, in the same order.
+#[tokio::test]
+async fn cli_exported_file_imports_back_event_for_event() {
+    let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("README.md"), b"hi\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(&bin)
+            .args([
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--session-dir",
+                dir.path().to_str().unwrap(),
+                "--json",
+            ])
+            .args(args)
+            .output()
+            .expect("run harness-cli");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let emitted = run(&[
+        "chat",
+        "--provider",
+        "mock",
+        "--no-stream",
+        "--",
+        "read README.md",
+    ]);
+    let sid = emitted
+        .lines()
+        .next()
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["session_id"].as_str().map(str::to_string))
+        .expect("session id in the first event");
+
+    let archive = dir.path().join("archive.jsonl");
+    let note = run(&[
+        "session",
+        "export",
+        &sid,
+        "--out",
+        archive.to_str().unwrap(),
+    ]);
+    assert!(archive.exists(), "--out must write the archive");
+
+    let source = SqlitePersistence::open(dir.path().join("sessions.db"))
+        .await
+        .unwrap();
+    let stored = source
+        .read(sid.parse::<SessionId>().unwrap(), 0, None)
+        .await
+        .unwrap();
+    // The note reports frames it actually decoded back, not a byte heuristic.
+    let announced: u64 = note
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .next()
+        .expect("export note announces the frame count");
+    assert_eq!(announced as usize, stored.len(), "note={note}");
+
+    let fresh = InMemoryPersistence::new();
+    let report = import_jsonl_file(&fresh, sid.parse::<SessionId>().unwrap(), &archive)
+        .await
+        .unwrap();
+    assert_eq!(report.imported as usize, stored.len(), "{}", note.trim());
+    assert_eq!(report.dropped_bytes, 0, "the archive was intact");
+    let imported = fresh
+        .read(sid.parse::<SessionId>().unwrap(), 0, None)
+        .await
+        .unwrap();
+    // `append` assigns seq and ts inside the transaction (§17.1), so an import
+    // re-stamps the clock but must keep the order and every payload byte.
+    let shape = |ev: &SessionEvent| (ev.seq, ev.session_id.to_string(), ev.payload.clone());
+    assert_eq!(
+        imported.iter().map(shape).collect::<Vec<_>>(),
+        stored.iter().map(shape).collect::<Vec<_>>(),
+        "an import rebuilds the same turn"
+    );
+    assert_eq!(
+        imported.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        (1..=stored.len() as u64).collect::<Vec<u64>>()
+    );
 }

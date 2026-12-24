@@ -6,18 +6,48 @@ Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md)
 
 ## Status
 
-Milestone **M1** (vertical slice) landed. Current workspace:
+Milestone **M2** (concurrency, durability, real tools, metering) landed. Current workspace:
 
-| crate           | role                                                    |
-|-----------------|---------------------------------------------------------|
-| `harness-core`  | event model, session log, agent loop state machine      |
-| `harness-llm`   | `LlmAdapter` backends — OpenAI-compatible + mock        |
-| `harness-tools` | tool registry + execution pipeline + built-in `fs.read` |
-| `harness-cli`   | `harness-cli chat / session / tools` entrypoint         |
+| crate              | role                                                        |
+|--------------------|-------------------------------------------------------------|
+| `harness-core`     | event model, session, agent loop, persistence/context traits |
+| `harness-llm`      | `LlmAdapter` backends — OpenAI-compatible + mock             |
+| `harness-tools`    | registry + 7-stage pipeline + `fs.read/write/list`, `bash`  |
+| `harness-persist`  | SQLite (WAL) source of truth + JSONL export/import          |
+| `harness-sandbox`  | `Sandbox` backends — `local` and `bwrap`                    |
+| `harness-context`  | token metering, window budget, compaction, spill store      |
+| `harness-cli`      | `harness-cli chat / session / tools` entrypoint             |
 
 M1 acceptance — a scripted turn that calls one tool and appends every
-event to an append-only JSONL session log — is covered by
-`crates/harness-cli/tests/e2e.rs::golden_mock_chat_emits_expected_event_sequence`.
+event to the session log — is now covered against the durable backend by
+`crates/harness-cli/tests/e2e.rs::golden_mock_chat_emits_expected_event_sequence`
+(SQLite write, reopen-and-read, JSONL round-trip).
+
+## What M2 added
+
+- **SQLite is the only source of truth** (§5.4). WAL mode, versioned schema
+  migrations, `events` / `session_meta` / `session_projection` /
+  `replay_snapshots` (table reserved for M8). Seq and ts are assigned inside a
+  `BEGIN IMMEDIATE` transaction, so concurrent sessions cannot collide.
+  JSONL survives as an export/import codec (`session export --out FILE`).
+- **Multi-session concurrency** (§7-2): one turn per session (a second attempt
+  gets `Busy` / RPC 1007), parallel `tool_call` execution bounded by
+  `HARNESS_TOOL_CONCURRENCY`, and `Session::subscribe()` for live event fan-out.
+- **Streaming** (§7-2): `start_turn` returns a `TurnHandle` carrying
+  `TurnUpdate`s on a non-durable channel — chunks are display-only, the log
+  still stores one complete `assistant/message@1`.
+- **Failure, retry, cancellation** (§7-2, §15.2): `assistant/attempt@1` per
+  attempt, exponential backoff for retryable LLM errors, `CancellationToken`
+  per turn, and `session cancel <id>` closing a turn a dead process abandoned.
+- **Real tools behind a sandbox** (§5.2, §23): the seven-stage pipeline
+  `dispatch → validate → capability → sandbox_prepare → execute → post_process
+  → record` (`approval` is an M3 slot), `LocalSandbox` everywhere and
+  `BwrapSandbox` on Linux with an automatic fallback.
+- **Token metering and basic compaction** (§12): `request/context@1.tokens`
+  comes from an injectable estimator, provider-reported usage is accumulated
+  into `TurnOutcome::usage` and `session_meta`, and an over-budget history is
+  folded at most once per turn into a `compaction/apply@1` whose summary body
+  lives in the spill directory.
 
 ## Build & Run
 
@@ -25,8 +55,12 @@ event to an append-only JSONL session log — is covered by
 cargo build --workspace
 cargo test  --workspace
 cargo run   -p harness-cli -- chat --provider mock -- "读 README.md 内容"
+cargo run   -p harness-cli -- chat --provider mock --no-stream -- "读 README.md 内容"
 cargo run   -p harness-cli -- session list
+cargo run   -p harness-cli -- session export <session-id> --out archive.jsonl
+cargo run   -p harness-cli -- session cancel <session-id>
 cargo run   -p harness-cli -- tools list
+HARNESS_ENABLE_BASH=1 cargo run -p harness-cli -- chat --provider mock -- "列出 README 并用 bash 统计行数"
 ```
 
 Environment overrides (see `harness_core::config`):
@@ -37,9 +71,26 @@ Environment overrides (see `harness_core::config`):
 - `HARNESS_LLM_API_KEY_ENV=OPENAI_API_KEY`
 - `HARNESS_SESSION_DIR=.harness/sessions`
 - `HARNESS_WORKSPACE=.`
+- `HARNESS_STORAGE_BACKEND=sqlite|memory`
+- `HARNESS_SANDBOX_BACKEND=auto|local|bwrap`
+- `HARNESS_ENABLE_BASH=1` — register and enable the `bash` tool
+- `HARNESS_TOOL_CONCURRENCY=<n>` — parallel tool calls per turn
+- `HARNESS_WINDOW_TOKENS=<n>` — context window the budget is measured against
+- `HARNESS_COMPACTION=basic|off`
+- `HARNESS_SPILL_DIR=<path>` — where compaction summaries are stored
+- `RUST_LOG=warn` — CLI logging goes to stderr so `--json` stdout stays an event stream
 
 The API key itself is **never** stored in the config file; only the env var
 name lives there (§13 red line).
+
+### Sandbox dependency
+
+`bash` runs inside [bubblewrap](https://github.com/containers/bubblewrap)
+(`bwrap`) on Linux. It is probed at runtime: when `bwrap` is missing or cannot
+create user namespaces, the CLI logs a warning and falls back to
+`LocalSandbox`, which still enforces cwd, environment whitelist, timeout and
+output caps. The escape tests skip themselves when no usable `bwrap` is
+present, so CI never depends on it. Windows and macOS use `LocalSandbox` only.
 
 ## Repository boundary
 
@@ -48,9 +99,10 @@ through `Cargo.toml` version ranges; the runtime contract is JSON-RPC 2.0
 over WebSocket (§24) plus the thin SDK (§26). No product name (ADE or
 otherwise) may appear under `crates/**` outside this README and `docs/`.
 
-## M2 preview
+## M3 preview
 
-The next milestone grows `harness-persist` (SQLite backend + WAL),
-`harness-sandbox` (bwrap / cap-std), and the axum JSON-RPC server. Fields
-already reserved inside the M1 event envelope (`parent_event_id`, `branch`,
-`task_id`, `intent_version`) will be populated as those subsystems land.
+The next milestone grows the axum JSON-RPC / WebSocket server (§24), the
+approval flow and credential handling (§13), and the plugin host (§4).
+Fields already reserved inside the event envelope (`parent_event_id`,
+`branch`, `task_id`, `intent_version`) are written by the log today and start
+being consumed by those subsystems.
