@@ -1,0 +1,1366 @@
+# Rust Agent Harness 架构设计
+
+> 版本：v0.17（设计稿，产品中立 + 代码库边界版）
+> 变更：v0.5 依据一轮架构评审补齐 5 个系统缺口（上下文管理、凭据/审批/认证、多 Agent 编排、会话恢复、多租户隔离）
+> 与 7 项薄弱点（事件清单、schema 演进、可观测性、测试策略、性能目标、配置/密钥细节、插件能力边界）；
+> v0.6 将事件模型细化到信封与 payload 字段级定义（17.1–17.3）；
+> v0.7 细化 Agent Loop 状态机（22）、工具执行流水线（23）、RPC 协议方法清单（24）；
+> v0.8 给出 harness-update 状态机的 Rust 形态（25）、SDK 薄层方法签名（26）、多租户 scope 树数据结构（27）；
+> v0.9 细化工具 schema 与注册表（28）、配置 schema（29）、插件 WIT 接口（30）；
+> v0.10 新增「与 ADE 的对照」（31）：用户裁定 ADE 底层采用本 harness，给出能力映射与待补差距清单；
+> v0.11 完成差距①：事件信封新增 `parent_event_id` + `branch`（DAG 语义，17.1）；
+> v0.12 完成差距②：新增 §32 归因索引组件（`harness-attribution` crate，ChangeBlock + lookup）；
+> v0.13 完成差距③：新增 §33 门禁运行器（`harness-gate` crate，L0–L3 + 依赖裁决 + 回归喂回）；
+> v0.14 完成差距④：新增 §34 分支重放引擎（`harness-replay` crate）——ADE 差距清单四项全部完成。
+> v0.15 完成差距⑤（协议面收口）：§14 加 Intent / Task / Checkpoint 数据结构，§17.1 信封加 `intent_version` + `task_id`，§17.3 加 6 类事件（`file/change@1 / gate/result@1 / checkpoint/hit@1 / session/branch_promoted@1 / intent/version@1 / task/state@1`），§22 加 `checkpoint_wait` 挂起点，§24 加 6 组 RPC + 错误码 1008–1012，§26 SDK 同步扩方法——ADE 前端可经协议完整对接 §32/§33/§34 三个 crate。
+> v0.16 完成差距⑥（运行时细节收口）：§15 分三节固化刷盘水位 / 重放快照 / 归因检查点契约（含 `SnapshotStore` trait 与启动恢复顺序），§19 加 6 条契约测试（归因跳转 / 门禁裁决 / 分支对照 / 检查点挂起 / 快照一致性 / 索引重建），§20 加 8 项性能目标（归因 lookup 5 ms · 重建 3 s · 重放 start 2 s · 双轨迹对照 500 ms · checkpoint 挂起 5 ms · 快照写入 200 ms 等），§29 新增 `AttributionConfig / GateConfig / ReplayConfig / IntentConfig` 四段配置与 `SessionConfig` 扩展字段。
+> v0.17 代码库边界收口：新增 §35 定义 **harness 独立代码库 · ADE 及其他产品以外部依赖接入**（双通道：`Cargo.toml` 嵌入式 + JSON-RPC/SDK）；将 v0.15/v0.16 里产品绑定措辞（“对齐 ADE §X.Y”、“差距②/③/④ 的实现”）从 §14/§22.1/§32/§33/§34/§29 中剥离，harness 正文转为产品中立抽象；§31 重命名为「外部消费者案例：ADE」，§10.4 M8 追加代码库分离验收。
+> v0.9 细化工具 schema 与注册表（28）、配置 schema（29）、插件 WIT 接口（30）。
+> 参考：DeepSeek Harness 的架构（会话事件溯源、一切皆插件、能力 Seam、Profile/组合包分层），
+> 出处：知识库 → deepseek-harness-原理与架构.md（基于 DSH v0.3.0-rc.4 文档与源码整理）
+> 假设：目标是一个 **Agent 应用运行时/编排框架**（类似 DSH），跑在单机或单进程内，
+> 面向模型适配、工具执行、会话持久化、插件扩展、CLI/Web/桌面前端，用 Rust 实现。
+
+## 1. 为什么用 Rust：优势清单
+
+| 维度 | 优势 | 对 Harness 的意义 |
+|---|---|---|
+| **性能** | 零开销抽象、无 GC 停顿、异步并发 | Agent 循环是 IO+CPU 混合负载：流式响应、并行工具调用、子任务扇出、大日志投影，Rust 全程可控 |
+| **内存安全 + 并发安全** | 编译期消除数据竞争、悬垂指针 | 长生命周期守护进程、多会话并发、事件日志与工具执行共享状态时不易翻车 |
+| **单一静态二进制** | 无运行时依赖，`cargo build --release` 一个文件 | 桌面/CLI/服务器一键分发，用户不用装 Node/Python 运行时 |
+| **进程与系统控制** | `nix`/`cap-std`/`seccomp`/`landlock`/job object，子进程、PTY、信号处理原生顺手 | 工具执行、沙箱边界、进程生命周期管理是 harness 的命门，Rust 是少数"系统级能力 + 内存安全"兼得的语言 |
+| **可靠的状态持久化** | `serde` 强类型序列化、原子写、SQLite 生态成熟 | 事件溯源日志（append-only + derive）落盘、崩溃恢复、升级迁移都容易做对 |
+| **安全** | 内存漏洞面小，边界代码可信度高 | Harness 要执行不可信代码/工具，沙箱与插件宿主属于安全敏感区 |
+| **跨平台** | Windows / Linux / macOS 一等公民 | DSH 这类桌面+CLI 形态三平台都要发 |
+| **嵌入能力** | 可内嵌 `wasmtime`（插件）、`rquickjs`/`boa`（脚本化工具） | 补上动态扩展性，兼得性能与安全 |
+
+**诚实的取舍（要一并知道）**：
+
+- 开发速度慢于 TS/Python：借用检查器 + 泛型 trait 的初期建模成本高。
+- **插件生态不如 JS**：DSH 选 Cordis/TypeScript 正是因为 npm 生态和动态语言让"一切皆插件"极便宜。Rust 做动态插件要引入 wasmtime 或脚本引擎，复杂度明显上升。
+- 编译时间长、迭代反馈慢。
+- 热替换（HMR）比 Node 难做。
+- 结论：**核心运行时代价高但可控，动态扩展用 wasm 插件 + 脚本引擎补**——这是 Rust 版 harness 最现实的形态。
+
+## 2. 总体架构
+
+```mermaid
+flowchart TB
+    subgraph Frontends["前端形态（同核不同壳）"]
+        CLI["CLI / Headless<br/>clap + 一次性运行"]
+        Web["Web UI<br/>axum + WebSocket 流"]
+        Desktop["桌面端<br/>Tauri 壳 + Web UI"]
+        SDK["SDK / MCP Server<br/>协议层外露"]
+    end
+
+    subgraph Core["harness-core（核心运行时）"]
+        API["Core API / RPC<br/>统一入口"]
+        Loop["Agent Loop 驱动器<br/>turn/step 状态机"]
+        Session["Session 管理器<br/>事件溯源 append-only 日志"]
+        LLM["LLM 适配层<br/>Adapter trait + 注册表"]
+        Tools["工具注册表与执行流水线<br/>pre-execute → execute → post-execute"]
+        Sandbox["沙箱 / 执行宿主<br/>Sandbox trait + 后端"]
+        Bus["事件总线<br/>broadcast + 钩子"]
+        Persist["持久化<br/>SQLite / JSONL 后端"]
+        Plugins["插件系统<br/>wasmtime 宿主 + 静态注册"]
+        Context["上下文与 Token 管理<br/>计量 / 压缩 / 溢出"]
+        Security["安全域<br/>凭据 / 审批 / 认证"]
+        Orchestration["多 Agent 编排<br/>子 agent / 团队 / workflow"]
+        Format["事件 schema 与迁移<br/>版本化 + 迁移链"]
+        Telemetry["可观测性<br/>OTel span / 指标 / 审计"]
+    end
+
+    Frontends --> API
+    API --> Loop
+    API --> Session
+    Loop --> LLM
+    Loop --> Tools
+    Loop --> Bus
+    Loop --> Context
+    Tools --> Sandbox
+    Session --> Persist
+    Orchestration --> Session
+    Security --> Tools
+    Security --> API
+    Plugins --> Bus
+    Plugins --> Tools
+    Format --> Session
+    Telemetry --> Bus
+    LLM --> Providers["DeepSeek / OpenAI / Anthropic / Ollama / 本地"]
+```
+
+**分层原则**（沿用 DSH 的可替换能力思路，翻译成 Rust 形态）：
+
+- **Seam = trait**：`LlmAdapter`、`ToolBackend`、`Sandbox`、`SessionPersistence` 都是 trait，注册表按名取实现；换一个 Provider 就改变整个产品行为。
+- **核心无特权内核**：Agent loop、工具、持久化本身也是可注册组件，配置决定组装。
+- **事件驱动 + 副作用可逆**：所有注册（事件监听、工具注册、钩子）通过一个 `Context` 句柄完成，卸载时按逆序清理（对标 Cordis 的 `ctx.effect`）。
+
+## 3. Crate 划分（工作区）
+
+```text
+harness-workspace/
+├── crates/
+│   ├── harness-core/       # 事件模型、Session 日志、Agent Loop、trait 定义（LlmAdapter/Tool/Sandbox/…）
+│   ├── harness-llm/        # LLM 适配器：DeepSeek / OpenAI / Anthropic / Ollama；流式词汇表
+│   ├── harness-tools/      # 工具注册表 + 执行流水线 + 内置工具（bash/fs/web/…）
+│   ├── harness-sandbox/    # Sandbox trait + 后端：本地受限进程 / bwrap / 远程 exec host
+│   ├── harness-persist/    # SessionPersistence 实现：SQLite（主）+ JSONL（调试/导出）
+│   ├── harness-plugin/     # 插件宿主：wasmtime 沙箱运行 wasm 插件 + 静态链接插件注册
+│   ├── harness-context/    # token 计量、上下文窗口、可插拔压缩策略、溢出通道
+│   ├── harness-security/   # 凭据加密存储 + 注入 seam + 遮蔽；审批策略；对外认证（三模块）
+│   ├── harness-orchestration/ # 子 agent（fork/spawn）、agent 团队、workflow 编排、goal 系统
+│   ├── harness-format/     # 事件 schema 版本化 + 迁移链（v0→vN）
+│   ├── harness-telemetry/  # OTel span / 指标 / 审计日志
+│   ├── harness-attribution/ # 归因索引：(file,line)→change→event→task 倒排表，支撑 diff 归因跳转（32）
+│   ├── harness-gate/       # 门禁运行器：L0–L3 验证 + 依赖裁决 + 回归喂回（33）
+│   ├── harness-replay/     # 分支重放引擎：快照 + 分支事件重放 + 提升（34）
+│   ├── harness-api/        # 内部 Core API + 对外的 JSON-RPC / WebSocket 协议（可复用给 MCP）
+│   ├── harness-web/        # axum 服务：静态资源 + RPC + 流式事件转发
+│   └── harness-cli/        # clap CLI；--profile 选组合
+└── apps/
+    ├── dsh-desktop/        # Tauri 壳，复用 harness-web
+    └── dsh-sdk/            # 语言 SDK（Python/TS）通过协议连 harness-server
+```
+
+## 4. 核心数据流：一个 Turn 怎么流转
+
+```text
+turn/start
+  领取输入 → 组装 system prompt 段 + 工具 schema（JSON Schema，serde 生成）
+  → 钩子: agent/pre-step（接纳/改写/拒绝）
+step/start
+  从 Session 日志派生并冻结模型历史（derive，不单独存）
+  → LlmAdapter::request() 流式返回
+  → 钩子: assistant/stream（start/chunk*/end）
+  工具调用 → 钩子: tools/pre-execute → 执行（经 Sandbox）→ 钩子: tools/post-execute
+  → tool/result 写入日志
+step/end
+  （欠下更多请求或有新输入 → 下一个 step）
+turn/end
+```
+
+- **step** = 一次模型请求 + 它调用的工具；**turn** = 零到多个 step。
+- **Session 是唯一真源**：append-only `SessionEvent` 列表，模型历史永远是派生视图，回放 = 从同一组事件重新投影（DSH 的核心设计，Rust 版照搬）。
+- 失败/重试/取消记成 `attempt` 事件，不虚构模型历史。
+- **预算与审批在流程里**：每次模型请求前检查 token 预算（见 12），必要时先压缩；工具执行前过审批策略（见 13）。
+
+## 5. 关键设计点
+
+### 5.1 事件溯源 + 并发模型
+
+- 事件类型用 `enum` + 每个变体的强类型 payload；插件扩展事件类型用 wasm 插件注册自定义事件（见 5.3 与 17）。
+- 并发：`tokio`，**每个 Session 一个 task**；日志追加走单一 writer，避免写锁竞争。
+- **两条事件通道要分开**（避免"广播丢事件"污染"日志不丢事件"）：
+  - **持久通道 = 会话日志**：append-only、单一 writer，永不丢——这是唯一真源，回放依赖它；
+  - **实时钩子通道 = EventBus**（`tokio::sync::broadcast`）：给插件/前端/观测用的尽力而为投递，慢消费者丢旧消息是**可接受的**（钩子掉了不影响真源）；有界通道 + 丢弃计数，不用背压卡死核心。
+
+### 5.2 沙箱（安全边界，Rust 的核心卖点）
+
+- `Sandbox` trait 统一抽象，`ToolBackend` 只面对它：
+  - Linux：`bubblewrap`（bwrap，DSH 同款）或 seccomp + landlock；
+  - Windows：job object + 受限 token + ACL（参考 DSH 的 `dsh-sandbox-windows-acl`）；
+  - macOS：seatbelt；
+  - 远程：SSH/容器 exec host（本地与远程共享同一执行世界，文件系统/进程一起搬）。
+- 文件系统访问：`cap-std` 能力式句柄，杜绝路径穿越类问题。
+
+### 5.3 插件系统（Rust 版的"一切皆插件"）
+
+两级方案，按插件作者的信任度选择：
+
+1. **静态注册（Rust trait 对象）**：插件是编译进主程序的 crate，通过注册宏挂入。性能最好、类型最安全，适合官方/核心插件。
+2. **wasmtime 动态插件**：插件编译成 `.wasm`，运行在 wasmtime 沙箱里，通过 WIT 接口声明"注册工具/订阅事件/提供适配器"。安全（无任意内存访问），但需要定协议与 ABI。
+3. （可选）**内嵌脚本引擎**（`rquickjs`/`boa`）承载轻量工具脚本，给非 Rust 作者一个低成本入口。
+
+**插件能力边界（安全关键，v0.5 补）**：插件包 manifest 显式声明能力（可用工具、可访问的 sandbox 资源、可订阅事件、可读凭据 scope）；注册时校验声明与实现一致，运行时 wasmtime 按声明配置资源上限（CPU 时间、内存、网络可达性）。插件默认**最小权限**——不声明就拿不到。这是"插件生态"不成安全后门的前提。
+
+### 5.4 持久化与会话
+
+- 默认 `SQLite`（`sqlx`/`rusqlite`）：事件表 `(session_id, seq, ts, kind, payload_json)`，主键 `(session_id, seq)`，单调递增。
+- 投影缓存：模型历史派生开销大时，维护一个物化视图增量更新（对标 DSH 的 session-projection）。
+- 备份/导出：JSONL 导出（可回放、可审计）。
+
+### 5.5 前端形态：同核不同壳
+
+- 一个 `harness-server`（axum）承载 Web 静态资源 + JSON-RPC + 流式事件；Web UI、Tauri 桌面、CLI 都连它——与 DSH "同一个 dsh 命令的不同 profile" 同理。
+- Profile = 配置组合（哪套工具、哪套模型、哪个沙箱后端、哪些插件），`--profile web|desktop|headless|sdk` 选壳。
+
+## 6. 关键选型表
+
+| 需求 | 选型 | 备注 |
+|---|---|---|
+| 异步运行时 | tokio | 事实标准 |
+| 序列化 | serde / serde_json | 事件 payload、工具 schema |
+| JSON Schema 生成 | schemars | 从 Rust 类型生成工具参数 schema，进提示词组装 |
+| 配置 | figment 或 serde + toml | 层叠配置（对标 cordis.patch.yml） |
+| CLI | clap | |
+| 日志/钩子 | tracing + tracing-subscriber | 钩子事件可接 otel |
+| 遥测 | opentelemetry + opentelemetry-otlp | turn/step/tool span、指标、审计 |
+| Web | axum + tokio-tungstenite | RPC + 流 |
+| 桌面 | Tauri | 壳，核心仍是 harness-server |
+| SQLite | sqlx（async） | 事件日志主存储，WAL 模式 |
+| 沙箱 | bwrap / cap-std / windows job object / ssh | 后端可替换 |
+| 插件 | wasmtime + WIT | 动态；静态用注册宏 |
+| 脚本引擎（可选） | rquickjs / boa | 轻量工具脚本 |
+| 进程/信号 | nix / windows-sys / sysinfo | 平台相关层 |
+| token 计量 | tiktoken-rs 或自研估算 | LlmAdapter usage + 估算兜底 |
+| 凭据加密 | keyring（OS 钥匙串）+ ring（ChaCha20-Poly1305） | 明文不落盘，主密钥在钥匙串 |
+| 签名/认证 | ed25519-dalek（包签名）；自管 token 或 JWT（接入认证） | 更新签名 + SDK/Web 鉴权 |
+| 测试 | proptest / rstest / testcontainers | 回放、属性、沙箱逃逸测试 |
+
+## 7. 里程碑路线图
+
+1. **M1 垂直切片**：`harness-core`（Session 日志 + 最小 Agent Loop + 事件清单 v0）+ 一个 LLM 适配器 + 一个工具 + JSONL 持久化 + CLI。跑通"问一句答一句、能调用一个工具"。
+2. **M2 并发与真实工具**：tokio 多会话、流式响应、bash/fs 工具、SQLite 持久化（WAL）、失败/重试/取消事件、**token 计量 + 基础压缩**。
+3. **M3 可替换能力 + 安全基础**：LlmAdapter/Sandbox/Persistence 多实现；事件总线 + 钩子；工具流水线；**凭据存储与注入、审批策略、密钥遮蔽**。
+4. **M4 插件系统 + 编排**：wasmtime 插件宿主 + WIT + 能力声明/校验；静态注册宏；**子 agent（fork/spawn）+ agent 团队**。
+5. **M5 前端形态 + 接入认证**：axum server + Web UI + Tauri 桌面 + SDK/MCP 协议外露；**接入认证与租户识别起步**。
+6. **M6 平台化 + 打磨**：**多租户隔离、事件 schema 迁移链、OTel 指标/审计、回放与契约测试门**；Profile 层叠配置。
+7. **M7 更新与发布（OTA）**：签名 manifest、核心自更新、插件热替换、灰度回滚、离线通道；**会话恢复协议配合重启**（见 15）。
+8. **M8 性能达标与收尾**：按 20 的性能目标验收、安全测试门（沙箱逃逸/插件滥用）、平台化验收（10.4）。
+
+## 8. 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| 插件生态弱于 JS | wasm 插件 + WIT 规范化；脚本引擎兜底；核心能力全走 trait，避免插件需求反噬核心 |
+| 开发速度慢 | 先垂直切片打通闭环，再横向铺能力；核心 trait 一次建模到位，减少返工 |
+| 事件模型扩展难（enum 难加变体） | 事件用 `enum` 内核 + 插件自定义事件走"外部 payload + 类型标记"，不改核心 |
+| 沙箱跨平台差异大 | 平台实现隔离在 `harness-sandbox` 后端，测试矩阵三平台各跑一遍 |
+| 模型 API 变动频繁 | LlmAdapter 薄层 + 适配器独立 crate，API 变动只改对应适配器 |
+| 上下文爆掉（长会话） | token 预算 + 可插拔压缩 + 溢出通道（见 12），压缩结果也记事件 |
+| 凭据泄漏 | 加密存储 + 主密钥在钥匙串 + 显示/日志遮蔽 + 最小 scope 读取（见 13） |
+| 插件越权/逃逸 | manifest 能力声明 + 注册校验 + wasmtime 资源上限 + 逃逸测试（见 5.3、19） |
+| 跨租户串数据 | scope 树隔离 + 编译期 newtype + 运行时双重校验 + 契约测试（见 16） |
+| 崩溃丢事件/半写 | SQLite WAL + 事件校验 + 重放/截断恢复协议（见 15） |
+| 事件 schema 破坏性变更 | 版本化 + 迁移链 + 旧日志兼容测试（见 17） |
+
+## 9. 与 DSH 的对照（为什么照搬这些设计）
+
+| DSH 设计 | Rust 版对应 |
+|---|---|
+| Cordis 插件框架（Fiber/副作用可逆） | 插件宿主 + Context 句柄 + 逆序清理 |
+| 事件溯源会话日志（唯一真源） | `harness-core` 的 Session 日志，原样保留 |
+| 能力 Seam（Definition/Provider/Consumer） | trait + 注册表 |
+| Profile / Bundle 分层 | Profile 配置组合；插件包 = 配置 + wasm/静态代码 |
+| 三个事件域（会话/agent/能力） | 事件总线分区：session-events / agent-events / capability-events |
+| 品牌化 ID（编译期防串用） | newtype（`SessionId`/`ToolCallId`），Rust 天然支持 |
+
+## 10. 平台化演进：为其他产品提供底层支持
+
+> 结论：可以，而且这是本设计的目标之一——"同核不同壳"（CLI/Web/桌面/SDK 共用 `harness-core`）本来就是为底层支持预留的形态。
+> 现成参照：DSH 的 Python SDK 运行时 wheel 打包同一个 dsh CLI（换 `sdk` profile），即"一个 harness 底层支撑多个产品"的已落地案例
+> （出处：知识库 → deepseek-harness-原理与架构.md →「架构分层 / 应用形态」）。
+
+### 10.1 三个层次的接入
+
+| 层次 | 形态 | 其他产品怎么用 |
+|---|---|---|
+| **嵌入式库** | 其他 Rust 产品直接依赖 `harness-core` / `harness-tools` | 把 agent 循环、会话日志、工具流水线当模块嵌入自己的程序 |
+| **本地服务** | `harness-server`（axum + JSON-RPC/WebSocket）独立运行 | 任何语言的产品通过 SDK/协议连上来：发消息、订阅事件流、调工具 |
+| **运行时宿主** | Profile/Bundle 组合 | 其他产品只是**另一个 profile**：换一套工具、模型、沙箱、插件，内核不变 |
+
+第三层最彻底——其他产品 = 本 harness 的一个配置组合。
+
+### 10.2 平台化必须守住的 5 个条件
+
+1. **协议与 schema 版本化**：事件模型、RPC 协议、工具 schema 一旦被外部依赖就进入 semver 承诺；事件类型靠"核心 enum + 插件自定义事件（外部 payload + 类型标记）"扩展，不改核心也能加新类型。
+2. **SDK 必须是薄层**：Python/TS SDK 只做协议编解码与事件转发，业务逻辑全在服务端，核心升级不破坏下游。
+3. **沙箱可替换 = 执行环境可搬**：`Sandbox` trait 后端指向远程 SSH/容器 exec host 后，文件系统、进程、工具一起搬过去——其他产品可挂入自己的执行环境（产品差异化的关键口子）。
+4. **插件 wasm 化**：第三方产品以 wasm 插件形态接入（注册工具、订阅事件、提供适配器），不要求对方是 Rust 项目。
+5. **品牌化 ID + 服务隔离**：`SessionId`/`ToolCallId` newtype 防串用；服务隔离让不同产品看到不同能力集（对标 DSH 的 `ctx.scope`）。
+
+### 10.3 稳定性治理（底层化的代价）
+
+- 底层化 = 承诺 API 稳定：插件声明兼容范围（对标 DSH 的 `engines.dsh` 比对），升级需迁移通道。
+- "底层"与"好用"的张力：trait 化能力边界越厚，深度定制越费劲；刻意让"默认路径简单、深度路径靠插件"，不要把一切堆进核心。
+- 核心 crate 按 semver 发布，协议版本号随事件 schema 演进；破坏性变更进专门的迁移窗口。
+
+### 10.4 里程碑补充
+
+- **M5 扩展**：axum server + Web UI + Tauri 桌面 + SDK/MCP 协议外露（薄层 SDK）。
+- **M8 增加平台化验收**：用一个假想产品（仅配置文件 + 一个 wasm 插件）跑通"换 profile 接入"，验证 10.2 的 5 个条件闭环（与 §7 M8 对齐）。
+- **M8 追加代码库分离验收（v0.17）**：首个外部产品（如 ADE）与 harness 分属独立仓库，验证 §35 的依赖矩阵与禁止形态——若仅凭 `Cargo.toml` + SDK 无法跑通产品侧，视为平台化回归。
+
+## 11. OTA 更新机制（远程升级）
+
+> 结论：可以，而且 wasm 插件架构让 OTA 比传统桌面软件更顺——插件是数据（wasm + 配置）而非链接进二进制的代码，可热替换、可回滚。
+
+### 11.1 三个更新层面
+
+| 层面 | 机制 | 特点 |
+|---|---|---|
+| 核心二进制 | 下载新二进制 → 校验签名 → 原子替换 → 优雅重启 | 需要重启；平台差异大 |
+| wasm 插件 | 版本化插件包 → 校验 → 热换 active 版本（无需重启） | 秒级生效、可回滚，OTA 的主要战场 |
+| 配置 / Bundle | 版本化 bundle + 校验和 → 换 profile | 与插件同通道，可灰度 |
+
+### 11.2 核心二进制自更新（平台差异）
+
+- **Linux/macOS**：下载到临时目录 → 校验签名 → 原子 rename / 符号链接切换 → 优雅重启（systemd / supervisor）。
+- **Windows**：运行中的 exe 无法直接覆盖——"swap + relaunch"：下载到临时文件，拉起更新器等主进程退出后改名替换再启动；或版本化目录 + 启动器选择最新版。
+- **桌面端（Tauri）**：内置 updater 负责签名下载与重启。
+- **服务器**：单二进制 + 蓝绿 / 滚动重启；`harness-server` 尽量无状态化，对更新友好。
+
+### 11.3 插件 OTA（热替换，无需重启）
+
+1. 插件注册表持有多版本：`(plugin_id, version, wasm_hash, config)`。
+2. 更新通道拉取新版本 → 校验签名与哈希 → 原子切换 active 版本 → 重新执行注册（工具/事件订阅）→ 旧版本保留 N 份。
+3. 回滚 = 切回上一版本，秒级完成。
+4. 事件总线广播 `update/*` 事件（available / downloaded / applied / rollback），产品可感知升级状态。
+
+### 11.4 安全与可靠性要求（OTA 的及格线）
+
+- **签名**：二进制与插件包用 ed25519 签名，安装前校验，防供应链攻击。
+- **版本兼容**：插件声明兼容的核心版本范围（对标 DSH `engines.dsh`），不兼容拒绝安装。
+- **灰度与回滚**：按比例 / 金丝雀发布，健康检查失败自动回滚；保留 N-1 版本。
+- **原子性**：先装临时、验证、再切换；运行态永不处于半更新状态。
+- **更新源**：签名 manifest 端点或制品仓库（企业可自建，支持离线 / 隔离环境）。
+
+### 11.5 架构落点
+
+- 新增 `harness-update` crate：更新服务（核心 + 插件 + bundle 的 manifest 拉取、校验、暂存、激活、回滚）。
+- 插件宿主注册表扩展为版本化包管理；`Sandbox` 若指向远程 exec host，更新可下发到远端。
+- 更新走事件总线，配合 10.2 的稳定性治理（semver + 兼容范围）构成完整发布链。
+
+### 11.6 更新状态机（harness-update）
+
+```mermaid
+stateDiagram-v2
+    [*] --> idle
+    idle --> checking: 周期检查 / 手动触发
+    checking --> idle: 无可用更新
+    checking --> downloading: 发现新版本
+    downloading --> verifying: 下载完成
+    downloading --> failed: 下载失败 / 超时
+    verifying --> staged: 校验通过（签名 / 哈希 / 兼容范围）
+    verifying --> failed: 校验失败（拒绝安装）
+    staged --> activating: 激活窗口（核心重启 / 插件热替换）
+    staged --> idle: 暂存超时 / 放弃
+    activating --> active: 激活成功
+    activating --> rollback: 激活失败
+    active --> idle: 稳定运行，清理暂存
+    active --> rollback: 健康检查失败 / 灰度回滚
+    rollback --> active: 回滚到旧版本成功
+    rollback --> failed: 回滚失败
+    failed --> idle: 重试 / 人工恢复
+```
+
+| 状态 | 语义 | 进入条件 | 对外事件 |
+|---|---|---|---|
+| `idle` | 空闲，无更新任务 | 启动 / 上一轮完成 | — |
+| `checking` | 拉取签名 manifest，比对版本 | 周期或手动触发 | `update/available`（发现新版本时） |
+| `downloading` | 下载新二进制 / 插件包到临时目录 | 发现可更新 | `update/downloading` |
+| `verifying` | 校验 ed25519 签名、哈希、兼容范围 | 下载完成 | `update/verified` |
+| `staged` | 暂存就绪，等待激活窗口（非重启型插件可立即激活） | 校验通过 | `update/staged` |
+| `activating` | 切换 active 版本；核心=原子替换+重启，插件=重跑注册 | 激活窗口到达 | `update/activating` |
+| `active` | 新版本生效，进入观察期 | 激活成功 | `update/applied` |
+| `rollback` | 切回 N-1 版本（秒级，插件无需重启） | 激活失败 / 健康检查失败 / 手动 | `update/rollback` |
+| `failed` | 终态失败，保留现场可重试 | 校验 / 下载 / 回滚失败 | `update/failed` |
+
+要点：
+
+- **校验失败即拒绝安装**（`verifying → failed`），运行态从不接触未验证内容。
+- **插件热替换可在 `staged` 直接激活**，核心二进制必须等重启窗口——两者在状态机里是同一结构，只是 `staged → activating` 的等待时长不同。
+- **回滚是第一条腿**：`active` 有观察期，健康检查或灰度指标不达标自动 `rollback`；回滚本身失败则 `failed` 留现场。
+- 每个状态转换同时发 `update/*` 事件（11.3），产品与监控可全程感知。
+
+### 11.7 状态机补充细节（v0.5）
+
+- **重试语义**：`failed → idle` 的"重试"默认自动——指数退避 + 重试上限；超限后停在 `failed` 等人工介入，防止坏更新无限重试打爆网络。
+- **观察期标准**：`active` 的观察期以健康检查为准（进程存活 + 活跃会话可恢复 + 关键指标达标），灰度指标不达标自动回滚；观察期长度与指标集由配置定义。
+- **与会话恢复衔接**：`activating` 前先对活跃会话做 checkpoint（见 15）；重启后从日志恢复，未完成的 step 标 `attempt/cancelled`，不虚构模型历史。
+
+## 12. 上下文与 Token 管理（v0.5 必补）
+
+> 缺口的理由：没有上下文管理的 agent harness 长会话必爆窗口，是平台化的生死线。DSH 标配 `dsh-token-meter`、`dsh-compaction-*`、`dsh-spill`。
+
+- **token 计量**：`LlmAdapter` 返回真实 usage；无 usage 的模型用估算兜底（tiktoken-rs 或自研）。计量结果进指标（见 18）与预算决策。
+- **上下文窗口预算**：每次请求前检查——预留模型输出 + 工具结果的余量，超预算先触发压缩，再不行才溢出。
+- **可插拔压缩策略**（`Compaction` trait，对标 DSH compaction-basic / tool-result-pruner / image-offload）：
+  - 基础压缩：把早期历史折叠为摘要（摘要本身记事件）；
+  - 工具结果裁剪：大输出截断/折叠，保留引用；
+  - 图片降载/丢弃：按预算降分辨率或移除。
+- **溢出通道（spill）**：超窗内容导出到外部存储（文件/知识库），日志仍是真源，回放时从外部取回或按引用重建。
+- **压缩是派生视图上的操作**：压缩结果以 `compaction/apply` 事件追加，模型历史仍可从同一组事件回放——不破坏"唯一真源"。
+
+## 13. 凭据、审批与认证（v0.5 必补）
+
+> 缺口的理由：只有"签名/沙箱"没有凭据与审批，安全缺两条腿；平台化对外服务时接入认证是硬前提。DSH 标配 `dsh-credentials`、`dsh-user-approval`、`dsh-authorization`、`secret-mask`。
+
+- **凭据存储与注入**：主密钥在 OS 钥匙串（keyring），凭据用 ChaCha20-Poly1305 加密落盘，**明文不落盘**；LlmAdapter 与工具通过 `ctx.credentials` 按 scope 读取，插件不直读明文。
+- **密钥遮蔽**：显示层与日志/事件统一 `secret-mask`，凭据只露尾部；审计日志同样打码。
+- **审批策略**：危险工具（bash 写、删除、网络、凭据读取、远程执行）先触发 `approval/request` → 策略裁决（自动放行 / 需用户确认 / 拒绝）→ `approval/decision` 事件；带超时语义，超时按策略默认值处理（默认拒绝）。
+- **接入认证**：SDK/Web 连 `harness-server` 需认证（自管 token 或 JWT）；**租户识别进认证 claim**，服务端无状态校验，配合 16 的多租户隔离。
+
+## 14. 多 Agent / 子 Agent 编排（v0.5 必补）
+
+> 缺口的理由：文档只有单 Agent loop；对"底层支持"定位，多 agent 协作是高频需求。DSH 标配 `dsh-subagent`、`dsh-agent-team`、`dsh-workflow`、`dsh-goal`。
+
+- **子 agent**：`spawn`（独立会话）/ `fork`（继承父会话上下文）两种，进程内与独立进程两种宿主（对标 DSH fork-in-process / spawn-in-process）；子 agent 结果回传 `subagent/result` 事件。
+- **agent 团队**：`ctx.agents` 注册表 + 角色分配 + 任务分发（inbox / 委派），团队层有自己的 scope（见 16）。
+- **workflow 编排**：DAG 阶段编排引擎（phase / pipeline / barrier），可脚本化描述（对标 DSH workflow）。
+- **goal 系统**：长目标驱动，goal 状态机（active / blocked / done）跨轮次持续，会话恢复后 goal 仍在（见 15）。
+- 编排事件走 agent-events 域：`subagent/spawn`、`subagent/result`、`team/assign`、`workflow/phase`、`intent/version`、`task/state`、`checkpoint/hit`（后三类见 17.3，v0.15 新增）。
+
+### 14.1 Intent（意图，v0.15 新增 · v0.17 产品中立化）
+
+> 意图（Intent）是 agent 编排层的通用抽象：把自然语言目标结构化为 `goal / acceptance / constraints / context_refs`，由 `harness-orchestration` 管理；每次修改 = 新版本，旧版本不可变冻结；约束可由审批拒绝/回归失败自动沉淀。外部消费者用法见 §31。
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Intent {
+    pub id: IntentId,                       // newtype
+    pub version: IntentVersion,             // u32，每次修改 +1
+    pub goal: String,
+    pub acceptance: Vec<String>,            // 验收标准
+    pub constraints: Vec<Constraint>,       // 硬/软约束，来源可追溯
+    pub context_refs: Vec<ContentRef>,      // 固定注入区引用（见 12；产品侧用法见 §31）
+    pub parent_id: Option<IntentId>,        // 派生关系
+    pub status: IntentStatus,               // active | superseded | dropped
+    pub superseded_by: Option<IntentId>,
+    pub scope: Scope,                       // 归属租户/产品（见 16、27）
+    pub created_by: ActorId,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Constraint {
+    pub text: String,
+    pub source: ConstraintSource,           // user | approval_reject { approval_id } | regression_fail { event_id }
+}
+```
+
+### 14.2 Task（任务，v0.15 新增 · v0.17 产品中立化）
+
+> 任务（Task）是 agent 编排的最小可分派单元；**Task 是 §22 turn 与 §33 gate 的绑定单元**——一个 task 对应 1..n 个 turn（`SessionId` 复用 §17.1），依赖边携带门禁等级（§33 `TaskDependency`）。外部消费者用法见 §31。
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Task {
+    pub id: TaskId,                                      // newtype
+    pub intent_id: IntentId,
+    pub intent_version: IntentVersion,                   // 冻结当时版本
+    pub parent_id: Option<TaskId>,
+    pub title: String,
+    pub deps: Vec<TaskDependency>,                       // 见 33
+    pub status: TaskStatus,                              // pending | running | blocked | waiting_approval | done | dropped
+    pub gate_results: HashMap<GateLevel, GateVerdict>,   // 见 33
+    pub result: Option<TaskResult>,
+    pub session_id: SessionId,                           // 关联的会话（1:1 或由 workflow 1:N）
+    pub scope: Scope,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+```
+
+### 14.3 Checkpoint（检查点，v0.15 新增 · v0.17 产品中立化）
+
+> 检查点（Checkpoint）是轨迹上由人预设的挂起点，agent 命中时 Loop 进入 §22.1 `checkpoint_wait`，等待放行 / 插入指令 / 终止。外部消费者用法见 §31。
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub id: CheckpointId,
+    pub session_id: SessionId,
+    pub at_event_id: EventId,                // 锚定事件（见 17.1）
+    pub created_by: ActorId,
+    pub status: CheckpointStatus,            // armed | hit | released | cleared
+}
+```
+
+## 15. 会话恢复与崩溃一致性（v0.5 必补）
+
+> 缺口的理由：有 append-only 日志但没有 checkpoint/恢复协议；OTA 重启期间进行中的 turn 无人接管。DSH 标配 `dsh-session-auto-resume`、`dsh-session-checkpoint-policy`。
+
+- **checkpoint 与刷盘**：SQLite WAL 模式保证事件追加的崩溃一致性；checkpoint 标记（如每 N 条或每 turn 一次）记录"已安全刷盘"水位。
+- **崩溃恢复协议**：启动时从日志重放，检测半写/未完成事件（事件带长度前缀 + 校验和），截断到最后一个完整事件；回放 = 从同一组事件重新投影，无需额外状态。
+- **进行中 turn 的恢复**：`turn/start` 已记而未 `turn/end` → 标 `interrupted`，恢复后按策略自动重派或等用户（对标 DSH auto-resume）。
+- **OTA 重启保护**：`activating` 前先 checkpoint；重启后从日志恢复活跃会话；未完成 step 记 `assistant/attempt`（cancelled），不虚构历史。
+
+### 15.1 checkpoint 分层（v0.16）
+
+三种 checkpoint 语义不同、共库分表：
+
+| 类型 | 语义 | 触发 | 落盘表 | 关联 |
+|---|---|---|---|---|
+| **刷盘水位** | 已安全刷盘的最大 `seq`，崩溃时截断到最后一个完整事件 | 每 N 条 / 每 `turn/end` | `session_meta.last_flush_seq` | 本节 · §17.1 长度前缀+校验和 |
+| **重放快照** | 从 `seq=X` 起的状态物化（消息历史 / 工具结果引用 / token 计数 / 上下文哈希），供 §34 分支重放起点 | 每 `turn/end` + 每 N 事件（默认 200，见 §29 `session.snapshot_every_n_events`） | `replay_snapshots(session_id, branch, seq, event_id, state_blob, checksum, created_at)` | §34 · §29 `ReplayConfig` |
+| **归因索引检查点** | 索引重放起点（`file/change@1` 序列水位），避免冷启动全量重建 | 每 M 次 `record_change`（默认 500，见 §29 `attribution.checkpoint_every_n_records`） | `attribution_checkpoint(session_id, last_event_id, rebuilt_at)` | §32 · §29 `AttributionConfig` |
+
+### 15.2 崩溃恢复顺序（v0.16）
+
+启动时按下列顺序执行，任一步失败进入 `interrupted` 并拒绝新 turn（`BUSY` 1007）：
+
+1. **事件日志截断**：按 §17.1 长度前缀 + 校验和检测半写，从后向前截到最后一个完整事件；截断位置写入 `session_meta.last_flush_seq`。
+2. **重放快照验证**：加载 `(session_id, branch=main)` 最新一条快照，比对 `state_blob.context_hash`（§17.2 `request/context`）与截断后事件重放的哈希；不一致 → 丢弃快照并回退全量重放。
+3. **归因索引重建**：加载 `attribution_checkpoint` 水位 → 重放 `file/change@1` 事件到 `last_flush_seq` → 恢复内存 `AttributionIndex`；索引与事件不一致 → 全量重建（更新 `rebuilt_at`）。
+4. **进行中 turn 恢复**：有 `turn/start` 未 `turn/end` → 标 `interrupted`，按 §15 auto-resume 策略重派或等用户。
+5. **检查点重挂**：从 §14.3 `Checkpoints` 表加载 `status=armed` 项，重新挂到 Loop 的 `agent/pre-checkpoint` hook（见 §22.1）。
+6. **OTA 场景**：若 §11.6 状态机停在 `activating / active(观察期)`，按 §11.7 判定是否触发 `update/rollback`。
+
+### 15.3 SnapshotStore 契约（v0.16）
+
+> §34 重放引擎的 `snapshots: SnapshotStore` 在此定义；实现由 `harness-persist` 提供（SQLite），`harness-replay` 只依赖 trait。
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaySnapshot {
+    pub session_id: SessionId,
+    pub branch: BranchId,
+    pub seq: u64,                       // 快照水位：本 seq 之前（含）的事件已全部物化
+    pub event_id: EventId,              // 与 seq 二元定位，防重放分叉
+    pub state: DerivedState,            // 消息历史 + 工具结果引用 + token 计数 + 上下文哈希
+    pub created_at: i64,
+    pub checksum: Sha256Digest,         // 与 §17.1 信封校验一致，防半写
+}
+
+pub trait SnapshotStore: Send + Sync {
+    fn save(&mut self, snap: ReplaySnapshot) -> impl Future<Output = Result<(), SnapshotError>>;
+    fn load_latest(&self, session: &SessionId, branch: &BranchId) -> impl Future<Output = Result<Option<ReplaySnapshot>, SnapshotError>>;
+    fn load_at(&self, session: &SessionId, branch: &BranchId, seq: u64) -> impl Future<Output = Result<Option<ReplaySnapshot>, SnapshotError>>;
+    fn gc_before(&mut self, session: &SessionId, branch: &BranchId, seq: u64) -> impl Future<Output = Result<u32, SnapshotError>>;
+}
+```
+
+保留策略：每分支最多 N 份（默认 20，见 §29 `replay.snapshot_keep_per_branch`），LRU 淘汰；主分支与重放分支共用同一表，按 `branch` 字段隔离；GC 在 `session/branch_promoted@1` 与 `replay/promote` 完成后触发。
+
+## 16. 多租户与数据隔离（v0.5 必补）
+
+> 缺口的理由："服务隔离"只有一句话，多个产品共用一个 harness 实例时数据/凭据/审计必须按租户隔离，否则企业级平台化落不了地。DSH 用 `ctx.scope` 做服务隔离。
+
+- **租户边界 = scope 树**：`tenant → product → session`，所有 ID（SessionId、ToolCallId、凭据 scope）带 scope 前缀；不同租户看到不同服务实例（对标 DSH 服务隔离）。
+- **隔离面**：会话数据、凭据（见 13）、工具权限、配置视图、审计日志全部按 scope 划分。
+- **双重校验**：编译期 newtype（品牌化 ID 防串用）+ 运行时每次存取校验 scope 归属；跨租户访问默认拒绝。
+- **广播分区**：EventBus 按 scope 过滤订阅者，跨租户事件不串（含 update/*、approval/*）。
+- **验收**：契约测试覆盖"跨租户访问被拒"路径（见 19）。
+
+## 17. 事件模型清单与 schema 演进（v0.5 补，v0.6 字段级细化）
+
+> 缺口的理由：只说"enum + 强类型 payload"，没给事件清单与演进机制——这是实现与契约测试的基础。DSH 有 13 种核心事件变体与 v0→v4 迁移链。
+
+### 17.1 事件信封（SessionEvent 公共字段）
+
+所有事件共用一个信封，payload 按 kind 判别（判别联合）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `seq` | `u64` | 单调递增序号，与 `session_id` 构成主键 `(session_id, seq)` |
+| `ts` | `i64`（毫秒 UTC） | 事件写入时间 |
+| `kind` | `&str` | 类型 + 版本号，如 `turn/start@1` |
+| `payload` | 判别联合 | 按 kind 判别的强类型 payload（见 17.2 / 17.3） |
+| `session_id` | `SessionId`（newtype） | 归属会话 |
+| `scope` | `ScopeId`（newtype） | 租户/产品 scope（见 16），写入时校验归属 |
+| `parent_event_id` | `Option<EventId>` | DAG 父节点：并行/重试/分支时指向父事件（v0.11；外部消费者轨迹映射见 §31） |
+| `branch` | `BranchId` | 分支标识：主分支 `main`；分支重放产生 `branch_1`…（v0.11） |
+| `task_id` | `Option<TaskId>` | 归属任务（见 14.2）；编排/门禁/重放事件必填（v0.15） |
+| `intent_version` | `Option<(IntentId, IntentVersion)>` | 关联意图版本（见 14.1），供归因跳转直读，缺省时经 §32 join（v0.15） |
+
+信封校验：长度前缀 + 校验和（配合 15 的崩溃恢复与半写截断）。**DAG 语义**：`seq` 仍全局单调（线性写序），`parent_event_id` 表达图结构——并行子事件共享同一父节点、重试指向原事件、分支重放从父节点起分裂（外部消费者轨迹映射例见 §31）。
+
+### 17.2 会话事件 payload（字段级定义）
+
+| 事件 | 字段 |
+|---|---|
+| `turn/start@1` | `turn_id: TurnId`、`agent_id: AgentId`、`cause: enum(user_input / followup / subagent / scheduled / goal)`、`input: Option<MessageId>` |
+| `turn/end@1` | `turn_id`、`status: enum(completed / stopped / error / interrupted)`、`steps: u32`、`error: Option<ErrorInfo>` |
+| `step/start@1` | `turn_id`、`step_id: StepId`、`model: ModelId` |
+| `step/end@1` | `step_id`、`tool_calls: u32`、`status: enum(completed / cancelled / error)` |
+| `user/message@1` | `message_id: MessageId`、`content: Content`（文本/多模态）、`attachments: Vec<AttachmentRef>` |
+| `system/message@1` | `message_id`、`content: Content`、`reason: enum(tool_result / prompt_segment / policy)` |
+| `assistant/message@1` | `message_id`、`content: Content`、`finish_reason: enum(stop / tool_calls / length / content_filter)` |
+| `assistant/attempt@1` | `message_id`、`attempt_no: u32`、`status: enum(error / retry / cancelled)`、`partial: Option<Content>`、`error: Option<ErrorInfo>` |
+| `tool/call@1` | `tool_call_id: ToolCallId`、`step_id`、`tool_name: &str`、`arguments: JsonValue` |
+| `tool/result@1` | `tool_call_id`、`status: enum(ok / error / cancelled)`、`output: Content`、`truncated: bool`、`duration_ms: u32` |
+| `request/header@1` | `step_id`、`model: ModelId`、`provider: &str`、`max_tokens: u32`、`budget_before: u32`（请求前预算） |
+| `request/context@1` | `step_id`、`context_hash: &str`（派生历史哈希，可复现）、`messages: Vec<MessageRef>`、`tokens: u32` |
+| `session/end-seed@1` | `seed_ref: SeedRef` |
+
+字段约定：ID 一律 newtype（品牌化防串用，见 9）；`Content` 统一文本/多模态结构；错误统一 `ErrorInfo { code, message, retryable }`；被压缩/裁剪的内容带 `truncated` 或引用标记（见 12）。
+
+### 17.3 编排与治理事件 payload（字段级定义）
+
+| 事件 | 字段 |
+|---|---|
+| `compaction/apply@1` | `compaction_id`、`strategy: enum(basic / tool_result_prune / image_offload)`、`range: (seq, seq)`、`summary_ref: ContentRef`、`saved_tokens: u32` |
+| `approval/request@1` | `approval_id`、`tool_call_id`、`requestor: AgentId`、`reason`、`policy: enum(auto_allow / require_confirm / deny)`、`deadline: i64` |
+| `approval/decision@1` | `approval_id`、`verdict: enum(allow / deny / timeout)`、`actor: enum(user / policy / system)` |
+| `subagent/spawn@1` | `subagent_id: AgentId`、`parent_id: AgentId`、`mode: enum(fork / spawn)`、`host: enum(in_process / separate)`、`task_ref: ContentRef` |
+| `subagent/result@1` | `subagent_id`、`status: enum(completed / failed / cancelled)`、`result_ref: ContentRef` |
+| `workflow/phase@1` | `workflow_id`、`phase: &str`、`status: enum(start / end)` |
+| `update/*@1` | 见 11.6 状态机；统一 `update_id`、`state`、`component: enum(core / plugin / bundle)`、`version` |
+| `file/change@1` | `change_id: ChangeId`、`file: PathBuf`、`old_range/new_range: LineRange`、`diff: ContentRef`、`supersedes: Option<ChangeId>`、`branch: BranchId`（配合 32，v0.15） |
+| `gate/result@1` | `verification_id: VerificationId`、`task_id`、`level: GateLevel`、`kind: GateKind`、`verdict: enum(passed / failed / skipped)`、`failures: Vec<TestFailure>`、`regression_of: Option<EventId>`、`duration_ms: u32`（见 33，v0.15；取代原 `gate.passed / gate.failed` 双事件） |
+| `checkpoint/hit@1` | `checkpoint_id`、`at_event_id: EventId`、`transition: enum(hit / released / cleared)`、`actor: ActorId`、`next: Option<enum(continue / insert / stop)>`（见 14.3，v0.15） |
+| `session/branch_promoted@1` | `from_branch: BranchId`、`to_branch: BranchId`、`promoted_by: ActorId`、`superseded_events: Vec<EventId>`、`commit_ref: Option<GitRef>`（见 34，v0.15） |
+| `intent/version@1` | `intent_id: IntentId`、`version: IntentVersion`、`supersedes: IntentVersion`、`delta: IntentDelta`、`source: enum(user_edit / approval_reject / regression_feedback)`（见 14.1，v0.15） |
+| `task/state@1` | `task_id: TaskId`、`from: TaskStatus`、`to: TaskStatus`、`reason: Option<String>`、`actor: ActorId`（见 14.2，v0.15） |
+
+### 17.4 schema 演进机制
+
+- 每个事件变体的 payload 是独立 Rust struct（serde 稳定格式），`kind` 带版本号。
+- **迁移链**：`v0 → v1 → …`（对标 DSH session-format-v0-to-v1…v3-to-v4），迁移是**纯函数重放**——旧日志在新版本下按链逐级升级后仍可读。
+- 新变体 = 向后兼容追加（不改旧 payload）；破坏性变更进迁移链，**不做就地改写**。
+- 契约测试锁定：每个版本的事件 schema 快照（见 19）。
+
+## 18. 可观测性（v0.5 补）
+
+> 缺口的理由：只有一句"接 otel"。平台级产品必须有 span/指标/审计三层。DSH 标配 `dsh-session-telemetry-otel`、`dsh-otel`、`dsh-session-log-export`。
+
+- **trace**：`turn → step → tool` 的 span 树；LLM 请求/响应 span（含流式分段）；审批、压缩、子 agent 各一段。OpenTelemetry 导出（opentelemetry-otlp）。
+- **指标**：token 计量（输入/输出/预算余量）、工具时延与失败率、事件吞吐、活跃会话数、压缩次数、审批耗时与结果分布、更新状态机停留时长。
+- **日志**：结构化 `tracing`，按事件域分级（会话/agent/能力）；**审计日志独立通道**——只追加、防篡改、按 scope 隔离（见 16），导出可回放（对标 DSH session-log-export）。
+
+## 19. 测试与验证策略（v0.5 补）
+
+> 缺口的理由：事件溯源的最大红利是回放测试；沙箱需要逃逸测试；协议需要契约测试。DSH 的稳定靠的是这套验证。
+
+- **回放测试**：录真实会话日志 → 重放断言派生历史一致（事件溯源红利，金标准）。
+- **属性测试**：proptest 打事件序列（乱序/重复/半写/缺结尾），验证日志不变式与恢复协议（见 15）。
+- **契约测试**：协议 schema 快照 + 前后端一致（JSON-RPC 方法、事件 payload、工具 schema）；跨租户访问被拒路径（见 16）。
+- **沙箱逃逸测试**：恶意工具脚本尝试越界（读越权文件/起进程/连网），三平台矩阵验证被拦（见 5.2）。
+- **插件安全测试**：wasm 插件资源滥用（CPU/内存/网络）被 wasmtime 上限拦截（见 5.3）。
+- **升级/迁移测试**：旧版本日志在新版本迁移链下可读（见 17.4）。
+- **性能门**：CI 内跑基准，防回归（见 20）。
+- **归因跳转契约测试**（v0.16）：`attribution/lookup(file, line)` → 变更块链（`supersedes` 遍历）→ `event_id` → `task_id` → `intent_version` 端到端；含行号漂移与跨 scope 拒绝（`ATTRIBUTION_MISS` 1012 / `SCOPE_DENIED` 1003）。
+- **门禁依赖裁决测试**（v0.16）：任务 DAG 前置 L1 未 `passed` → 下游 task 不得进 `running`（`TASK_GATE_UNMET` 1009）；L2 失败标风险 → 升级 §13 审批；回归喂回闭环（`regression_of` 指向原始失败事件）跑通。
+- **分支重放对照测试**（v0.16）：同一 `from_event_id` + 两个 `new_instruction` 产生两分支 → `replay/diff` 输出稳定；确定性验证（工具输出走 §34 历史事实，网络/时间类不外发）；`replay/promote` 后旧分支只读、引用标记 superseded。
+- **检查点挂起测试**（v0.16）：`checkpoint/set` → agent 命中 `at_event_id` → 进 `checkpoint_wait` 发 `checkpoint/hit@1(hit)` → `checkpoint/release(next=insert)` 后继续；`CHECKPOINT_WAITING` 期间 `session/send` 拒绝（1011）。
+- **快照一致性测试**（v0.16）：有 `SnapshotStore` 快照 vs 无快照全量重放 → 派生消息历史与 token 计数 bit-identical；`ReplaySnapshot.checksum` 校验防半写。
+- **归因索引重建测试**（v0.16）：从 `attribution_checkpoint` 水位重放 `file/change@1` → lookup 结果与全量重建一致；索引损坏 → 全量重建路径（§15.2 步 3）。
+
+## 20. 性能与容量目标（v0.5 补，初版基准）
+
+> 缺口的理由：没有量化目标就没法验收。以下为初版基准，M8 验收用。
+
+| 指标 | 目标 |
+|---|---|
+| 首 token 时延（本地网络） | < 300 ms |
+| 单进程并发活跃会话 | ≥ 50 |
+| 事件追加吞吐 | ≥ 10k events/s |
+| 1 万事件日志投影（derive） | < 100 ms |
+| 每活跃会话常驻内存 | < 50 MB（含上下文缓存） |
+| 1 万 token 上下文压缩 | < 200 ms |
+| 归因 `lookup(file,line)` 单次（10⁵ ChangeBlock） | < 5 ms（v0.16） |
+| 归因索引冷启动重建（10⁵ `file/change@1` 事件） | < 3 s（v0.16） |
+| 门禁 L0（语法/格式，本地） | < 100 ms（v0.16） |
+| 门禁 L1 启动开销（不含测试本体） | < 5 s（v0.16） |
+| 重放 `start` → 首个新事件（含快照加载 + 1000 事件重放） | < 2 s（v0.16） |
+| `replay/diff` 双轨迹对照（各 10⁴ 事件） | < 500 ms（v0.16） |
+| `checkpoint/hit` 从命中到挂起（含 `agent/pre-checkpoint` hook） | < 5 ms（v0.16） |
+| `SnapshotStore::save`（单快照 ≤ 5 MB） | < 200 ms（v0.16） |
+
+## 21. 配置、密钥注入与工具 schema 细节（v0.5 补）
+
+- **配置层叠顺序**：默认值 → profile → 用户 patch → 环境变量 → CLI 覆盖（对标 cordis.patch.yml 的层叠语义）；`figment` 或 serde+toml。
+- **密钥注入红线**：凭据只从环境变量 / 钥匙串 / 凭据库取，**配置文件绝不写明文密钥**；注入点统一走 `ctx.credentials`（见 13）。
+- **工具 schema**：`schemars` 从 Rust 类型生成 JSON Schema；参数严格校验 + 结果最大尺寸限制（配合 12 的裁剪）。
+
+## 22. Agent Loop 状态机（v0.7 细化）
+
+> 三层嵌套：Session 级（idle / active / interrupted）→ Turn 级（started / steps / stopping / ended）→ Step 级（started / deriving / requesting / streaming / tool_exec / ended）。
+> 每个状态转换都发对应会话事件（见 17.2）；钩子挂点与 §4 数据流一致。
+
+```mermaid
+stateDiagram-v2
+    [*] --> idle
+    idle --> turn_started: 领取输入
+    turn_started --> step_started: 组装 prompt / 工具 schema
+    step_started --> deriving: 冻结派生历史（derive）
+    deriving --> requesting: 预算检查通过
+    deriving --> compacting: 预算不足（见 12）
+    compacting --> deriving: 压缩完成（compaction/apply）
+    requesting --> streaming: 适配器响应
+    streaming --> evaluating: 流结束
+    evaluating --> step_ended: 无工具调用
+    evaluating --> tool_exec: 有工具调用
+    tool_exec --> approval_wait: 触发审批（见 13）
+    approval_wait --> tool_exec: 裁决放行
+    approval_wait --> step_ended: 裁决拒绝 / 超时
+    tool_exec --> evaluating: 结果回写日志
+    step_ended --> turn_ended: 无欠下工作（turn-stopping 判定）
+    step_ended --> step_started: 欠下工作 / 新输入
+    turn_ended --> idle: 结束清理
+    turn_started --> interrupted: cancel / 崩溃
+    step_started --> interrupted: cancel
+    requesting --> interrupted: cancel / 超时
+    streaming --> interrupted: cancel
+    tool_exec --> interrupted: cancel
+    interrupted --> idle: 恢复（按 15 策略重派或等用户）
+```
+
+| 层 | 状态 | 进入条件 | 退出条件 / 事件 |
+|---|---|---|---|
+| Session | `idle` | 启动 / turn 结束 | 收到输入 → active |
+| Session | `active` | 有 turn 在跑 | 全部 turn 结束 → idle |
+| Session | `interrupted` | cancel / 崩溃 | 恢复协议 → idle（见 15） |
+| Turn | `started` | 领取输入 | 组装完成 → steps |
+| Turn | `steps` | 进入 step 循环 | 无欠下工作 → stopping |
+| Turn | `stopping` | turn-stopping 判定 | 判定结束 → ended |
+| Step | `started` | 进入新 step | 冻结历史 → deriving |
+| Step | `deriving` | 派生历史 | 预算通过 → requesting；不足 → compacting |
+| Step | `requesting` | 绑定适配器 | 流开始 → streaming |
+| Step | `streaming` | 流式响应 | 流结束 → evaluating |
+| Step | `tool_exec` | 有工具调用 | 结果回写 → evaluating |
+| Step | `ended` | step 收尾 | 判定下一步 / 结束 turn |
+
+钩子挂点（插件可拦截，对标 DSH `agent/*`）：`agent/pre-step`（接纳/改写/拒绝 step）、`agent/request`（绑定适配器/改写请求）、`assistant/stream`（start/chunk/end）、`agent/turn-stopping`（决定是否结束 turn）、`agent/pre-checkpoint`（v0.15：命中检查点前拦截，可改写为继续/插入指令/停止）。取消/超时在任何状态打断 → 记 `assistant/attempt(cancelled)`，不虚构历史。
+
+### 22.1 checkpoint_wait 挂起点（v0.15 新增 · v0.17 产品中立化）
+
+> 面向“断点式门控”类交互（外部消费者典型用法见 §31），Loop 层需能停在任意事件边界；`checkpoint_wait` 与 `interrupted` 独立——前者是设计内打断（人打的断点），后者是崩溃/取消。
+
+- **触发**：Step 层任一状态迁移到事件写日志前，比对 §14.3 中 `armed` 检查点的 `at_event_id`；命中 → 挂起。
+- **状态转换**：`streaming / tool_exec / evaluating` → `checkpoint_wait` →（收到 `checkpoint/release`）→ 原路径继续 / 插入新 step / 结束 turn。
+- **事件**：命中发 `checkpoint/hit@1(transition=hit)`，放行发 `checkpoint/hit@1(transition=released)`。
+- **超时**：默认无超时（等人）；配置项 `session.checkpoint_timeout` 支持到期自动放行或转 `interrupted`。
+
+## 23. 工具执行流水线（v0.7 细化）
+
+> 阶段 = 每步有输入/输出/可插拔点/失败语义；事件与 17.2 `tool/call` `tool/result` 对应。
+
+| 阶段 | 输入 | 处理 | 输出 | 失败语义 |
+|---|---|---|---|---|
+| `dispatch` | 模型 tool_call | 校验 tool_name 存在 | 有效调用 | 未知工具 → result(error) |
+| `validate` | 调用 + schema | schemars 参数校验（见 21） | 规范化参数 | 参数非法 → result(error) |
+| `capability` | 调用 + 插件/scope 声明 | 能力检查（见 5.3、16） | 允许/拒绝 | 越权 → result(error)，默认拒绝 |
+| `approval` | 调用 | 审批策略裁决（见 13） | 放行 / 拒绝 / 超时 | 拒绝/超时 → result(cancelled) |
+| `sandbox_prepare` | 调用 | Sandbox 后端准备（argv 包装、资源上限、cap-std 句柄，见 5.2） | 就绪句柄 | 准备失败 → result(error) |
+| `execute` | 就绪句柄 | 实际执行，流式输出 | 原始输出 | 可重试（网络/超时）→ attempt；否则 error |
+| `post_process` | 原始输出 | 裁剪/截断/内容引用化（见 12） | 规整结果 | — |
+| `record` | 规整结果 | 写 `tool/result` + 广播 `tools/result` | 事件落盘 | 落盘失败 → 重试写入 |
+
+并行与顺序：多个 tool_call 并行执行（每调用一个 task，受并发上限约束）；`tool/result` 按完成顺序追加，`seq` 单调，回放稳定。钩子：`tools/pre-execute` / `tools/post-execute` 包住 execute 阶段。
+
+## 24. RPC 协议方法清单（v0.7 细化）
+
+> JSON-RPC 2.0 over WebSocket（`harness-server`）；认证：Authorization token / 首帧认证，租户识别进 claim（见 13、16）；事件 payload 复用 17 的事件 schema。
+
+### 24.1 方法分组
+
+| 组 | 方法 | 说明 |
+|---|---|---|
+| Session | `session/start` / `session/get` / `session/list` | 建会话 / 查会话 / 列会话（按 scope 过滤） |
+| Session | `session/send` | 发消息，异步开始 turn；返回 stream 订阅 |
+| Session | `session/cancel` / `session/export` | 取消进行中 turn / 导出 JSONL（见 15、5.4） |
+| Event | `event/subscribe` | 订阅事件流；服务端推送 `session/event`、`agent/event`、`update/event`（按 scope 过滤，见 16） |
+| Tool | `tools/list` / `tools/call` | 列出工具 + schema / 直连调用（绕过 agent loop，调试与 SDK 用） |
+| Approval | `approval/respond` | 用户裁决 `approval/request`（见 13） |
+| Update | `update/status` / `update/trigger` / `update/rollback` | 查更新状态机 / 手动触发检查 / 回滚（见 11.6） |
+| Admin | `health/ping` / `config/get` | 存活探针 / 当前 profile 配置视图 |
+| Intent | `intent/create` / `intent/get` / `intent/list` / `intent/update` | 提交 v1 / 读（含版本链）/ 按 scope 列 / 建新版本（旧版冻结，见 14.1；v0.15） |
+| Task | `task/list` / `task/get` / `task/state/set` | 按意图列任务 / 查详情 / 人为干预状态（见 14.2；v0.15） |
+| Attribution | `attribution/lookup` / `attribution/history` | `(file, line)` → 变更块链 / 按 `task_id` 或 `event_id` 反查（见 32；v0.15） |
+| Gate | `gate/run` / `gate/status` / `gate/list` | 手动触发门禁 / 查 `VerificationRun` / 按任务列历史（见 33；v0.15） |
+| Replay | `replay/start` / `replay/status` / `replay/diff` / `replay/promote` | 分支重放 / 进度 / 双轨迹对照 / 提升主分支（见 34；v0.15） |
+| Checkpoint | `checkpoint/set` / `checkpoint/clear` / `checkpoint/release` | 打点 / 撤销 / 命中后放行（continue | insert | stop，见 14.3；v0.15） |
+
+### 24.2 错误码
+
+| 码 | 含义 |
+|---|---|
+| `-32700` / `-32600` / `-32601` / `-32602` | JSON-RPC 标准：parse / invalid request / method not found / invalid params |
+| `1001` | `SESSION_NOT_FOUND` |
+| `1002` | `UNAUTHORIZED`（认证失败） |
+| `1003` | `SCOPE_DENIED`（跨租户访问，见 16） |
+| `1004` | `APPROVAL_REQUIRED`（审批中，SDK 可据此转人工） |
+| `1005` | `TOOL_NOT_FOUND` / `TOOL_CAPABILITY_DENIED` |
+| `1006` | `BUDGET_EXCEEDED`（上下文预算，见 12） |
+| `1007` | `BUSY`（会话已有 turn 在跑） |
+| `1008` | `INTENT_NOT_FOUND` / `INTENT_VERSION_STALE`（旧版本被并发更新，见 14.1；v0.15） |
+| `1009` | `TASK_NOT_FOUND` / `TASK_GATE_UNMET`（前置门禁未过，见 14.2、33；v0.15） |
+| `1010` | `REPLAY_READONLY`（分支未提升禁止写入，见 34；v0.15） |
+| `1011` | `CHECKPOINT_WAITING`（会话停在检查点等放行，见 14.3、22.1；v0.15） |
+| `1012` | `ATTRIBUTION_MISS`（查无对应变更块，见 32；v0.15） |
+
+协议版本化：方法名不带版本，payload 带版本（复用 17 的 `@n` 约定）；schema 快照进契约测试（见 19）。
+
+## 25. harness-update 状态机的 Rust 形态（v0.8 细化）
+
+> 把 11.6 的状态图翻译成 Rust 类型：`enum UpdateState` + 事件驱动的 `transition()`。Rust 的枚举穷尽性保证"漏了状态转移分支"编译期就报错——这是用 Rust 做状态机最值钱的一点。
+
+```rust
+// harness-update：更新状态机（对应 11.6 的 9 个状态）
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateState {
+    Idle,
+    Checking { started_at: Instant },
+    Downloading { progress: DownloadProgress },
+    Verifying { digest: Sha256Digest },
+    Staged { version: Version },
+    Activating { target: Version, component: UpdateComponent }, // core | plugin | bundle
+    Active { version: Version, observed_since: Instant },        // 观察期内可回滚
+    RollingBack { from: Version, to: Version },
+    Failed { error: UpdateError, attempts: u32 },
+}
+
+pub enum UpdateEvent {
+    PeriodicCheck,
+    ManualTrigger,
+    ManifestFetched { latest: Version },
+    NoUpdate,
+    DownloadFinished { staged_path: PathBuf },
+    DownloadFailed { error: DownloadError },
+    Verified,
+    VerifyFailed { reason: VerifyReason },        // 签名 / 哈希 / 兼容范围
+    ActivationWindowReached,
+    Activated,
+    ActivateFailed { error: ActivateError },
+    StagedTimeout,
+    HealthCheckFailed { reason: String },
+    RollbackFinished,
+    RollbackFailed { error: RollbackError },
+    RetryScheduled,                               // 指数退避后自动重试（11.7）
+}
+
+impl UpdateState {
+    /// 非法（状态, 事件）对返回 Err，运行时不改状态并记 `update/failed` 或告警
+    pub fn transition(self, event: UpdateEvent) -> Result<UpdateState, TransitionError>;
+}
+```
+
+转换表（`transition()` 的 match 骨架，未列出的组合 = 非法转换，编译期穷尽性兜底 + 运行时拒绝）：
+
+| 状态 | 事件 | 下一状态 |
+|---|---|---|
+| `Idle` | PeriodicCheck / ManualTrigger | `Checking` |
+| `Checking` | ManifestFetched | `Downloading` |
+| `Checking` | NoUpdate | `Idle` |
+| `Downloading` | DownloadFinished | `Verifying` |
+| `Downloading` | DownloadFailed | `Failed` |
+| `Verifying` | Verified | `Staged` |
+| `Verifying` | VerifyFailed | `Failed` |
+| `Staged` | ActivationWindowReached | `Activating` |
+| `Staged` | StagedTimeout | `Idle` |
+| `Activating` | Activated | `Active` |
+| `Activating` | ActivateFailed | `RollingBack` |
+| `Active` | HealthCheckFailed | `RollingBack` |
+| `Active` | （观察期结束，健康） | `Idle`（清理暂存） |
+| `RollingBack` | RollbackFinished | `Active`（回到旧版本） |
+| `RollingBack` | RollbackFailed | `Failed` |
+| `Failed` | RetryScheduled（attempts < 上限） | `Idle` |
+
+每次 `transition` 成功的同时发 `update/*` 事件（11.3），失败路径落 `update/failed`。
+
+## 26. SDK 薄层方法签名（v0.8 细化）
+
+> 原则（10.2）：SDK 只做协议编解码 + 事件转发，业务逻辑全在服务端。签名对应 24 的 RPC 方法；事件 DTO 复用 17 的 schema；错误统一 `HarnessError` 对应 24.2 错误码。
+
+```ts
+// harness-sdk（Python/TS 薄层）
+type ScopeId = string;      // 租户/产品 scope（见 27）
+type SessionId = string;
+type ApprovalId = string;
+
+interface HarnessClient {
+  sessionStart(scope: ScopeId, opts?: SessionStartOptions): Promise<SessionId>;
+  sessionSend(sessionId: SessionId, input: MessageInput): Promise<AsyncIterable<SessionEvent>>;
+  sessionCancel(sessionId: SessionId): Promise<void>;
+  sessionExport(sessionId: SessionId): AsyncIterable<string>;   // JSONL 行，可回放
+  toolsList(scope: ScopeId): Promise<ToolSchema[]>;
+  toolsCall(scope: ScopeId, name: string, args: unknown): Promise<ToolResult>;
+  approvalRespond(approvalId: ApprovalId, verdict: 'allow' | 'deny'): Promise<void>;
+  updateStatus(): Promise<UpdateStateDto>;
+  updateTrigger(): Promise<void>;
+  updateRollback(): Promise<void>;
+  subscribe(filter?: { scope?: ScopeId; kinds?: string[] }): () => void;  // 返回退订
+
+  // === v0.15 协议面收口 ===
+  // Intent（见 14.1）
+  intentCreate(scope: ScopeId, draft: IntentDraft): Promise<IntentId>;
+  intentGet(intentId: IntentId, version?: IntentVersion): Promise<IntentDto>;
+  intentList(scope: ScopeId, filter?: IntentFilter): Promise<IntentDto[]>;
+  intentUpdate(intentId: IntentId, patch: IntentPatch): Promise<IntentVersion>;  // 返回新版本号
+
+  // Task（见 14.2）
+  taskList(intentId: IntentId): Promise<TaskDto[]>;
+  taskGet(taskId: TaskId): Promise<TaskDto>;
+  taskSetState(taskId: TaskId, to: TaskStatus, reason?: string): Promise<void>;
+
+  // Attribution（见 32）
+  attributionLookup(scope: ScopeId, file: string, line: number): Promise<ChangeBlockDto[]>;
+  attributionHistory(scope: ScopeId, by: { taskId?: TaskId; eventId?: EventId }): Promise<ChangeBlockDto[]>;
+
+  // Gate（见 33）
+  gateRun(taskId: TaskId, level: GateLevel, kind?: GateKind): Promise<VerificationId>;
+  gateStatus(verificationId: VerificationId): Promise<VerificationRunDto>;
+  gateList(taskId: TaskId): Promise<VerificationRunDto[]>;
+
+  // Replay（见 34）
+  replayStart(req: ReplayRequestDto): Promise<{ branch: BranchId }>;
+  replayStatus(branch: BranchId): Promise<ReplayStateDto>;
+  replayDiff(branch: BranchId): Promise<BranchDiffDto>;
+  replayPromote(branch: BranchId): Promise<void>;
+
+  // Checkpoint（见 14.3、22.1）
+  checkpointSet(sessionId: SessionId, atEventId: EventId): Promise<CheckpointId>;
+  checkpointClear(checkpointId: CheckpointId): Promise<void>;
+  checkpointRelease(checkpointId: CheckpointId, next: 'continue' | 'insert' | 'stop', instruction?: MessageInput): Promise<void>;
+}
+
+class HarnessError extends Error {
+  code: number;          // 24.2 错误码
+  retryable: boolean;
+  static isApprovalRequired(e: HarnessError): boolean;   // code === 1004 → 转人工审批
+}
+```
+
+约定：SDK 版本声明兼容的服务端协议范围（对标 DSH `engines.dsh`）；新增方法只追加、不改既有签名（10.3）。
+
+## 27. 多租户 scope 树的数据结构（v0.8 细化）
+
+> 把 16 的"租户边界 = scope 树"落到类型：`Scope` 是规范化的段路径（`tenant/product/…/session_id`），提供祖先/后代判定与运行时访问校验。
+
+```rust
+// harness-core：scope 树（对应 16）
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Scope(Arc<str>);   // 规范形式 "tenant/product/…/session_id"
+
+impl Scope {
+    pub fn parse(s: &str) -> Result<Scope, ScopeError>;        // 校验段格式与长度
+    pub fn tenant(&self) -> TenantId;                          // 首段
+    pub fn product(&self) -> Option<ProductId>;                // 次段（可无）
+    pub fn session(&self) -> Option<SessionId>;                // 末段（可无）
+    pub fn child(&self, seg: &str) -> Scope;                   // 追加一段
+    pub fn is_ancestor_of(&self, other: &Scope) -> bool;      // 段前缀匹配，非字符串前缀
+    pub fn is_descendant_of(&self, other: &Scope) -> bool;    // 反向
+}
+
+/// 运行时访问校验：owner 是 target 的祖先或自身才放行，否则拒绝（跨租户默认禁止）
+pub fn assert_access(owner: &Scope, target: &Scope) -> Result<(), ScopeError> {
+    if owner == target || owner.is_ancestor_of(target) {
+        Ok(())
+    } else {
+        Err(ScopeError::Denied)
+    }
+}
+```
+
+使用面：EventBus 订阅过滤（`is_ancestor_of` 判定事件 scope 是否可见，见 16）、凭据读取（13 按 scope 隔离）、审计日志归属（18）、RPC 入参校验（24 的 `SCOPE_DENIED`）。编译期防串用：`SessionId`/`ToolCallId`/`ScopeId` 是独立 newtype，签名层面不可互换（9）。
+
+## 28. 工具 schema 与注册表（v0.9 细化）
+
+> 工具定义 = schema（进提示词组装）+ 能力声明（进审批/沙箱/凭据决策）+ 实现（trait）。对应 23 流水线的 `dispatch` 阶段入口。
+
+```rust
+// harness-tools：工具定义
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolSchema {
+    pub name: ToolName,             // newtype，kebab-case，如 "bash.exec"
+    pub description: String,        // 进提示词组装
+    pub parameters: JsonSchema,     // schemars 生成（见 21）
+    pub result_schema: JsonSchema,
+    pub max_result_bytes: usize,    // 裁剪上限（见 12）
+    pub capabilities: ToolCapabilities,
+    pub timeout: Duration,          // execute 阶段超时（见 23）
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCapabilities {
+    pub dangerous: bool,                        // true → 触发审批（见 13）
+    pub needs_sandbox: bool,                    // 是否经 Sandbox 后端（见 5.2）
+    pub needs_credentials: Vec<ScopePattern>,   // 读取哪些凭据 scope（见 13）
+    pub network: NetworkPolicy,                 // allowed / localhost / none
+    pub resource_limits: ResourceLimits,        // cpu / memory / fs / proc
+}
+
+pub trait Tool: Send + Sync {
+    fn schema(&self) -> &ToolSchema;
+    async fn run(&self, ctx: &ToolContext, args: JsonValue) -> Result<ToolOutput, ToolError>;
+}
+```
+
+`ToolContext`（执行期注入，不直读明文）：`scope: &Scope`、`credentials: CredentialsHandle`（按 `needs_credentials` 取，见 13）、`sandbox: &Sandbox`、`budget: &TokenBudget`（见 12）。`ToolOutput`：`content: Content` + `truncated: bool`（配合裁剪）。
+
+内置工具首版清单：`bash.exec`（dangerous + sandbox）、`fs.read`/`fs.write`（cap-std 句柄）、`web.fetch`（network: allowed + 审批）、`fs.search`（ripgrep）。每个工具 = `ToolSchema` + `Tool` 实现，注册进 `harness-tools` 注册表（对应 24 的 `tools/list`）。
+
+## 29. 配置 schema（v0.9 细化）
+
+> 配置 = 层叠合并的结果（默认 → profile → 用户 patch → 环境变量 → CLI，见 21）；**密钥不在此结构**（红线：配置不落明文）。
+
+```rust
+// harness-core：配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessConfig {
+    pub profile: ProfileName,          // web | desktop | headless | sdk | <产品自定义>
+    pub workspace: PathBuf,
+    pub session: SessionConfig,        // 恢复/checkpoint 水位（见 15）
+    pub context: ContextConfig,
+    pub security: SecurityConfig,
+    pub tools: Vec<ToolConfig>,        // 启用哪些工具 + 各自能力覆盖
+    pub llm: LlmConfig,                // 适配器选择 + 默认模型
+    pub sandbox: SandboxConfig,        // 后端选择（见 5.2）
+    pub plugins: Vec<PluginConfig>,    // 插件包 + 能力声明（见 5.3、30）
+    pub update: UpdateConfig,          // 见 11
+    // v0.16 新增：协议面收口配套（见 31.3-⑤/⑥）
+    pub attribution: AttributionConfig, // 见 32
+    pub gate: GateConfig,               // 见 33
+    pub replay: ReplayConfig,           // 见 34、15.3
+    pub intent: IntentConfig,           // 见 14.1
+}
+
+pub struct ContextConfig {
+    pub window_tokens: usize,          // 上下文窗口预算（见 12）
+    pub compaction: CompactionPolicy,  // none | basic | tool_result_prune | image_offload
+    pub spill_dir: PathBuf,            // 溢出通道（见 12）
+}
+
+pub struct SecurityConfig {
+    pub approval: ApprovalPolicy,      // 危险工具默认策略（见 13）
+    pub approval_timeout: Duration,    // 超时默认拒绝
+}
+
+pub struct UpdateConfig {
+    pub channel: UpdateChannel,        // stable | beta | nightly
+    pub manifest_url: Url,             // 签名 manifest（见 11.4）
+    pub auto_check_interval: Duration, // 对应 checking（见 11.6）
+    pub rollback_keep: u32,            // 保留 N-1 版本（见 11.4）
+    pub health_check: HealthCheckSpec, // 观察期指标集（见 11.7）
+}
+
+// === v0.16 新增：SessionConfig 扩展字段（与 15.1/22.1 对齐）===
+pub struct SessionConfig {
+    // ... 原有恢复/checkpoint 水位字段 ...
+    pub checkpoint_timeout: Option<Duration>,   // §22.1 checkpoint_wait 挂起超时；None = 无限等放行
+    pub snapshot_on_turn_end: bool,             // §15.1 每次 turn/end 存快照
+    pub snapshot_every_n_events: u32,           // §15.1 事件密度快照（默认 200）
+    pub snapshot_keep_per_branch: u32,          // §15.3 每分支保留份数（默认 20）
+}
+
+// §32 归因索引
+pub struct AttributionConfig {
+    pub enabled: bool,                          // 关闭时不采集 diff，lookup 直接返回 ATTRIBUTION_MISS
+    pub persist: bool,                          // §15.1 落 SQLite vs 纯内存
+    pub checkpoint_every_n_records: u32,        // 索引检查点密度（默认 500）
+    pub rebuild_on_startup: RebuildPolicy,      // never | from_checkpoint | full
+    pub max_blocks_per_file: u32,               // 单文件块数上限，超出触发合并/裁剪（防内存爆）
+    pub scope_enforced: bool,                   // §27 assert_access 硬校验（默认 true）
+}
+
+// §33 门禁运行器
+pub struct GateConfig {
+    pub levels: HashMap<GateLevel, GateSpec>,   // 每级命令模板 / 超时 / 关联测试入口
+    pub dependency_enforcement: bool,           // §33 是否硬阻塞下游；关闭则仅记录不拦截
+    pub failure_generates_regression: bool,     // §33 回归喂回开关
+    pub l3_upgrade_to_approval: bool,           // L2 失败升级 §13 审批
+    pub timeout: HashMap<GateLevel, Duration>,  // 每级最大时长，超时记 failed
+    pub sandbox_backend: SandboxRef,            // 门禁命令走 §5.2 哪个后端（默认与工具一致）
+    pub approval_policy: ApprovalPolicy,        // 长时/花钱门禁走 §13 审批（覆盖默认）
+}
+
+// §34 分支重放
+pub struct ReplayConfig {
+    pub snapshot_store_backend: SnapshotBackend, // sqlite | file | memory（默认 sqlite）
+    pub deterministic_tool_replay: bool,         // §34 工具输出走历史事实（默认 true）
+    pub promote_requires_role: Vec<Role>,        // §14.2 + 外部产品角色模型：默认 [Owner, Collaborator]
+    pub max_branches_per_session: u32,           // 上限防泄漏（默认 10）
+    pub branch_gc_after: Duration,               // 未提升分支保留时长（默认 7d）
+    pub instruction_source: InstructionSource,   // §34 ReplayRequest.new_instruction 语义：user_message | intent_patch
+}
+
+// §14.1 意图
+pub struct IntentConfig {
+    pub max_versions_per_intent: u32,           // 版本链上限（默认 100）
+    pub auto_sink_constraints_from: Vec<ConstraintSource>, // 哪些来源自动沉淀约束（默认 approval_reject + regression_fail）
+    pub fixed_context_ref_limit: usize,         // §12 context_refs 预算上限（防上下文爆炸，典型风险见 §31 R3）
+    pub version_stale_rejects: bool,            // §24 1008 INTENT_VERSION_STALE 开关
+}
+```
+
+层叠实现：serde 合并（profile 是命名配置组合，patch 是覆盖层）；环境变量与 CLI 覆盖不写回配置文件。`--profile` 选壳，产品自定义 profile = 平台化的接入方式（见 10）。
+
+## 30. 插件 WIT 接口定义（v0.9 细化）
+
+> wasm 插件通过 WIT 声明能力（对应 5.3）：注册工具、订阅事件、读取凭据、发事件、记录日志；宿主按 manifest 声明配资源上限。以下为接口草案，具体 ABI 由 wit-bindgen 生成。
+
+```wit
+// harness-plugin：WIT 接口草案（v0.9）
+package harness:plugin;
+
+interface registry {
+    record tool-schema {
+        name: string,
+        description: string,
+        parameters-json: string,     // JSON Schema 字符串
+        dangerous: bool,
+        needs-sandbox: bool,
+    }
+
+    record event-filter {
+        kinds: list<string>,         // 订阅的事件类型，如 "tools/result"
+        scope: optional<string>,     // 订阅 scope（见 27），默认最小权限
+    }
+
+    resource registration {
+        register-tool: func(schema: tool-schema) -> result<u32, string>;
+        subscribe: func(filter: event-filter) -> result<u32, string>;
+    }
+}
+
+interface plugin-host {
+    resource host {
+        // 宿主能力：默认最小权限，按 manifest 声明放行（见 5.3）
+        read-credential: func(scope: string, key: string) -> result<string, string>;
+        emit-event: func(kind: string, payload-json: string) -> result<_, string>;
+        log: func(level: string, message: string);
+    }
+}
+
+interface plugin {
+    resource plugin {
+        constructor: func(host: borrow<plugin-host>, registration: borrow<registry>);
+        on-event: func(event-json: string);   // 插件实现的钩子
+    }
+}
+```
+
+要点：能力声明进插件 manifest（可用工具、可读凭据 scope、网络策略），注册时校验声明与实现一致；`read-credential` 未声明即拒绝；插件事件走 17.3 的自定义事件（外部 payload + 类型标记，不改核心）。
+
+## 31. 外部消费者案例：ADE 采用本 harness（v0.10；v0.17 重命名 + 边界强化）
+
+> 决策记录（2026-12-24，使用者裁定）：
+> - **底层选型**：ADE（Agent Development Environment）底层运行时采用本 Rust harness，替代 ADE 详细设计假设 A1 的“DSH 插件生态（Node/TS/Cordis）”；
+> - **代码库边界**（v0.17 追加）：harness 与 ADE 各占独立代码库，harness 产品中立、不引入 ADE 依赖；ADE 通过 §35 定义的 `Cargo.toml` + SDK 双通道消费 harness。
+>
+> 本工作区 `docs/` 下的 [ADE设计稿.md](<ADE设计稿.md>) / [ADE详细设计.md](<ADE详细设计.md>) 仅为参考副本，实际开发在 ADE 自己的仓库（非本 harness workspace）。
+
+### 31.1 关系定位
+
+```
+ADE（产品壳：意图/执行/追踪/验证/审批/记忆 六面板 Web GUI）
+        │ 通过 SDK/RPC 订阅事件、下发意图（见 10.1 本地服务层、26 SDK）
+Rust Harness（运行时层：事件溯源 + Agent Loop + 工具/审批/沙箱/上下文）
+```
+
+**ADE = 本 harness 的一个产品 profile（10.3 的"运行时宿主"接入）+ 前端六面板**；前端仍是 Web GUI（复用 `harness-web`），后端运行时换成 harness。
+
+### 31.2 能力映射
+
+| ADE 能力 | 本 harness 对应 | 状态 |
+|---|---|---|
+| TraceEvent 事件溯源轨迹 | §17 事件模型（信封 + seq + 强类型 payload） | 🟡 同构，需补 DAG 字段（31.3-①） |
+| Intent 意图版本化 + Task 任务树 | §14 goal 系统 + §22 Agent Loop + workflow 编排 | 🟡 需扩：意图版本化、任务依赖门禁 |
+| 审批流（分级 + 拒绝理由回写约束） | §13 approval/request→decision；拒绝理由 → 意图约束 | ✅ 直接对应 |
+| 沙箱 + 密钥引用 + 输出脱敏 | §5.2 沙箱 + §13 凭据（ref 引用 + secret-mask） | ✅ 直接对应 |
+| 上下文管理（固定注入区 + LRU 回收） | §12 上下文/token 管理 + spill | ✅ 直接对应 |
+| 门禁 L0–L3 + 回归闭环 | §23 工具流水线 `post_process` 可挂验证钩子 | 🟡 需实现门禁运行器（31.3-③） |
+| 归因索引 (file,line)→event | 事件溯源 + diff 事件；需倒排表 | 🔴 需新增组件（31.3-②） |
+| 分支重放 | §17 seq 机制上扩展 branch 标记 | 🔴 需实现重放引擎（31.3-④） |
+| 记忆回写知识库 | llm-wiki / 知识库插件口 | ✅ 有现成插件生态 |
+| 六面板 Web UI | `harness-web` 之上开发（ADE = 一个 profile 的壳） | 🟡 ADE 前端按 Web GUI 做 |
+| 多租户 / OTA / 审计日志 | §16 / §11 / §18 | ✅ ADE 未设计，harness 白送 |
+
+### 31.3 待补差距清单（落地顺序建议）
+
+① **TraceEvent 加 DAG 语义**：✅ 已完成（v0.11）——§17.1 信封已加 `parent_event_id` + `branch`（对标 ADE 2.3 TraceEvent），`seq` 全局单调 + `parent_event_id` 表达图结构；并行/重试/分支重放均可用。
+② **归因索引组件**：✅ 已完成（v0.12）——新增 §32（`harness-attribution` crate）：`(file, line) → change_id → event_id → task_id → intent_version` 倒排表，§23 `post_process` 采集 diff 增量维护，行号漂移用变更块链（supersedes）缓解。
+③ **门禁运行器 + 依赖裁决**：✅ 已完成（v0.13）——新增 §33（`harness-gate` crate）：L0–L3 门禁挂任务 DAG 边（对齐 ADE 6.2），依赖裁决 + 回归喂回，验证复用同一测试入口（门禁 = CI 微化）。
+④ **分支重放引擎**：✅ 已完成（v0.14）——新增 §34（`harness-replay` crate）：快照 + 分支事件重放（对齐 ADE 4.4），`branch_1` 只读、可"提升"为主分支（对齐 ADE 风险 R6 合并语义）。
+⑤ **协议面收口**：✅ 已完成（v0.15）——§14 新增 Intent / Task / Checkpoint 数据结构；§17.1 信封加 `task_id` + `intent_version`；§17.3 加 6 类事件（`file/change@1 / gate/result@1 / checkpoint/hit@1 / session/branch_promoted@1 / intent/version@1 / task/state@1`）；§22 加 `checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook；§24 加 6 组 RPC 方法（intent / task / attribution / gate / replay / checkpoint）与错误码 1008–1012；§26 SDK 同步扩方法。**ADE 前端至此可经协议完整对接 §32/§33/§34 三个 crate，无需再依赖 Rust 内部 API。**
+⑥ **运行时细节收口**：✅ 已完成（v0.16）——§15 分三节固化 checkpoint 分层（§15.1）· 崩溃恢复顺序（§15.2）· `SnapshotStore` 契约（§15.3）；§32 补归因索引落盘表与恢复路径；§19 加 6 条契约测试（归因跳转 / 门禁裁决 / 分支对照 / 检查点挂起 / 快照一致性 / 索引重建）；§20 加 8 项量化目标（归因 lookup 5 ms · 重建 3 s · 重放 start 2 s · 双轨迹对照 500 ms · checkpoint 挂起 5 ms · 快照写入 200 ms 等）；§29 新增 `AttributionConfig / GateConfig / ReplayConfig / IntentConfig` 四段配置与 `SessionConfig` 扩展字段。**harness 侧至此对 ADE 完全闭合，可进入实现阶段。**
+
+### 31.4 与 ADE 落地路线的对齐
+
+| ADE 阶段 | 内容 | 本 harness 落点 |
+|---|---|---|
+| Phase 0 | 结构化事件流（追踪面板可用） | §17 事件模型 + 31.3-①（DAG 字段 ✅ v0.11） |
+| Phase 1 | 任务级门禁 + 回归闭环（验证面板可用） | 31.3-③（门禁运行器 ✅ v0.13） |
+| Phase 2 | 归因 + 分支重放 | 31.3-②（归因索引 ✅ v0.12）+ ④（重放引擎 ✅ v0.14） |
+| Phase 3 | 审批增强 + 记忆回写 | §13 + 知识库插件口（已具备） |
+
+对照 §7 里程碑：31.3 的 ① 进 M1（事件模型 v0 就含 DAG 字段），②③④ 进 M6/M7（平台化打磨）。**四项差距全部完成，ADE Phase 0–2 的 harness 侧已就绪（v0.14）。**
+
+### 31.5 对 ADE 假设的修订
+
+- A1 修订：目标运行环境从"DSH 插件生态"改为**本 Rust harness**（Node/TS 前端壳仍可保留，通过 26 SDK 连 harness-server）；
+- A3（事件溯源）不变，harness §17 就是该假设的工程化；
+- A5（agent 运行时与框架解耦）不变，harness §5.3 插件 + §3 适配器 seam 天然满足；
+- **A6（v0.17 追加）：harness 与 ADE 分属独立代码库**，ADE 通过 §35 的 `Cargo.toml` + SDK 双通道消费；harness 不允许任何反向 ADE 依赖。
+
+---
+
+## 32. 归因索引组件（v0.12 · v0.17 产品中立化）
+
+> 归因索引提供 `(file, line) → change_id → event_id → task_id → intent_version` 倒排表，支撑“点击 diff → 跳轨迹 → 看意图版本”的归因跳转。维护点在 §23 工具流水线 `post_process`。外部消费者用法见 §31。
+
+```rust
+// harness-attribution：归因索引
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeBlock {
+    pub change_id: ChangeId,                     // 一次文件变更（一个 diff hunk 或一次写操作）
+    pub file: PathBuf,
+    pub old_range: LineRange,                    // 变更前行范围（旧文件视角）
+    pub new_range: LineRange,                    // 变更后行范围（新文件视角）
+    pub event_id: EventId,                      // 产生该变更的轨迹事件（见 17）
+    pub task_id: Option<TaskId>,                // 所属任务（见 14）
+    pub intent_version: Option<IntentVersion>,  // 当时意图版本（见 14.1）
+    pub supersedes: Option<ChangeId>,           // 基于哪个变更块（行号漂移回溯链）
+}
+
+pub struct AttributionIndex {
+    blocks: HashMap<PathBuf, Vec<ChangeBlock>>, // file → 按 new_range.start 排序
+}
+
+impl AttributionIndex {
+    /// §23 post_process 调用：从工具结果 diff 增量登记一个变更块
+    pub fn record_change(&mut self, block: ChangeBlock) -> Result<(), AttributionError>;
+
+    /// 归因跳转：给定当前文件行号，返回产生该行的变更块链（当前 → 原始）
+    pub fn lookup(&self, file: &Path, line: u32) -> Vec<&ChangeBlock>;
+}
+```
+
+要点：
+
+- **索引存变更块而非裸行号**——`ChangeBlock` 带 `old_range`/`new_range`，行号漂移（后续插入/删除使旧行号失效）用 `supersedes` 链回溯：新变更记录"基于哪个块"，`lookup` 沿链把当前行号映射到最初产生它的块（git-blame 式分段映射；产品侧风险例见 §31）。
+- **维护点**：`harness-tools` 流水线 `post_process`——`fs.write`/`edit` 类工具结果带 diff 时调 `record_change`；文件删除 → 移除该 file 的块并标记。
+- **持久化与恢复（v0.16）**：索引落 SQLite 表 `attribution_index(session_id, branch, file, new_range_start, new_range_end, change_id, event_id, task_id, intent_version, supersedes)`，主键 `(session_id, file, new_range_start)`；写路径经 §23 `post_process` → 单 writer 事务；启动按 §15.2 步 3 从 `attribution_checkpoint` 水位重放 `file/change@1` 事件到 `last_flush_seq`；配置见 §29 `AttributionConfig`。多租户查询强制带 `scope` 谓词（§27 `assert_access`）。
+- **与事件模型联动**：`ChangeBlock` 是索引侧对象（非会话事件），`event_id` 指向 §17 的 `tool/result`；`file/change@1` 已确定加入 §17.3（v0.15），变更本身以事件形式落盘可回放，供分支重放与归因索引共用同一事实源。
+- **查询语义**：`lookup` 返回链上所有块，产品侧归因角标可取链尾（原始来源）；倒排表按 `new_range.start` 排序支持二分定位。
+- **契约测试**：归因跳转"点击 diff 行 → 事件 → 意图版本"路径进 19 的契约测试。
+
+---
+
+## 33. 门禁运行器（v0.13 · v0.17 产品中立化）
+
+> 门禁运行器提供 L0–L3 分级验证：挂任务 DAG 边、依赖裁决 + 回归喂回闭环；命令复用 CI 同一测试入口（门禁 = CI 微化）。外部消费者用法见 §31。
+
+```rust
+// harness-gate：门禁运行器
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GateLevel { L0, L1, L2, L3 }   // L0 语法/格式(ms) · L1 单测/类型(s) · L2 集成/lint/安全(min) · L3 人工验收
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationRun {
+    pub id: VerificationId,
+    pub task_id: TaskId,
+    pub trace_event_id: EventId,        // 触发验证的变更事件（见 17）
+    pub level: GateLevel,
+    pub kind: GateKind,                 // syntax | unit | integration | lint | security | manual
+    pub command: CommandSpec,           // 复用 CI 同一测试入口
+    pub status: VerificationStatus,     // pending | running | passed | failed | skipped
+    pub failures: Vec<TestFailure>,     // { test, message }
+    pub regression_of: Option<EventId>, // 回归任务指向原始失败事件
+    pub started_at: Option<Instant>,
+    pub finished_at: Option<Instant>,
+}
+
+pub trait GateRunner: Send + Sync {
+    async fn run(&self, run: &VerificationRun) -> Result<GateOutcome, GateError>;
+}
+
+// 依赖裁决：gate 挂任务 DAG 边（前置不过 L1，下游不允许开始）
+pub struct TaskDependency {
+    pub task_id: TaskId,
+    pub gate: GateLevel,                // 前置任务过此门禁，本任务才允许开始
+}
+```
+
+要点：
+
+- **门禁是前置条件不是事后检查**：`TaskDependency { task_id, gate }` 挂在任务 DAG 边上（§14 workflow 依赖图扩展 `gate` 字段）；依赖裁决器检查前置 `gateResults` 达标才放行下游任务。
+- **回归闭环**：门禁失败 → 生成回归任务（`regression_of` 指向原始失败事件）→ 喂回 agent 修复（§14 编排）→ 重跑关联测试；失败/通过结果都写 `VerificationRun`（可回放，进追踪面板）。
+- **L3 与审批衔接**：L2 失败不硬阻塞但标风险 → 升级 §13 审批由人放行/打回；打回理由回写意图约束（见 14.1）。
+- **复用测试入口**：`CommandSpec` 与 CI 同一命令/脚本，本地跑，门禁 = CI 微化。
+- **事件联动**：统一发 `gate/result@1`（§17.3，v0.15；`verdict` 字段区分 passed / failed / skipped，取代原 `gate.passed / gate.failed` 双事件命名），对应 24 的 `event/subscribe` 订阅域，验证面板实时状态条。
+- **契约测试**：依赖裁决（前置不过门禁下游不启动）、回归喂回闭环进 19。
+
+---
+
+## 34. 分支重放引擎（v0.14 · v0.17 产品中立化）
+
+> 分支重放引擎提供“起点快照 + 分支事件重放”，新分支默认只读、可提升为主分支；确定性靠“工具输出记为事实”。外部消费者典型用法（包括确定性保障、提升后合并语义）见 §31 R1/R6 对照。
+
+```rust
+// harness-replay：分支重放引擎
+pub struct ReplayRequest {
+    pub trace_id: TraceId,
+    pub from_event_id: EventId,       // 分支起点（父节点，见 17.1 parent_event_id）
+    pub new_instruction: Instruction, // 从该点用新指令继续执行
+    pub branch: BranchId,             // 生成 branch_1…
+}
+
+pub struct ReplayEngine {
+    snapshots: SnapshotStore,          // 起点快照（避免全量重放）
+}
+
+impl ReplayEngine {
+    pub async fn replay(&self, req: ReplayRequest) -> Result<ReplayResult, ReplayError>;
+    pub fn promote(&mut self, branch: BranchId) -> Result<(), PromoteError>; // 提升为主分支（对齐 R6）
+}
+
+pub struct ReplayResult {
+    pub branch: BranchId,
+    pub events: Vec<EventId>,          // 新分支事件
+    pub diff: BranchDiff,              // 双轨迹对照：逐事件结果/成本对比
+    pub readonly: bool,                // 分支默认只读，提升后才可写
+}
+```
+
+要点：
+
+- **快照 + 事件重放**（event sourcing 标准做法）：起点快照 → 重放到 `from_event_id` → 用新指令继续执行 → 新事件写入 `branch_1`；分支事件复用 §17.1 的 `branch` 字段。
+- **确定性**（产品侧典型风险参考 §31 R1）：工具输出**记为事实**——重放时网络/时间类工具默认用历史输出，新调用标注「重放假设」；不做真实外部副作用。
+- **提升语义**（产品侧典型风险参考 §31 R6）：`promote` = 新提交——旧分支归档（引用标记 superseded，对齐 git 历史），提升后分支可写；旧轨迹保留可回放。
+- **双轨迹对照**：`BranchDiff` 逐事件对比（哪些步骤结果变了、成本差多少）；追踪面板类 UI 的分支重放视图即读此结构（产品侧用法见 §31）。
+- **联动**：分支起点用 `parent_event_id`（v0.11）；重放产生的 diff 经 §32 归因索引登记（变更块 `branch` 归属）；契约测试进 19。
+
+---
+
+## 35. 代码库边界与依赖关系（v0.17 新增）
+
+> 决策：**harness 独立代码库、独立发布；ADE 及其他产品以外部依赖形式接入**。harness 不引入任何 ADE 相关 crate、类型、常量或字面路径，产品中立是平台化的先决条件（见 §10.2）。
+
+### 35.1 依赖方向
+
+| 方向 | 载体 | 说明 |
+|---|---|---|
+| 产品 → harness（编译期） | `Cargo.toml`：`harness-core = { version = "^0.17", git / crates.io }` | 仅产品侧 Rust 后端使用；非 Rust 前端（如 ADE Web UI）走 SDK 通道，无 Rust 依赖 |
+| 产品 → harness（运行期） | `harness-server` JSON-RPC / WebSocket（见 §24）+ 薄层 SDK（见 §26） | 与所有外部消费者共用同一协议 |
+| harness → 产品 | **禁止** | 编译期与运行期均不允许反向依赖 |
+
+### 35.2 产品中立守则
+
+1. **术语**：§1–§34 正文使用产品中立术语；`Intent / Task / Checkpoint / Attribution / Gate / Replay` 均为 agent 运行时通用抽象，非任何产品私有。
+2. **引用**：具体产品仅在 §31（消费者案例）与本节出现；其他章节引用需替换为“外部消费者”或删除。
+3. **配置**：`harness-cli --profile` 允许产品命名（如 `ade`），profile 内容由消费者提供，harness 不预置产品 profile。
+4. **crate**：§3 工作区不含产品专属 crate；若需 Rust 侧胶水（例如 ADE 后端的 `ade-harness-adapter`），属产品仓库，反向依赖 harness。
+
+### 35.3 版本与兼容契约
+
+- **独立 semver**：harness 所有 crate 同版本发布（当前 0.17），破坏性变更走 §17.4 迁移链。
+- **消费者声明**：产品侧 `Cargo.toml` + SDK 各自声明兼容的 harness 版本区间（对标 DSH `engines.dsh`，见 11.4、26）。
+- **协议 vs 实现**：§24 RPC 方法名不带版本、payload 带 `@n`（见 §24 尾注）；消费者锁定协议版本，不锁定二进制。
+
+### 35.4 交付与集成三层次（对应 §10.1）
+
+| 层次 | 载体 | 产品侧示例 |
+|---|---|---|
+| 嵌入式库 | crates.io / 私有 registry 上的 `harness-*` crate | 产品后端服务（Rust） |
+| 本地服务 | 单静态二进制 `harness-server` + SDK 包（`harness-sdk-py` / `harness-sdk-ts`） | 产品 Web GUI / CLI / 第三方 Python 产品 |
+| 运行时宿主 | Profile（`<product>.toml`）+ wasm 插件包（见 §30） | 产品自定义 profile、插件（如自定义门禁命令、知识库回写） |
+
+### 35.5 禁止形态
+
+- 产品与 harness 同工作区（`workspace = { members = [..., "<product>"] }`）；
+- 产品侧 `#[path = "../harness/..."] mod` 或 `include!` harness 内部文件；
+- harness 源码中出现产品前缀类型、常量、字面量（如 `ade_*`）；
+- harness 默认 profile 内置产品专属配置段。
+
+### 35.6 v0.15/v0.16 已落内容的产品中性迁移指引
+
+| 章节 | v0.17 处理 |
+|---|---|
+| §14.1 / §14.2 / §14.3 / §22.1 | 已剔除“ADE §X.Y …”前缀，改为产品中立定义 + “外部消费者用法见 §31” 的锚点 |
+| §32 / §33 / §34 | 已剔除“差距②/③/④的实现（对齐 ADE X.Y）”描述，同上 |
+| §29 `IntentConfig / GateConfig / ReplayConfig / AttributionConfig` | 保留（harness 通用能力配置），注释内的“对齐 ADE R3”、“ADE §7.1”改为“防上下文爆炸”、“外部产品角色”等中性描述 |
+| §31 | 保留作为消费者案例文档；差距清单 ①–⑥ 视为 harness 对同类需求的能力盘点，不代表 harness 依赖产品 |
+
+### 35.7 实施提示
+
+- harness workspace 只包含 §3 列出的 crates，`Cargo.toml` 不列产品包；
+- 产品仓库 `Cargo.toml` 中 `harness-*` 依赖一律走语义化版本区间（`^x.y`），不用 `path = "../harness"` 开发时局部依赖（CI 不验证）；
+- 双方共用事件/RPC schema 时，产品侧从 SDK 包重新导出，不反向注入 harness；
+- 产品自定义事件类（§17 外部 payload + 类型标记）需预注册命名空间，避免与 harness 内置 kind 冲突。
+
+---
+
+*文档配套：知识库《deepseek-harness-原理与架构.md》为本设计的事实依据；核心结论——Rust 版 harness 用"强类型事件溯源内核 + trait 化能力边界 + wasm 插件"三者组合，是性能/安全/可扩展的最佳平衡；"同核不同壳 + 三层次接入"使其天然可为其他产品提供底层支持，wasm 插件机制让核心与插件都能 OTA 远程升级；v0.5 评审版补齐上下文管理、凭据/审批/认证、多 Agent 编排、会话恢复、多租户隔离五个系统缺口，并固化事件清单、schema 迁移、可观测性、测试策略与性能目标；v0.7–v0.9 细化 Agent Loop 状态机、工具流水线、RPC 协议、更新状态机、SDK 签名、scope 树、工具 schema、配置 schema 与插件 WIT 接口；v0.10 将 ADE 定为首个平台化落地产品（§31），v0.11–v0.14 完成差距①②③④（事件 DAG 字段、归因索引、门禁运行器、分支重放），v0.15 完成差距⑤（协议面收口：Intent/Task/Checkpoint 类型 + 6 类新事件 + 6 组 RPC + SDK 扩方法），v0.16 完成差距⑥（运行时细节收口：§15 checkpoint 分层与 SnapshotStore 契约 · §32 落盘与恢复 · §19 6 条契约测试 · §20 8 项量化目标 · §29 4 段新配置），v0.17 代码库边界收口（§35 独立仓库 + SDK 双通道 + 正文产品中立化），**ADE Phase 0–2 的 harness 侧全部就绪，协议 · 运行时 · 代码库边界三层闭合，可分别启动两侧实现。***

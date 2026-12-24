@@ -1,0 +1,94 @@
+//! Human-readable rendering of turn outcomes.
+
+use std::io::{self, Write};
+
+use harness_core::event::EventPayload;
+use harness_core::loop_engine::TurnOutcome;
+use harness_core::session::SessionLog;
+
+pub fn render_turn(out: &TurnOutcome, log: &SessionLog) {
+    let stdout = io::stdout();
+    let mut w = stdout.lock();
+    let _ = writeln!(&mut w, "session : {}", log.session_id());
+    let _ = writeln!(&mut w, "log     : {}", log.path().display());
+    let _ = writeln!(
+        &mut w,
+        "turn    : {}  status={:?}  steps={}",
+        out.turn_id, out.status, out.steps
+    );
+    for ev in &out.events {
+        let summary = summarize(&ev.payload);
+        let _ = writeln!(&mut w, "  {:>3}  {}", ev.seq, summary);
+    }
+    let _ = writeln!(&mut w, "\nfinal reply:\n{}", out.final_text);
+}
+
+fn summarize(payload: &EventPayload) -> String {
+    match payload {
+        EventPayload::UserMessage(p) => {
+            format!(
+                "user/message@1  {}",
+                truncate(p.content.as_text().unwrap_or(""), 60)
+            )
+        }
+        EventPayload::TurnStart(p) => {
+            format!("turn/start@1    cause={:?} turn={}", p.cause, p.turn_id)
+        }
+        EventPayload::StepStart(p) => {
+            format!("step/start@1    step={} model={}", p.step_id, p.model)
+        }
+        EventPayload::RequestHeader(p) => {
+            format!(
+                "request/header@1 provider={} max_tokens={}",
+                p.provider, p.max_tokens
+            )
+        }
+        EventPayload::RequestContext(p) => {
+            format!(
+                "request/context@1 hash={} messages={} tokens={}",
+                p.context_hash,
+                p.messages.len(),
+                p.tokens
+            )
+        }
+        EventPayload::AssistantMessage(p) => format!(
+            "assistant/message@1 finish={:?} tool_calls={} text={}",
+            p.finish_reason,
+            p.tool_calls.len(),
+            truncate(p.content.as_text().unwrap_or(""), 60)
+        ),
+        EventPayload::AssistantAttempt(p) => format!(
+            "assistant/attempt@1 attempt={} status={:?}",
+            p.attempt_no, p.status
+        ),
+        EventPayload::ToolCall(p) => format!(
+            "tool/call@1       name={} args={}",
+            p.tool_name,
+            truncate(&p.arguments.to_string(), 60)
+        ),
+        EventPayload::ToolResult(p) => format!(
+            "tool/result@1     status={:?} truncated={} bytes={} ms={} out={}",
+            p.status,
+            p.truncated,
+            p.output.as_text().map(|s| s.len()).unwrap_or(0),
+            p.duration_ms,
+            truncate(p.output.as_text().unwrap_or(""), 60)
+        ),
+        EventPayload::StepEnd(p) => format!(
+            "step/end@1        tool_calls={} status={:?}",
+            p.tool_calls, p.status
+        ),
+        EventPayload::TurnEnd(p) => format!("turn/end@1        status={:?}", p.status),
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    let t = s.replace('\n', " ");
+    if t.chars().count() <= n {
+        t
+    } else {
+        let mut head: String = t.chars().take(n - 1).collect();
+        head.push('…');
+        head
+    }
+}

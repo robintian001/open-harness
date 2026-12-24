@@ -1,0 +1,226 @@
+//! `harness-cli` — command-line entrypoint (§7 M1).
+//!
+//! Subcommands:
+//!   chat          start a session, run one turn against the configured LLM
+//!   session list  list every session id under the store directory
+//!   session export print the raw JSONL bytes of one session
+//!   tools list    dump every registered tool schema
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+
+use harness_core::config::{HarnessConfig, LlmProviderKind};
+use harness_core::error::CoreError;
+use harness_core::event::{decode_line, SessionEvent};
+use harness_core::ids::SessionId;
+use harness_core::loop_engine::AgentLoop;
+use harness_core::session::manager::SessionManager;
+use harness_core::session::SessionLog;
+use harness_llm::{build_adapter, MockAdapter};
+use harness_tools::{default_registry, RegistryInvoker};
+
+mod print;
+
+#[derive(Parser)]
+#[command(
+    name = "harness-cli",
+    version,
+    about = "open-harness command-line entrypoint"
+)]
+struct Cli {
+    /// Path to workspace root (defaults to $PWD or HARNESS_WORKSPACE).
+    #[arg(long, global = true)]
+    workspace: Option<PathBuf>,
+    /// Override the session store directory.
+    #[arg(long, global = true)]
+    session_dir: Option<PathBuf>,
+    /// Print raw JSONL events instead of a human summary.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start a new session and run one turn.
+    Chat {
+        /// Force a specific provider (overrides HARNESS_LLM_PROVIDER).
+        #[arg(long, value_enum)]
+        provider: Option<ProviderFlag>,
+        /// Reuse an existing session id instead of creating one.
+        #[arg(long)]
+        resume: Option<String>,
+        /// The user prompt (use `--` to disambiguate leading dashes).
+        #[arg(last = true, required = true)]
+        input: Vec<String>,
+    },
+    /// List sessions.
+    Session {
+        #[command(subcommand)]
+        sub: SessionCmd,
+    },
+    /// Inspect the tool registry.
+    Tools {
+        #[command(subcommand)]
+        sub: ToolsCmd,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum ProviderFlag {
+    Mock,
+    Openai,
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    List,
+    Export { id: String },
+}
+
+#[derive(Subcommand)]
+enum ToolsCmd {
+    List,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let cfg = load_config(&cli);
+
+    let registry = Arc::new(default_registry());
+    let result = run(cli, cfg, registry).await;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn load_config(cli: &Cli) -> HarnessConfig {
+    let mut cfg = HarnessConfig::load();
+    if let Some(w) = &cli.workspace {
+        cfg.workspace = w.clone();
+    }
+    if let Some(d) = &cli.session_dir {
+        cfg.session.dir = d.clone();
+    }
+    cfg
+}
+
+async fn run(
+    cli: Cli,
+    cfg: HarnessConfig,
+    registry: Arc<harness_tools::ToolRegistry>,
+) -> Result<(), CoreError> {
+    match cli.cmd {
+        Cmd::Chat {
+            provider,
+            resume,
+            input,
+        } => {
+            let mut cfg = cfg;
+            if let Some(p) = provider {
+                cfg.llm.provider = match p {
+                    ProviderFlag::Mock => LlmProviderKind::Mock,
+                    ProviderFlag::Openai => LlmProviderKind::OpenAi,
+                };
+            }
+            let sid = match resume {
+                Some(s) => s
+                    .parse::<SessionId>()
+                    .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?,
+                None => SessionId::new(),
+            };
+            let mgr = SessionManager::new(&cfg.session.dir);
+            let log = mgr.open(sid)?;
+            let prompt = input.join(" ");
+
+            // Mock path: use fs_read_scenario so a fresh user still gets a
+            // working turn. Real OpenAI path: build from env.
+            let adapter = match cfg.llm.provider {
+                LlmProviderKind::Mock => Arc::new(MockAdapter::fs_read_scenario(
+                    "README.md",
+                    "(mock reply to CLI)",
+                ))
+                    as Arc<dyn harness_core::llm::LlmAdapter>,
+                LlmProviderKind::OpenAi => {
+                    build_adapter(&cfg.llm).map_err(|e| CoreError::Config(e.to_string()))?
+                }
+            };
+            let invoker = Arc::new(RegistryInvoker::new(registry, cfg.workspace.clone()));
+            let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm);
+            let out = loop_engine
+                .run_turn(&log, &prompt)
+                .await
+                .map_err(|e| CoreError::Config(e.to_string()))?;
+
+            if cli.json {
+                let stdout = std::io::stdout();
+                let mut w = stdout.lock();
+                for ev in &out.events {
+                    emit_json(ev, &mut w);
+                }
+            } else {
+                print::render_turn(&out, &log);
+            }
+        }
+        Cmd::Session { sub } => match sub {
+            SessionCmd::List => {
+                let mgr = SessionManager::new(&cfg.session.dir);
+                for id in mgr.list()? {
+                    println!("{id}");
+                }
+            }
+            SessionCmd::Export { id } => {
+                let sid = id
+                    .parse::<SessionId>()
+                    .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
+                let mgr = SessionManager::new(&cfg.session.dir);
+                let path = mgr.path_for(sid);
+                if !path.exists() {
+                    return Err(CoreError::SessionNotFound(sid.to_string()));
+                }
+                let bytes = std::fs::read(&path)?;
+                // Decode + re-emit so consumers see exactly the intact tail.
+                let mut cursor = std::io::Cursor::new(&bytes);
+                let mut reader = std::io::BufReader::new(&mut cursor);
+                let stdout = std::io::stdout();
+                let mut w = stdout.lock();
+                while let Some(ev) = decode_line(&mut reader).map_err(CoreError::Frame)? {
+                    emit_json(&ev, &mut w);
+                }
+            }
+        },
+        Cmd::Tools { sub } => match sub {
+            ToolsCmd::List => {
+                let schemas = registry.schemas();
+                let v = serde_json::to_value(&schemas).unwrap();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            }
+        },
+    }
+    Ok(())
+}
+
+fn emit_json<W: std::io::Write>(ev: &SessionEvent, w: &mut W) {
+    if let Ok(bytes) = harness_core::encode_line(ev) {
+        // strip the length + crc + trailing newline for a plain JSON line
+        if bytes.len() > 9 {
+            let json = &bytes[8..bytes.len() - 1];
+            let _ = w.write_all(json);
+            let _ = w.write_all(b"\n");
+        }
+    }
+}
+
+// Silence the "unused import" lint when SessionLog is only used in scope of
+// `mgr.open` return type.
+#[allow(dead_code)]
+fn _session_log_marker(_: &SessionLog) {}

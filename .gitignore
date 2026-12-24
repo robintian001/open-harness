@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+/.harness/
+.env
+.env.local
+.idea/
+.vscode/
+*.swp
+.DS_Store
