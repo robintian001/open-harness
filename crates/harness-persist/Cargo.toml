@@ -1,0 +1,27 @@
+[package]
+name          = "harness-persist"
+description   = "Session persistence backends: SQLite (WAL, primary store) + in-memory + JSONL export"
+version       = { workspace = true }
+edition       = { workspace = true }
+rust-version  = { workspace = true }
+license       = { workspace = true }
+authors       = { workspace = true }
+repository    = { workspace = true }
+publish       = { workspace = true }
+
+[dependencies]
+harness-core = { workspace = true }
+sqlx         = { workspace = true }
+tokio        = { workspace = true }
+async-trait  = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+thiserror    = { workspace = true }
+tracing      = { workspace = true }
+chrono       = { workspace = true }
+crc32fast    = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+futures  = { workspace = true }
+proptest = { workspace = true }

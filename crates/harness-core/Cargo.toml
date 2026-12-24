@@ -1,6 +1,6 @@
 [package]
 name          = "harness-core"
-description   = "Agent runtime core: event model, session log, agent loop state machine"
+description   = "Agent runtime core: event model, session store contract, agent loop state machine"
 version       = { workspace = true }
 edition       = { workspace = true }
 rust-version  = { workspace = true }
@@ -11,6 +11,7 @@ publish       = { workspace = true }
 
 [dependencies]
 tokio        = { workspace = true }
+tokio-util   = { workspace = true }
 futures      = { workspace = true }
 async-trait  = { workspace = true }
 serde        = { workspace = true }

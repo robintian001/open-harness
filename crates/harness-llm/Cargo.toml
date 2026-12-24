@@ -1,6 +1,6 @@
 [package]
 name          = "harness-llm"
-description   = "LLM adapters: LlmAdapter trait + OpenAI-compatible backend + In-Memory mock"
+description   = "LLM adapters: OpenAI-compatible backend + In-Memory mock (trait lives in harness-core)"
 version       = { workspace = true }
 edition       = { workspace = true }
 rust-version  = { workspace = true }
@@ -14,19 +14,18 @@ default = ["openai"]
 openai  = ["reqwest", "dep:bytes", "dep:url"]
 
 [dependencies]
-harness-core  = { workspace = true }
-harness-tools = { workspace = true }
-tokio         = { workspace = true }
-futures       = { workspace = true }
-async-trait   = { workspace = true }
-serde         = { workspace = true }
-serde_json    = { workspace = true }
-thiserror     = { workspace = true }
-anyhow        = { workspace = true }
-tracing       = { workspace = true }
-reqwest       = { workspace = true, optional = true }
-bytes         = { version = "1", optional = true }
-url           = { workspace = true, optional = true }
+harness-core = { workspace = true }
+tokio        = { workspace = true }
+futures      = { workspace = true }
+async-trait  = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+thiserror    = { workspace = true }
+anyhow       = { workspace = true }
+tracing      = { workspace = true }
+reqwest      = { workspace = true, optional = true }
+bytes        = { version = "1", optional = true }
+url          = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

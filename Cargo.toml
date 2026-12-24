@@ -4,13 +4,16 @@ members = [
     "crates/harness-core",
     "crates/harness-llm",
     "crates/harness-tools",
+    "crates/harness-persist",
+    "crates/harness-sandbox",
+    "crates/harness-context",
     "crates/harness-cli",
 ]
 
 [workspace.package]
-version      = "0.1.0"
+version      = "0.2.0"
 edition      = "2021"
-rust-version = "1.75"
+rust-version = "1.80"
 license      = "MIT OR Apache-2.0"
 repository   = "https://github.com/open-harness/open-harness"
 authors      = ["open-harness contributors"]
@@ -21,6 +24,15 @@ publish      = false
 tokio       = { version = "1", features = ["full"] }
 futures     = "0.3"
 async-trait = "0.1"
+tokio-util  = { version = "0.7", features = ["rt"] }
+
+# persistence (event log primary store, §5.4 / §15)
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "macros",
+    "chrono",
+] }
 
 # serialization
 serde       = { version = "1", features = ["derive"] }
@@ -44,6 +56,9 @@ clap = { version = "4", features = ["derive"] }
 # HTTP / LLM
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
+# token estimation (§12), optional behind harness-context's `tiktoken` feature
+tiktoken-rs = "0.6"
+
 # ids
 uuid = { version = "1", features = ["v4", "serde"] }
 
@@ -61,9 +76,12 @@ insta    = { version = "1", features = ["json"] }
 proptest = "1"
 
 # workspace-internal
-harness-core  = { path = "crates/harness-core",  version = "0.1.0" }
-harness-llm   = { path = "crates/harness-llm",   version = "0.1.0" }
-harness-tools = { path = "crates/harness-tools", version = "0.1.0" }
+harness-core    = { path = "crates/harness-core",    version = "0.2.0" }
+harness-llm     = { path = "crates/harness-llm",     version = "0.2.0" }
+harness-tools   = { path = "crates/harness-tools",   version = "0.2.0" }
+harness-persist = { path = "crates/harness-persist", version = "0.2.0" }
+harness-sandbox = { path = "crates/harness-sandbox", version = "0.2.0" }
+harness-context = { path = "crates/harness-context", version = "0.2.0" }
 
 
 [profile.release]
