@@ -128,7 +128,7 @@ impl ToolInvoker for RegistryInvoker {
 mod tests {
     use super::*;
     use crate::default_registry;
-    use harness_core::config::ToolConfig;
+    use harness_core::config::{SandboxConfig, ToolConfig};
     use harness_sandbox::LocalSandbox;
     use serde_json::json;
 
@@ -147,11 +147,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_tool_is_offered_to_nobody_and_denied_anyway() {
-        let mut cfg = HarnessConfig::default();
-        cfg.tools = vec![
-            ToolConfig::new("fs.read", false),
-            ToolConfig::new("fs.list", true),
-        ];
+        let cfg = HarnessConfig {
+            tools: vec![
+                ToolConfig::new("fs.read", false),
+                ToolConfig::new("fs.list", true),
+            ],
+            ..HarnessConfig::default()
+        };
         let inv = RegistryInvoker::from_config(
             &cfg,
             Arc::new(crate::registry_for(&cfg)),
@@ -174,10 +176,15 @@ mod tests {
     #[tokio::test]
     async fn a_configured_shell_call_runs_behind_the_backend() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = HarnessConfig::default();
-        cfg.workspace = dir.path().to_path_buf();
-        cfg.tools = vec![ToolConfig::new("bash", true)];
-        cfg.sandbox.timeout_ms = 20_000;
+        let cfg = HarnessConfig {
+            workspace: dir.path().to_path_buf(),
+            tools: vec![ToolConfig::new("bash", true)],
+            sandbox: SandboxConfig {
+                timeout_ms: 20_000,
+                ..SandboxConfig::default()
+            },
+            ..HarnessConfig::default()
+        };
         let inv = RegistryInvoker::from_config(
             &cfg,
             Arc::new(crate::registry_for(&cfg)),
@@ -194,9 +201,11 @@ mod tests {
     #[tokio::test]
     async fn a_shell_call_without_a_backend_reports_the_missing_boundary() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = HarnessConfig::default();
-        cfg.workspace = dir.path().to_path_buf();
-        cfg.tools = vec![ToolConfig::new("bash", true)];
+        let cfg = HarnessConfig {
+            workspace: dir.path().to_path_buf(),
+            tools: vec![ToolConfig::new("bash", true)],
+            ..HarnessConfig::default()
+        };
         let inv = RegistryInvoker::from_config(&cfg, Arc::new(crate::registry_for(&cfg)), None);
         let out = inv.invoke("bash", json!({"command": "touch nope"})).await;
         assert_eq!(out.status, InvokeStatus::Error);

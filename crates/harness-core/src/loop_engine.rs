@@ -4,8 +4,9 @@
 //!   Idle → TurnStarted → StepStarted → Requesting → Streaming
 //!        → Evaluating → ToolExec | StepEnded → TurnEnded → Idle
 //!
-//! Skipped: `deriving`, `compacting`, `approval_wait`, `interrupted`,
-//! `checkpoint_wait` — all land with later milestones (§12, §13, §22.1).
+//! Skipped: `approval_wait`, `checkpoint_wait` — they land with later
+//! milestones (§13, §22.1). `deriving` / `compacting` are realised by the
+//! §12 budget check in [`AgentLoop::fit_history`].
 //!
 //! The loop owns event emission; it does NOT own HTTP / tool execution —
 //! those are abstracted behind `LlmAdapter` (from `crate::llm`) and
@@ -20,16 +21,18 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::{context_hash, estimate_tokens, ChatMessage};
-use crate::config::{LlmConfig, RetryConfig};
+use crate::chat::{context_hash, ChatMessage};
+use crate::config::{ContextConfig, LlmConfig, RetryConfig};
+use crate::context::{Budget, CharRatioEstimator, Compaction, TokenEstimator, UsageTracker};
 use crate::error::ErrorInfo;
 use crate::event::payload::{
-    AssistantAttemptPayload, AssistantMessagePayload, AttemptStatus, Content, EventPayload,
-    FinishReason, StepStatus, ToolCallPayload, ToolCallRef, ToolResultPayload, ToolResultStatus,
-    TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
+    AssistantAttemptPayload, AssistantMessagePayload, AttemptStatus, CompactionApplyPayload,
+    Content, EventPayload, FinishReason, StepStatus, ToolCallPayload, ToolCallRef,
+    ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus,
+    UserMessagePayload,
 };
 use crate::event::SessionEvent;
-use crate::ids::{AgentId, MessageId, StepId, ToolCallId, TurnId};
+use crate::ids::{AgentId, CompactionId, MessageId, StepId, ToolCallId, TurnId};
 use crate::llm::{ChatChunk, ChatRequest, LlmAdapter, LlmError, ToolSpec};
 use crate::session::Session;
 
@@ -166,6 +169,9 @@ pub struct TurnOutcome {
     pub error: Option<ErrorInfo>,
     /// Every event the loop appended, in order — handy for tests.
     pub events: Vec<SessionEvent>,
+    /// Tokens the provider reported for this turn (§12). Zero until an adapter
+    /// emits `ChatChunk::Usage`, since the estimate is a budget signal only.
+    pub usage: UsageTracker,
 }
 
 #[derive(Clone)]
@@ -182,6 +188,15 @@ pub struct AgentLoop {
     pub max_tool_concurrency: usize,
     /// Transient-failure policy for LLM requests and retriable tool calls.
     pub retry: RetryConfig,
+    /// §12 context window limits checked before every request.
+    pub context: ContextConfig,
+    /// Measures the derived history; the numbers written into
+    /// `request/context@1` and `request/header@1` come from here, so a replay
+    /// can reproduce them.
+    pub estimator: Arc<dyn TokenEstimator>,
+    /// What to do when the history no longer fits. `None` never rewrites the
+    /// context (§12).
+    pub compaction: Option<Arc<dyn Compaction>>,
 }
 
 /// Per-turn event collector.
@@ -261,7 +276,29 @@ impl AgentLoop {
             system_prompt: None,
             max_tool_concurrency: crate::config::DEFAULT_TOOL_CONCURRENCY,
             retry: RetryConfig::default(),
+            context: ContextConfig::default(),
+            estimator: Arc::new(CharRatioEstimator::new()),
+            compaction: None,
         }
+    }
+
+    /// Inject the §12 measurement (§29 wiring lives in `harness-context`).
+    pub fn with_estimator(mut self, estimator: Arc<dyn TokenEstimator>) -> Self {
+        self.estimator = estimator;
+        self
+    }
+
+    /// Enable budget enforcement with these limits.
+    pub fn with_context(mut self, cfg: &ContextConfig) -> Self {
+        self.context = cfg.clone();
+        self
+    }
+
+    /// Allow the loop to fold an over-budget history (§12). Without an estimator
+    /// override the char-ratio default measures the budget against.
+    pub fn with_compaction(mut self, compaction: Arc<dyn Compaction>) -> Self {
+        self.compaction = Some(compaction);
+        self
     }
 
     pub fn with_retry(mut self, retry: RetryConfig) -> Self {
@@ -383,6 +420,10 @@ impl AgentLoop {
         let mut final_text = String::new();
         let mut status = TurnStatus::Completed;
         let mut err_info: Option<ErrorInfo> = None;
+        let mut usage = UsageTracker::new();
+        // One fold per turn: a basic compaction frees most of the window, and
+        // re-compacting inside the same turn would only churn the log (§12).
+        let mut compacted = false;
 
         loop {
             step_count += 1;
@@ -394,6 +435,12 @@ impl AgentLoop {
                     false,
                 ));
                 break;
+            }
+
+            if !compacted {
+                let (fitted, applied) = self.fit_history(session, &mut rec, history).await?;
+                history = fitted;
+                compacted |= applied;
             }
 
             let step_id = StepId::new();
@@ -408,6 +455,7 @@ impl AgentLoop {
 
             // 3. request/context@1 (context_hash = stable hash of history len + last seq)
             let ctx_hash = context_hash(&history);
+            let tokens = self.estimator.estimate_messages(&history);
             let ctx_msg_ids: Vec<MessageId> = (0..history.len())
                 .map(|i| MessageId::from_uuid(uuid::Uuid::from_u128(i as u128)))
                 .collect();
@@ -416,7 +464,7 @@ impl AgentLoop {
                     step_id,
                     context_hash: ctx_hash,
                     messages: ctx_msg_ids,
-                    tokens: estimate_tokens(&history),
+                    tokens,
                 },
             ))
             .await?;
@@ -426,7 +474,7 @@ impl AgentLoop {
                     model: self.model.clone(),
                     provider: self.llm.name().to_string(),
                     max_tokens: self.max_tokens,
-                    budget_before: estimate_tokens(&history),
+                    budget_before: tokens,
                 },
             ))
             .await?;
@@ -440,31 +488,33 @@ impl AgentLoop {
             let mut req = ChatRequest::new(self.model.clone(), messages, tools);
             req.max_tokens = self.max_tokens;
 
-            let (text, tool_refs, finish) =
-                match self.run_step(&req, step_id, &mut rec, cancel).await? {
-                    StepOutcome::Answer {
-                        text,
-                        tool_calls,
-                        finish,
-                    } => (text, tool_calls, finish),
-                    StepOutcome::Cancelled => {
-                        status = TurnStatus::Interrupted;
-                        err_info = Some(ErrorInfo::new(
-                            crate::error::codes::TURN_CANCELLED,
-                            "turn cancelled by the caller",
-                            true,
-                        ));
-                        rec.emit(step_end(step_id, 0, StepStatus::Cancelled))
-                            .await?;
-                        break;
-                    }
-                    StepOutcome::Failed { error } => {
-                        status = TurnStatus::Error;
-                        err_info = Some(error);
-                        rec.emit(step_end(step_id, 0, StepStatus::Error)).await?;
-                        break;
-                    }
-                };
+            let (text, tool_refs, finish) = match self
+                .run_step(&req, step_id, &mut rec, cancel, &mut usage)
+                .await?
+            {
+                StepOutcome::Answer {
+                    text,
+                    tool_calls,
+                    finish,
+                } => (text, tool_calls, finish),
+                StepOutcome::Cancelled => {
+                    status = TurnStatus::Interrupted;
+                    err_info = Some(ErrorInfo::new(
+                        crate::error::codes::TURN_CANCELLED,
+                        "turn cancelled by the caller",
+                        true,
+                    ));
+                    rec.emit(step_end(step_id, 0, StepStatus::Cancelled))
+                        .await?;
+                    break;
+                }
+                StepOutcome::Failed { error } => {
+                    status = TurnStatus::Error;
+                    err_info = Some(error);
+                    rec.emit(step_end(step_id, 0, StepStatus::Error)).await?;
+                    break;
+                }
+            };
 
             // 5. append assistant/message@1
             rec.emit(EventPayload::AssistantMessage(AssistantMessagePayload {
@@ -622,7 +672,15 @@ impl AgentLoop {
             // History is re-derived from the event log rather than accumulated
             // by hand: the log is the single source of truth (§5.1), so the
             // next request always matches what a replay would produce.
-            history = session.derive_history().await?;
+            if !compacted {
+                let (fitted, applied) = self
+                    .fit_history(session, &mut rec, session.derive_history().await?)
+                    .await?;
+                history = fitted;
+                compacted |= applied;
+            } else {
+                history = session.derive_history().await?;
+            }
 
             rec.emit(step_end(
                 step_id,
@@ -640,6 +698,11 @@ impl AgentLoop {
         }))
         .await?;
 
+        // Usage is storage bookkeeping, not an event: the counters live beside
+        // the session meta so `session list` and budget decisions can read them
+        // without replaying the log (§12).
+        session.record_usage(&usage).await?;
+
         Ok(TurnOutcome {
             turn_id,
             steps: step_count,
@@ -647,7 +710,56 @@ impl AgentLoop {
             status,
             error: err_info,
             events: rec.into_events(),
+            usage,
         })
+    }
+
+    /// §12 derive → compact → derive: measure the history against the window and,
+    /// when it no longer fits, record one fold and re-derive.
+    ///
+    /// The fold is written to the log as `compaction/apply@1` and the history is
+    /// then re-derived, so what the loop sends is exactly what a later replay
+    /// rebuilds — a patched-in-place view would drift from the log (§5.1).
+    /// Returns the history to use and whether an event was written.
+    async fn fit_history(
+        &self,
+        session: &Session,
+        rec: &mut TurnRecorder<'_>,
+        history: Vec<ChatMessage>,
+    ) -> Result<(Vec<ChatMessage>, bool), LoopError> {
+        let Some(compaction) = self.compaction.as_deref() else {
+            return Ok((history, false));
+        };
+        let tokens = self.estimator.estimate_messages(&history);
+        if !Budget::new(&self.context, tokens).over() {
+            return Ok((history, false));
+        }
+        // The range a compactor picks is expressed in message positions, so the
+        // seqs behind them have to come from a cold replay.
+        let (numbered, seqs) = session.derive_history_provenance().await?;
+        let used = self.estimator.estimate_messages(&numbered);
+        let Some(plan) = compaction.maybe_apply(&numbered, &Budget::new(&self.context, used))
+        else {
+            return Ok((history, false));
+        };
+        let (from, to) = seq_range(&seqs, plan.range);
+        rec.emit(EventPayload::CompactionApply(CompactionApplyPayload {
+            // Derived from the folded range rather than random, so the same fold
+            // always carries the same id (§19 replay stability).
+            compaction_id: CompactionId::new(format!("cmp_{from}_{to}")),
+            strategy: compaction.strategy(),
+            range: (from, to),
+            summary_ref: plan.summary_ref.clone(),
+            saved_tokens: plan.saved_tokens,
+        }))
+        .await?;
+        tracing::info!(
+            tokens_before = used,
+            saved_tokens = plan.saved_tokens,
+            range = ?(from, to),
+            "compacted the derived history (§12)"
+        );
+        Ok((session.derive_history().await?, true))
     }
 
     fn build_messages(&self, history: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -672,12 +784,13 @@ impl AgentLoop {
         step_id: StepId,
         rec: &mut TurnRecorder<'_>,
         cancel: &CancellationToken,
+        usage: &mut UsageTracker,
     ) -> Result<StepOutcome, LoopError> {
         let max_attempts = self.retry.max_attempts().max(1);
         let mut attempt_no: u32 = 0;
         loop {
             attempt_no += 1;
-            match self.try_attempt(req, step_id, rec, cancel).await {
+            match self.try_attempt(req, step_id, rec, cancel, usage).await {
                 AttemptOutcome::Ok {
                     text,
                     tool_calls,
@@ -730,6 +843,7 @@ impl AgentLoop {
         step_id: StepId,
         rec: &mut TurnRecorder<'_>,
         cancel: &CancellationToken,
+        usage: &mut UsageTracker,
     ) -> AttemptOutcome {
         if cancel.is_cancelled() {
             return AttemptOutcome::Cancelled {
@@ -790,9 +904,15 @@ impl AgentLoop {
                         .await;
                     }
                     Some(Ok(ChatChunk::ToolCallEnd { .. })) => {}
-                    // Real usage accounting is wired up with the token budget
-                    // (§12, PR-10); the estimator covers it until then.
-                    Some(Ok(ChatChunk::Usage { .. })) => {}
+                    // Providers that report usage win over the estimate: these
+                    // are the real billed tokens and go straight into the
+                    // session counters (§12).
+                    Some(Ok(ChatChunk::Usage {
+                        input_tokens,
+                        output_tokens,
+                    })) => {
+                        usage.add(input_tokens as u64, output_tokens as u64);
+                    }
                     Some(Ok(ChatChunk::Done)) => {
                         finish = Some(if calls.is_empty() {
                             FinishReason::Stop
@@ -900,6 +1020,19 @@ fn parse_args_loose(raw: &str) -> JsonValue {
         return JsonValue::Object(JsonMap::new());
     }
     serde_json::from_str(raw).unwrap_or_else(|_| JsonValue::String(raw.to_string()))
+}
+
+/// Translate a compactor's inclusive message-index range into the event seqs
+/// §17.3 records, clamped to what the replay actually produced.
+fn seq_range(seqs: &[u64], range: (u64, u64)) -> (u64, u64) {
+    if seqs.is_empty() {
+        return (range.0, range.1);
+    }
+    let last = seqs.len() - 1;
+    let pick = |i: u64| seqs[(i as usize).min(last)];
+    let from = pick(range.0);
+    let to = pick(range.1);
+    (from.min(to), from.max(to))
 }
 
 /// The `tool/result@1` an invocation outcome contributes to the log.

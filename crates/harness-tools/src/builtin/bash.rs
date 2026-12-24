@@ -188,10 +188,12 @@ mod tests {
     use std::sync::Arc;
 
     fn ctx_with<'a>(root: &'a Path, sandbox: &'a Arc<dyn Sandbox>) -> ToolContext<'a> {
-        let mut spec = SandboxSpec::default();
-        spec.cwd = root.to_path_buf();
-        spec.writable_paths = vec![root.to_path_buf()];
-        spec.timeout = Duration::from_secs(20);
+        let spec = SandboxSpec {
+            cwd: root.to_path_buf(),
+            writable_paths: vec![root.to_path_buf()],
+            timeout: Duration::from_secs(20),
+            ..SandboxSpec::default()
+        };
         ToolContext {
             workspace_root: root,
             scratch_dir: None,
@@ -300,10 +302,12 @@ mod tests {
             cwd: None,
             timeout_ms: Some(60_000),
         };
-        let mut spec = SandboxSpec::default();
-        spec.cwd = dir.path().to_path_buf();
-        spec.writable_paths = vec![dir.path().to_path_buf()];
-        spec.timeout = Duration::from_secs(5);
+        let spec = SandboxSpec {
+            cwd: dir.path().to_path_buf(),
+            writable_paths: vec![dir.path().to_path_buf()],
+            timeout: Duration::from_secs(5),
+            ..SandboxSpec::default()
+        };
         let ctx = ToolContext {
             workspace_root: dir.path(),
             scratch_dir: None,

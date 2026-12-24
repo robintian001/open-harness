@@ -775,6 +775,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "harness-context",
  "harness-core",
  "harness-llm",
  "harness-persist",
@@ -793,6 +794,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "harness-core",
+ "harness-llm",
  "serde",
  "serde_json",
  "tempfile",
@@ -800,6 +802,7 @@ dependencies = [
  "tiktoken-rs",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

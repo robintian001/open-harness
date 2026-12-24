@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+use harness_context::ContextWiring;
 use harness_core::config::{HarnessConfig, LlmProviderKind, StorageBackend};
 use harness_core::error::{CoreError, Result};
 use harness_core::event::decode_line;
@@ -154,7 +155,8 @@ fn load_config(cli: &Cli) -> HarnessConfig {
         cfg.workspace = w.clone();
     }
     if let Some(d) = &cli.session_dir {
-        cfg.session.set_dir(d.clone());
+        // The spill store lives beside the log, so one flag moves both (§12).
+        cfg.set_store_dir(d.clone());
     }
     cfg
 }
@@ -183,7 +185,11 @@ async fn run(
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?,
                 None => SessionId::new(),
             };
-            let mgr = SessionManager::new(build_store(&cfg).await?);
+            // §12: one wiring object feeds the loop (estimator, budget, policy)
+            // and the manager (spill resolver) so both read the same directory.
+            let wiring = Arc::new(ContextWiring::for_config(&cfg));
+            let mgr = SessionManager::new(build_store(&cfg).await?)
+                .with_compaction_resolver(wiring.resolver());
             // §15.2: a turn that was in flight when the last run died is closed
             // as interrupted rather than replayed as if it had finished.
             let report = mgr.recover().await?;
@@ -220,7 +226,8 @@ async fn run(
                 registry.clone(),
                 Some(sandbox),
             ));
-            let loop_engine = AgentLoop::new(adapter, invoker, &cfg.llm)
+            let loop_engine = wiring
+                .apply_to(AgentLoop::new(adapter, invoker, &cfg.llm))
                 .with_tool_concurrency(cfg.max_tool_concurrency())
                 .with_retry(cfg.retry.clone());
             if cli.no_stream {
@@ -279,11 +286,13 @@ async fn run(
                 let mgr = SessionManager::new(build_store(&cfg).await?);
                 for meta in mgr.list().await? {
                     println!(
-                        "{}  status={}  seq={}  created={}",
+                        "{}  status={}  seq={}  created={}  tokens={}/{}",
                         meta.session_id,
                         meta.status.as_str(),
                         meta.last_flush_seq,
-                        meta.created_at
+                        meta.created_at,
+                        meta.input_tokens,
+                        meta.output_tokens
                     );
                 }
             }
@@ -343,8 +352,8 @@ async fn run(
                 let capability = harness_tools::Capability::from_configs(&cfg.tools);
                 println!("sandbox backend: {}", sandbox.name());
                 println!(
-                    "{:<10} {:<8} {:<10} {:<8} {:<8} {}",
-                    "NAME", "ENABLED", "DANGEROUS", "SANDBOX", "NETWORK", "DESCRIPTION"
+                    "{:<10} {:<8} {:<10} {:<8} {:<8} DESCRIPTION",
+                    "NAME", "ENABLED", "DANGEROUS", "SANDBOX", "NETWORK"
                 );
                 for s in &schemas {
                     println!(

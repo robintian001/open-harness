@@ -122,7 +122,7 @@ impl Projection {
     /// Build a projection from an already-derived history, computing the
     /// derived columns so callers cannot store a self-inconsistent row.
     pub fn of(up_to_seq: u64, messages: Vec<ChatMessage>) -> Self {
-        let token_count = crate::chat::estimate_tokens(&messages);
+        let token_count = crate::context::estimate_history_tokens(&messages);
         let context_hash = crate::chat::context_hash(&messages);
         Self {
             up_to_seq,

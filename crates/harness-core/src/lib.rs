@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod config;
+pub mod context;
 pub mod error;
 pub mod event;
 pub mod ids;
@@ -13,7 +14,14 @@ pub mod persist;
 pub mod session;
 
 pub use chat::{ChatMessage, Role};
-pub use config::{HarnessConfig, LlmConfig, LlmProviderKind, SessionConfig, ToolConfig};
+pub use config::{
+    CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig, LlmProviderKind, SessionConfig,
+    ToolConfig,
+};
+pub use context::{
+    estimate_history_tokens, Budget, CharRatioEstimator, Compaction, CompactionPlan,
+    TokenEstimator, UsageTracker,
+};
 pub use error::{codes, CoreError, ErrorInfo, FrameError, Result};
 pub use event::{
     decode_line, encode_line, Content, EventBuilder, EventPayload, SessionEvent, MAX_FRAME_LEN,
@@ -26,7 +34,9 @@ pub use persist::{
     InMemoryPersistence, Projection, RecoveryReport, SessionMeta, SessionPersistence, SessionStatus,
 };
 pub use session::manager::SessionManager;
-pub use session::{events_to_history, Session, TurnGuard};
+pub use session::{
+    events_to_history, events_to_history_provenance, CompactionResolver, Session, TurnGuard,
+};
 
 /// M1 name for the session handle, kept so early consumers compile while they
 /// migrate to the async API.

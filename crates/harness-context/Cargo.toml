@@ -23,6 +23,8 @@ thiserror    = { workspace = true }
 tracing      = { workspace = true }
 tokio        = { workspace = true }
 tiktoken-rs  = { workspace = true, optional = true }
+uuid         = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+tempfile     = { workspace = true }
+harness-llm  = { workspace = true }

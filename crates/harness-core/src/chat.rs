@@ -75,23 +75,6 @@ impl ChatMessage {
     }
 }
 
-/// Rough token count used until `harness-context` injects a real estimator
-/// (§12). Four characters per token is the usual English heuristic; the loop
-/// only compares this number against a budget, so consistency matters more
-/// than accuracy.
-pub fn estimate_tokens(history: &[ChatMessage]) -> u32 {
-    let mut chars = 0usize;
-    for m in history {
-        if let Some(text) = m.content.as_text() {
-            chars += text.len();
-        }
-        for tc in &m.tool_calls {
-            chars += tc.name.len() + tc.arguments.to_string().len();
-        }
-    }
-    (chars / 4).max(1) as u32
-}
-
 /// Stable fingerprint of a derived history. Recorded in `request/context@1`
 /// and in the projection cache so a replay can prove it reconstructed the
 /// same context (§15.2 step 2).
@@ -119,6 +102,7 @@ pub fn context_hash(history: &[ChatMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{CharRatioEstimator, TokenEstimator};
     use serde_json::json;
 
     #[test]
@@ -128,7 +112,7 @@ mod tests {
         let c = vec![ChatMessage::user("two")];
         assert_eq!(context_hash(&a), context_hash(&b));
         assert_ne!(context_hash(&a), context_hash(&c));
-        assert!(estimate_tokens(&a) >= 1);
+        assert!(CharRatioEstimator::new().estimate_messages(&a) >= 1);
     }
 
     #[test]

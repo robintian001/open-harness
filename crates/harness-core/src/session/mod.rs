@@ -25,7 +25,8 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::{context_hash, estimate_tokens, ChatMessage};
+use crate::chat::{context_hash, ChatMessage};
+use crate::context::{estimate_history_tokens, UsageTracker};
 use crate::error::{CoreError, Result};
 use crate::event::payload::{
     AssistantMessagePayload, CompactionApplyPayload, EventPayload, ToolResultPayload,
@@ -257,12 +258,33 @@ impl Session {
     /// Full replay from seq 0, refreshing the cache. Also the recovery entry
     /// point after a projection has been invalidated (§15.2 step 2).
     pub async fn rebuild_projection(&self) -> Result<Vec<ChatMessage>> {
+        Ok(self.derive_history_provenance().await?.0)
+    }
+
+    /// The derived history plus the seq of the event that produced each message.
+    ///
+    /// §17.3 records a compaction as an event-seq range while a compactor works
+    /// on message positions, so the loop needs this mapping to write the event.
+    /// Always a cold replay — provenance is not something a cached fold keeps.
+    pub async fn derive_history_provenance(&self) -> Result<(Vec<ChatMessage>, Vec<u64>)> {
         let events = self.store.read(self.id, 0, None).await?;
-        let history = self.replay(&events);
+        let (history, seqs) = events_to_history_provenance(&events, self.compaction.as_deref());
         let latest = events.last().map(|e| e.seq).unwrap_or(0);
         let projection = Projection::of(latest, history.clone());
         self.store.save_projection(self.id, &projection).await?;
-        Ok(history)
+        Ok((history, seqs))
+    }
+
+    /// Add this turn's tokens to the session's cumulative counters (§12). The
+    /// numbers land in `session_meta`, not in the event stream: usage is storage
+    /// bookkeeping, and a replay recomputes it from the request events.
+    pub async fn record_usage(&self, usage: &UsageTracker) -> Result<()> {
+        if usage.total() == 0 {
+            return Ok(());
+        }
+        self.store
+            .record_usage(self.id, usage.input_tokens, usage.output_tokens)
+            .await
     }
 
     /// Replay an event stream exactly as a cold reader would (§19 snapshot
@@ -370,6 +392,18 @@ pub fn events_to_history_with(
     events: &[SessionEvent],
     resolver: Option<&dyn CompactionResolver>,
 ) -> Vec<ChatMessage> {
+    events_to_history_provenance(events, resolver).0
+}
+
+/// Same fold, but also reporting which event produced each message.
+///
+/// A compactor works on message positions while §17.3 `compaction/apply@1`
+/// records an event-seq range, so writing the event needs this mapping (§12).
+/// The summary a compaction inserts is attributed to the applying event.
+pub fn events_to_history_provenance(
+    events: &[SessionEvent],
+    resolver: Option<&dyn CompactionResolver>,
+) -> (Vec<ChatMessage>, Vec<u64>) {
     let mut history: Vec<ChatMessage> = Vec::new();
     let mut origin: Vec<u64> = Vec::new();
     for ev in events {
@@ -385,7 +419,7 @@ pub fn events_to_history_with(
             }
         }
     }
-    history
+    (history, origin)
 }
 
 fn apply_compaction(
@@ -443,7 +477,7 @@ fn apply_compaction(
 /// Token count of a derived history, matching what `request/context@1`
 /// records so a cached projection and a fresh replay agree (§12).
 pub fn history_tokens(history: &[ChatMessage]) -> u32 {
-    estimate_tokens(history)
+    estimate_history_tokens(history)
 }
 
 /// Fingerprint of a derived history (§15.2 step 2 watermark check).

@@ -234,6 +234,63 @@ impl Default for SandboxConfig {
     }
 }
 
+/// What the loop may do when the derived history outgrows the budget (§12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionPolicy {
+    /// Leave the history alone; an over-budget request is simply sent (and
+    /// rejected upstream). Wanted for consumers that compact themselves.
+    Off,
+    /// Deterministic fold of the oldest messages into one summary message,
+    /// recorded as `compaction/apply@1` (§17.3).
+    #[default]
+    Basic,
+}
+
+impl CompactionPolicy {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "basic" => Some(Self::Basic),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Basic => "basic",
+        }
+    }
+}
+
+/// Context window accounting and compaction limits (§12, §29).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct ContextConfig {
+    /// Total window the model offers.
+    pub window_tokens: usize,
+    /// Kept back for the answer, so compaction triggers before the hard limit.
+    pub reserve_output_tokens: usize,
+    pub compaction: CompactionPolicy,
+    /// Summary bodies are written here and referenced by id from the log, so a
+    /// compaction never bloats the event it records (§12).
+    pub spill_dir: PathBuf,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            // Generous on purpose: a normal mock session must never compact, so
+            // the golden event sequence stays stable (§19).
+            window_tokens: 128_000,
+            reserve_output_tokens: 4_096,
+            compaction: CompactionPolicy::default(),
+            spill_dir: PathBuf::from(".harness/spill"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct HarnessConfig {
@@ -244,14 +301,20 @@ pub struct HarnessConfig {
     pub tools: Vec<ToolConfig>,
     pub retry: RetryConfig,
     pub sandbox: SandboxConfig,
+    pub context: ContextConfig,
 }
 
 impl Default for HarnessConfig {
     fn default() -> Self {
+        let session = SessionConfig::with_default_dir();
+        let context = ContextConfig {
+            spill_dir: session.dir.join("spill"),
+            ..ContextConfig::default()
+        };
         Self {
             profile: "default".into(),
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            session: SessionConfig::with_default_dir(),
+            session,
             llm: LlmConfig::default(),
             tools: vec![
                 ToolConfig {
@@ -279,6 +342,7 @@ impl Default for HarnessConfig {
             ],
             retry: RetryConfig::default(),
             sandbox: SandboxConfig::default(),
+            context,
         }
     }
 }
@@ -348,7 +412,30 @@ impl HarnessConfig {
                 _ => tracing::warn!(value = v, "ignoring invalid HARNESS_TOOL_CONCURRENCY"),
             }
         }
+        if let Ok(v) = std::env::var("HARNESS_WINDOW_TOKENS") {
+            match v.trim().parse::<usize>() {
+                Ok(n) if n > 0 => cfg.context.window_tokens = n,
+                _ => tracing::warn!(value = v, "ignoring invalid HARNESS_WINDOW_TOKENS"),
+            }
+        }
+        if let Ok(v) = std::env::var("HARNESS_COMPACTION") {
+            match CompactionPolicy::parse(&v) {
+                Some(p) => cfg.context.compaction = p,
+                None => tracing::warn!(value = v, "ignoring unknown HARNESS_COMPACTION"),
+            }
+        }
+        if let Ok(v) = std::env::var("HARNESS_SPILL_DIR") {
+            cfg.context.spill_dir = PathBuf::from(v);
+        }
         cfg
+    }
+
+    /// Relocate every durable store — session database and context spill — under
+    /// one directory, so a caller pointing at a scratch dir leaves nothing behind
+    /// (§29).
+    pub fn set_store_dir(&mut self, dir: PathBuf) {
+        self.session.set_dir(dir.clone());
+        self.context.spill_dir = dir.join("spill");
     }
 
     /// Parallelism the loop's tool semaphore should allow: the widest
@@ -380,6 +467,33 @@ mod tests {
         assert_eq!(cfg.llm.provider, LlmProviderKind::Mock);
         assert_eq!(cfg.session.dir, PathBuf::from(".harness/sessions"));
         assert!(cfg.tools.iter().any(|t| t.name == "fs.read" && t.enabled));
+    }
+
+    /// §12 + §19: the default window is deliberately wide, so an ordinary
+    /// session never compacts and the golden event sequence stays stable.
+    #[test]
+    fn the_context_budget_is_wide_by_default_and_compacts_basic() {
+        let cfg = HarnessConfig::default();
+        assert_eq!(cfg.context.window_tokens, 128_000);
+        assert_eq!(cfg.context.compaction, CompactionPolicy::Basic);
+        assert!(cfg.context.reserve_output_tokens < cfg.context.window_tokens);
+        assert_eq!(
+            cfg.context.spill_dir,
+            PathBuf::from(".harness/sessions/spill")
+        );
+        assert_eq!(CompactionPolicy::parse("off"), Some(CompactionPolicy::Off));
+        assert_eq!(CompactionPolicy::parse("aggressive"), None);
+    }
+
+    #[test]
+    fn one_store_directory_covers_the_session_and_the_spill() {
+        let mut cfg = HarnessConfig::default();
+        cfg.set_store_dir(PathBuf::from("/tmp/scratch"));
+        assert_eq!(
+            cfg.session.db_path,
+            PathBuf::from("/tmp/scratch/sessions.db")
+        );
+        assert_eq!(cfg.context.spill_dir, PathBuf::from("/tmp/scratch/spill"));
     }
 
     #[test]

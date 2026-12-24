@@ -37,6 +37,7 @@ pub fn render_stream_tail(out: &TurnOutcome, session: &Session) {
         "turn    : {}  status={:?}  steps={}",
         out.turn_id, out.status, out.steps
     );
+    render_usage(&mut w, out);
     if let Some(err) = &out.error {
         let _ = writeln!(w, "error   : {err:?}");
     }
@@ -52,11 +53,35 @@ pub fn render_turn(out: &TurnOutcome, session: &Session) {
         "turn    : {}  status={:?}  steps={}",
         out.turn_id, out.status, out.steps
     );
+    render_usage(&mut w, out);
     for ev in &out.events {
         let summary = summarize(&ev.payload);
         let _ = writeln!(&mut w, "  {:>3}  {}", ev.seq, summary);
     }
     let _ = writeln!(&mut w, "\nfinal reply:\n{}", out.final_text);
+}
+
+/// §12 metering: what the provider reported, plus the folds this turn wrote.
+/// An all-zero line means the provider stayed silent and the estimate in
+/// `request/context@1` is the only figure on offer.
+fn render_usage(w: &mut impl Write, out: &TurnOutcome) {
+    let folds = out
+        .events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::CompactionApply(_)))
+        .count();
+    let _ = writeln!(
+        w,
+        "usage   : in={} out={} total={}{}",
+        out.usage.input_tokens,
+        out.usage.output_tokens,
+        out.usage.total(),
+        if folds > 0 {
+            format!("  compactions={folds}")
+        } else {
+            String::new()
+        }
+    );
 }
 
 fn summarize(payload: &EventPayload) -> String {
