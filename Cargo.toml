@@ -9,6 +9,7 @@ members = [
     "crates/harness-context",
     "crates/harness-security",
     "crates/harness-server",
+    "crates/harness-mcp",
     "crates/harness-plugin",
     "crates/harness-orchestration",
     "crates/harness-cli",
@@ -110,6 +111,8 @@ harness-persist = { path = "crates/harness-persist", version = "0.4.0" }
 harness-sandbox = { path = "crates/harness-sandbox", version = "0.4.0" }
 harness-context = { path = "crates/harness-context", version = "0.4.0" }
 harness-security = { path = "crates/harness-security", version = "0.4.0" }
+# M3 L2 channel; M5's MCP facade builds on it to reuse the runtime + auth codec.
+harness-server = { path = "crates/harness-server", version = "0.4.0" }
 # M4: the plugin host and multi-agent orchestration are consumed by harness-cli
 # (§7 PR-7). wasmtime stays behind harness-plugin's `wasm` feature, off by default.
 harness-plugin = { path = "crates/harness-plugin", version = "0.4.0" }

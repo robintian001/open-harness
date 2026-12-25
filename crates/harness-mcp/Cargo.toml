@@ -1,0 +1,43 @@
+[package]
+name          = "harness-mcp"
+description   = "Model Context Protocol server: JSON-RPC over HTTP + SSE, reusing the harness runtime (§24.3, M5)"
+version       = { workspace = true }
+edition       = { workspace = true }
+rust-version  = { workspace = true }
+license       = { workspace = true }
+authors       = { workspace = true }
+repository    = { workspace = true }
+publish       = { workspace = true }
+
+[[bin]]
+name = "harness-mcp"
+path = "src/main.rs"
+
+[dependencies]
+tokio       = { workspace = true }
+futures     = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap        = { workspace = true }
+uuid        = { workspace = true }
+
+# HTTP + SSE transport. axum's default features already carry `http-body` and
+# the SSE-friendly response path; no `ws` needed on this side.
+axum = { workspace = true }
+
+harness-core   = { workspace = true }
+harness-tools  = { workspace = true }
+# The MCP server is a thin protocol facade over the L2 runtime: it reuses the
+# assembled ServerState (invoker / registry / bus), the JWT auth codec and the
+# JSON-RPC frame helpers rather than duplicating them (§24, M5).
+harness-server = { workspace = true }
+
+[dev-dependencies]
+harness-llm     = { workspace = true }
+harness-persist = { workspace = true }
+tempfile        = { workspace = true }
+# The integration tests drive the real HTTP/SSE surface, so they need a client.
+reqwest         = { workspace = true }
