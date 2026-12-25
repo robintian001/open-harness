@@ -2,21 +2,28 @@
 
 Rust Agent Runtime — event-sourced session log + capability seams + plugin host.
 
-Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.17.
+Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.19.
 
 ## Status
 
-Milestone **M2** (concurrency, durability, real tools, metering) landed. Current workspace:
+Milestone **M4** (plugin host + multi-agent orchestration) has landed at version
+`0.4.0`. It follows M1 (vertical slice, `0.1.0`), M2 (concurrency, durability,
+real tools, metering, `0.2.0`) and M3 (JSON-RPC/WS server + security foundation,
+`0.3.0`). Current workspace (11 crates):
 
-| crate              | role                                                        |
-|--------------------|-------------------------------------------------------------|
-| `harness-core`     | event model, session, agent loop, persistence/context traits |
-| `harness-llm`      | `LlmAdapter` backends — OpenAI-compatible + mock             |
-| `harness-tools`    | registry + 7-stage pipeline + `fs.read/write/list`, `bash`  |
-| `harness-persist`  | SQLite (WAL) source of truth + JSONL export/import          |
-| `harness-sandbox`  | `Sandbox` backends — `local` and `bwrap`                    |
-| `harness-context`  | token metering, window budget, compaction, spill store      |
-| `harness-cli`      | `harness-cli chat / session / tools` entrypoint             |
+| crate                 | role                                                        |
+|-----------------------|-------------------------------------------------------------|
+| `harness-core`        | event model, session, agent loop, persistence/context traits |
+| `harness-llm`         | `LlmAdapter` backends — OpenAI-compatible + mock             |
+| `harness-tools`       | registry + 7-stage pipeline + `fs.read/write/list`, `bash`  |
+| `harness-persist`     | SQLite (WAL) source of truth + JSONL export/import          |
+| `harness-sandbox`     | `Sandbox` backends — `local` and `bwrap`                    |
+| `harness-context`     | token metering, window budget, compaction, spill store      |
+| `harness-security`    | credential vault + approval policy engine + secret redaction |
+| `harness-server`      | axum JSON-RPC 2.0 over WebSocket (§24, L2 access)           |
+| `harness-plugin`      | plugin host — static registry + capability checks; wasmtime component host behind `wasm` (§5.3, §30) |
+| `harness-orchestration` | sub-agents, agent teams, workflow DAG, goal state machine, Intent/Task (§14) |
+| `harness-cli`         | `harness-cli chat / session / tools / plugin / agent / team / workflow / goal` entrypoint |
 
 M1 acceptance — a scripted turn that calls one tool and appends every
 event to the session log — is now covered against the durable backend by
@@ -49,6 +56,41 @@ event to the session log — is now covered against the durable backend by
   folded at most once per turn into a `compaction/apply@1` whose summary body
   lives in the spill directory.
 
+## What M3 added
+
+- **Security foundation** (§13): `harness-security` gives an encrypted credential
+  vault, an approval policy engine, and secret redaction; the tool pipeline's
+  `approval` stage (the former M3 slot in the seven-stage §23 pipeline) is wired
+  up, and two events `approval/request@1` / `approval/decision@1` joined the log.
+- **L2 server** (§24): `harness-server` exposes the runtime over JSON-RPC 2.0 on
+  WebSocket, so external consumers drive sessions cross-process instead of only
+  embedding the crates (L1).
+- **Event bus + hooks** (§5.1, §22): an `EventBus` for live fan-out and a
+  `HookRegistry` for turn lifecycle interception.
+- **Layered config** (§21): a five-layer figment stack (defaults → file →
+  profile → env → `--set`) replaces ad-hoc parsing; the API key lives only in an
+  env var name, never in the config file (§13 red line).
+
+## What M4 added
+
+- **Plugin host** (§5.3, §30): `harness-plugin` ships a compile-time static
+  registration macro plus capability declaration/validation, and a full wasmtime
+  component host behind the optional `wasm` feature (WIT interface,
+  capability-gated imports, epoch + memory resource limits). The default build
+  needs no wasm toolchain.
+- **Multi-agent orchestration** (§14): `harness-orchestration` runs sub-agents
+  (`fork` / `spawn`, in-process only for now, with depth/concurrency/cancellation
+  guards), agent teams with task assignment, a topologically-scheduled workflow
+  DAG (pipeline + barrier phases), a goal state machine, and Intent/Task stores.
+- **Eight orchestration events** (§17.3): `subagent/spawn@1`,
+  `subagent/result@1`, `team/assign@1`, `workflow/phase@1`, `task/state@1`,
+  `intent/version@1`, `checkpoint/hit@1`, `goal/state@1` — total payload kinds
+  grow 14 → 22. Kinds and error codes are append-only, so this stays
+  backward-compatible.
+- Orchestration and plugins are exposed at the library layer and through new
+  `harness-cli` subcommands; the `harness-server` `intent/*` / `task/*` RPC is
+  deferred to M6 (§31.3).
+
 ## Build & Run
 
 Rust **1.94** is the MSRV (`workspace.package.rust-version`) — the floor the
@@ -69,6 +111,21 @@ cargo run   -p harness-cli -- session export <session-id> --out archive.jsonl
 cargo run   -p harness-cli -- session cancel <session-id>
 cargo run   -p harness-cli -- tools list
 HARNESS_ENABLE_BASH=1 cargo run -p harness-cli -- chat --provider mock -- "列出 README 并用 bash 统计行数"
+
+# M3: L2 server (JSON-RPC over WebSocket)
+cargo run   -p harness-server
+
+# M4: plugin host
+cargo run   -p harness-cli -- plugin list                 # static + [plugins] declarations
+cargo run   -p harness-cli -- plugin load --manifest p.json   # validate a manifest -> capability grant
+cargo build -p harness-plugin --features wasm             # wasmtime component host (opt-in)
+
+# M4: multi-agent orchestration (spec is a positional arg, not a flag)
+cargo run   -p harness-cli -- agent spawn  -- "子任务：分析日志"
+cargo run   -p harness-cli -- agent fork   --resume <session-id> -- "继续"
+cargo run   -p harness-cli -- team assign  --role worker --task "写模块A"
+cargo run   -p harness-cli -- workflow run workflow.toml
+cargo run   -p harness-cli -- goal status  --resume <session-id>
 ```
 
 Environment overrides (see `harness_core::config`):
@@ -107,13 +164,21 @@ through `Cargo.toml` version ranges; the runtime contract is JSON-RPC 2.0
 over WebSocket (§24) plus the thin SDK (§26). No product name (ADE or
 otherwise) may appear under `crates/**` outside this README and `docs/`.
 
-## M3 preview
+## What comes next (M5+)
 
-The next milestone grows the axum JSON-RPC / WebSocket server (§24), the
-approval flow and credential handling (§13), and the plugin host (§4).
-Fields already reserved inside the event envelope (`parent_event_id`,
-`branch`, `task_id`, `intent_version`) are written by the log today and start
-being consumed by those subsystems.
+M1–M4 are on `main` (tags `m1-complete` … `m4-complete`). Remaining roadmap items:
+
+- **M5** — frontend-facing surface: authentication on the L2 server and the
+  product integration layer (see the ADE consumer docs under `docs/`).
+- **M6** — `harness-server` `intent/*` / `task/*` RPC (§31.3), which also starts
+  writing the session-envelope `task_id` / `intent_version` columns today carried
+  only inside orchestration event payloads.
+- Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is
+  reserved), Bundle packaging / OTA (§11), and multi-tenant / platform work.
+
+Fields already reserved inside the event envelope (`parent_event_id`, `branch`,
+`task_id`, `intent_version`) are written by the log today and are consumed
+progressively by these subsystems.
 
 ## License
 
