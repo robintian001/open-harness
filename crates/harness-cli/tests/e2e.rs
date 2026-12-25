@@ -497,3 +497,67 @@ async fn cli_exported_file_imports_back_event_for_event() {
         (1..=stored.len() as u64).collect::<Vec<u64>>()
     );
 }
+
+/// M4 orchestration subcommands run against the real binary (in-memory store),
+/// each recording its typed events so the printed stream is the assertion.
+#[test]
+fn cli_orchestration_subcommands_emit_events() {
+    let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(&bin)
+            .args(["--workspace", workspace.to_str().unwrap()])
+            .args(["--set", "session.backend=memory"])
+            .args(args)
+            .output()
+            .expect("run harness-cli");
+        assert!(
+            out.status.success(),
+            "failed: {:?}\n{}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let spawn = run(&["agent", "spawn", "--", "summarize the log"]);
+    assert!(spawn.contains("status=Completed"), "{spawn}");
+    assert!(spawn.contains("subagent/spawn@1"), "{spawn}");
+    assert!(spawn.contains("subagent/result@1"), "{spawn}");
+
+    let team = run(&[
+        "team",
+        "assign",
+        "--role",
+        "reviewer",
+        "--task",
+        "review PR",
+    ]);
+    assert!(team.contains("assigned team/"), "{team}");
+    assert!(team.contains("team/assign@1"), "{team}");
+
+    let spec = dir.path().join("wf.toml");
+    std::fs::write(
+        &spec,
+        "[[phases]]\nname=\"a\"\nunits=[\"x\"]\n\n[[phases]]\nname=\"b\"\nkind=\"barrier\"\nunits=[\"y\",\"z\"]\ndepends_on=[\"a\"]\n",
+    )
+    .unwrap();
+    let wf = run(&["workflow", "run", spec.to_str().unwrap()]);
+    assert!(wf.contains("workflow completed phases"), "{wf}");
+    for need in ["a Start", "a End", "b Start", "b End"] {
+        assert!(wf.contains(need), "missing {need}:\n{wf}");
+    }
+
+    let plugins = run(&["plugin", "list"]);
+    // No plugins are linked into the CLI, so the honest output is the empty note.
+    assert!(
+        plugins.contains("(no plugins registered or declared)"),
+        "{plugins}"
+    );
+}

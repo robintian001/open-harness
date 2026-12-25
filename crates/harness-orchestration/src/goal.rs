@@ -59,6 +59,11 @@ impl GoalStore {
         self.goals.get(&id)
     }
 
+    /// Every tracked goal, for reporting.
+    pub fn all(&self) -> Vec<Goal> {
+        self.goals.values().cloned().collect()
+    }
+
     pub fn status(&self, id: GoalId) -> Option<GoalStatus> {
         self.goals.get(&id).map(|g| g.status)
     }
@@ -179,5 +184,10 @@ impl GoalTracker {
 
     pub async fn status(&self, id: GoalId) -> Option<GoalStatus> {
         self.store.lock().await.status(id)
+    }
+
+    /// Every goal currently tracked (live or recovered from the log).
+    pub async fn all(&self) -> Vec<Goal> {
+        self.store.lock().await.all()
     }
 }

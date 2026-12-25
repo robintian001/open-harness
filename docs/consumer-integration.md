@@ -1,20 +1,20 @@
-# 外部消费者集成指南（Harness M3）
+# 外部消费者集成指南（Harness M4）
 
 > 面向对象：任何以独立代码库形态依赖 `open-harness` 的产品工程（架构文档 §31 举了一个消费者示例；本文保持产品中立，措辞遵循 §35.2）。
 >
-> 对应 harness 版本：`0.3.0`（milestone **M3**）。协议设计基线：架构文档 v0.18。
+> 对应 harness 版本：`0.4.0`（milestone **M4**）。协议设计基线：架构文档 v0.19。
 
 ---
 
 ## 1. 依赖形态（§35.4 三层次）
 
-| 层次 | 通道 | 当前状态（M3） |
+| 层次 | 通道 | 当前状态（M4） |
 |---|---|---|
-| L1 · 嵌入式库 | 消费者 `Cargo.toml` 直接依赖本仓库 crate，同进程调用 | **已就绪** |
+| L1 · 嵌入式库 | 消费者 `Cargo.toml` 直接依赖本仓库 crate，同进程调用 | **已就绪**（M4 起含 `harness-plugin` 插件宿主 + `harness-orchestration` 多 agent 编排） |
 | L2 · 本地服务 | `harness-server` 起 axum + JSON-RPC 2.0 over WebSocket，SDK 走 §24 方法 | **已就绪**（M3） |
-| L3 · 运行时宿主 | Bundle / Profile / OTA（§10.1、§11） | 计划 M4+ |
+| L3 · 运行时宿主 | Bundle / Profile / OTA（§10.1、§11） | 部分（M4 已落 §5.3 静态插件宿主 + §30 wasmtime 组件宿主 behind `wasm` feature + §14 编排；Bundle 打包 / OTA 仍计划后续） |
 
-M3 起 L1（多会话并发 / 持久化 / 流式 / 工具 / 计量）与 L2（跨进程 JSON-RPC 通道 `harness-server`：session / event / tools / approval / admin 方法）均可用；会话真源仍是 SQLite（WAL），JSONL 仅作导出格式（§7）。安全基础（凭据加密存储、审批策略、密钥遮蔽，§13）随 `harness-security` 落地，工具流水线的 `approval` 阶段已接通。L3 的对外契约本文 §6 已提前列出，消费者可据此预埋适配层，但**不要**在生产代码里假设其可用。
+M4 起 L1 在原有多会话并发 / 持久化 / 流式 / 工具 / 计量之上，新增 **插件系统**（`harness-plugin`：静态注册宏 + 能力声明/校验，完整 wasmtime 组件宿主 behind `wasm` feature，§5.3、§30）与 **多 agent 编排**（`harness-orchestration`：子 agent fork/spawn、agent 团队、workflow DAG、goal 状态机 + Intent/Task，§14）。编排与插件均以库层 + `harness-cli` 子命令暴露；`harness-server` 的 `intent/*`、`task/*` RPC 按 §31.3 归 M6，本里程碑不暴露。L2（跨进程 JSON-RPC 通道 `harness-server`）自 M3 起可用；会话真源仍是 SQLite（WAL），JSONL 仅作导出格式（§7）。安全基础（凭据加密存储、审批策略、密钥遮蔽，§13）随 `harness-security` 落地，工具流水线的 `approval` 阶段已接通。L3 的 Bundle 打包 / OTA 对外契约本文 §6 已提前列出，消费者可据此预埋适配层，但**不要**在生产代码里假设其可用。
 
 **选型对齐**（与架构文档 §26 一致）：tokio 1.x · sqlx 0.9（仅 SQLite，default-features off） · reqwest 0.12（rustls） · thiserror 2.x · async-trait 0.1 · tracing 0.1 · figment 0.10（M3 已接入五层配置层叠，§21） · axum 0.7（`ws`，仅 `harness-server`） · rustls（不用 openssl）。
 
@@ -32,26 +32,31 @@ M3 起 L1（多会话并发 / 持久化 / 流式 / 工具 / 计量）与 L2（�
 
 ```toml
 [workspace.dependencies]
-harness-core    = { version = "0.3", default-features = false }
-harness-llm     = { version = "0.3", features = ["openai"] }
-harness-tools   = { version = "0.3" }
-harness-persist = { version = "0.3" }
-harness-sandbox = { version = "0.3" }
-harness-context = { version = "0.3" }
-harness-security = { version = "0.3" }
+harness-core    = { version = "0.4", default-features = false }
+harness-llm     = { version = "0.4", features = ["openai"] }
+harness-tools   = { version = "0.4" }
+harness-persist = { version = "0.4" }
+harness-sandbox = { version = "0.4" }
+harness-context = { version = "0.4" }
+harness-security = { version = "0.4" }
+# M4：插件宿主与多 agent 编排（均为可选依赖）
+harness-plugin = { version = "0.4" }                 # 默认 static；--features wasm 启用 wasmtime 组件宿主
+harness-orchestration = { version = "0.4" }          # 子 agent / 团队 / workflow / goal
 ```
 
 或按 crate 引用：
 
 ```toml
 [dependencies]
-harness-core    = "0.3"
-harness-llm     = { version = "0.3", default-features = false }
-harness-tools   = "0.3"
-harness-persist = "0.3"
-harness-sandbox = "0.3"
-harness-context = "0.3"
-harness-security = "0.3"
+harness-core    = "0.4"
+harness-llm     = { version = "0.4", default-features = false }
+harness-tools   = "0.4"
+harness-persist = "0.4"
+harness-sandbox = "0.4"
+harness-context = "0.4"
+harness-security = "0.4"
+harness-plugin = { version = "0.4" }                 # 如需组件插件：features = ["wasm"]
+harness-orchestration = "0.4"
 ```
 
 L2 通道由 `harness-server`（`harness-core` / `harness-llm` / `harness-tools` / `harness-persist` / `harness-sandbox` / `harness-context` / `harness-security` 之上的薄层）提供，消费者通过 `harness-server` 二进制（`--host/--port/--profile/--token`，无 token 时需显式 `--insecure`）以进程外方式接入，无需把它当库依赖。
@@ -204,7 +209,7 @@ pub struct SessionEvent {
 }
 ```
 
-**已支持的 payload kind**（14 类，M3 新增末行两类审批事件）：
+**已支持的 payload kind**（22 类，M4 新增末四行八类编排事件）：
 
 ```
 turn/start@1        turn/end@1
@@ -214,11 +219,15 @@ assistant/attempt@1 tool/call@1
 tool/result@1       request/header@1
 request/context@1   compaction/apply@1
 approval/request@1  approval/decision@1
+subagent/spawn@1    subagent/result@1     # M4 §14 子 agent
+team/assign@1       workflow/phase@1       # M4 §14 团队 / workflow DAG
+task/state@1        intent/version@1       # M4 §14 Task / Intent
+checkpoint/hit@1    goal/state@1           # M4 §14 检查点 / goal 状态机
 ```
 
 `assistant/attempt@1` 在重试 / 不可重试失败 / 取消三种时机发出；`compaction/apply@1` 只在历史超窗口预算时发出，默认 `window_tokens = 128_000` 下 mock 场景不会触发，因此消费者的金标准测试不必断言它们。
 
-**尚未填充的字段**（消费者代码可安全读取，只是恒 `None` / 恒 `main`）：`parent_event_id / task_id / intent_version`。`parent_event_id` 的写入能力已在 `Session::append_with_parent` 就绪，只是 loop 还不需要 DAG；`task_id / intent_version` 分别在 §31.3-① / §31.3-⑤ 里程碑填充。
+**尚未填充的字段**（消费者代码可安全读取，只是恒 `None` / 恒 `main`）：`parent_event_id / task_id / intent_version`。`parent_event_id` 的写入能力已在 `Session::append_with_parent` 就绪，只是 loop 还不需要 DAG；会话信封上的 `task_id / intent_version` 列分别在 §31.3-① / §31.3-⑤ 里程碑填充。M4 的 `harness-orchestration` 已在 **事件 payload**（`task/state@1` / `intent/version@1`）层面携带 `TaskId` / `IntentId`，但不回写会话信封的 `task_id` 列——那属于 §31.3 的 server RPC（M6）。
 
 **编码**：真源是 SQLite（`events` 表，主键 `(session_id, seq)`，WAL）。JSONL 降级为导出 / 导入编解码：每行 `[u32 be len][u32 be crc32][json][0x0A]`，半写 / CRC 不符 → 截断到最后一个完整帧后再入库（§15）。消费方 UI 若要展示，读 `Session::read_all()` / `Session::subscribe()`，或 `harness_persist::{import_jsonl_file, decode_repair}`。
 
@@ -285,7 +294,7 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 
 ---
 
-## 9. 当前 M3 已知未收口项（供消费者预留）
+## 9. 当前 M4 已知未收口项（供消费者预留）
 
 | 项 | 状态 | 影响 |
 |---|---|---|
@@ -298,6 +307,8 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | TS SDK（§26） | 未发布（M3 仅交付 Rust `harness-server`） | TypeScript 侧需自实现薄 WebSocket JSON-RPC 客户端 |
 | `replay_snapshots` 表 | 仅建表（§15.1 预留） | M3 不写入，消费者不要依赖其内容 |
 | Profile 层叠 / figment（§21） | **M3 已接入**：defaults → profile TOML → user TOML → env → CLI 五层 | 更复杂的 profile include / schema 校验可继续演进 |
+| 插件宿主（§5.3、§30） | **M4 已落地**：`harness-plugin` 静态注册宏 + 能力声明/校验；wasmtime 组件宿主 behind `wasm` feature（默认 `static`） | 子进程 / `separate` 插件宿主（事件 `host` 枚举已预留）留后续；§11 `core_version_range` 仅解析不强制 |
+| 多 agent 编排（§14） | **M4 已落地**（库层 + CLI）：子 agent fork/spawn（仅 in-process）、团队 + Intent/Task、workflow DAG、goal 状态机 | `subagent` 的 `separate` 进程宿主留后续；`harness-server` 的 `intent/*` / `task/*` RPC 按 §31.3 归 M6 |
 
 ---
 
@@ -317,6 +328,8 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
   - 事件总线 [`crates/harness-core/src/event_bus.rs`](../crates/harness-core/src/event_bus.rs)、钩子 [`crates/harness-core/src/hooks.rs`](../crates/harness-core/src/hooks.rs)
   - 安全（凭据 / 审批 / 遮蔽）[`crates/harness-security/src/credentials.rs`](../crates/harness-security/src/credentials.rs)、[`approval.rs`](../crates/harness-security/src/approval.rs)、[`mask.rs`](../crates/harness-security/src/mask.rs)
   - L2 服务（§24）[`crates/harness-server/src/lib.rs`](../crates/harness-server/src/lib.rs) → 路由 [`ws.rs`](../crates/harness-server/src/ws.rs)、编解码 [`rpc.rs`](../crates/harness-server/src/rpc.rs)、方法 [`handlers/`](../crates/harness-server/src/handlers/)
+  - 插件宿主（§5.3、§30）[`crates/harness-plugin/src/lib.rs`](../crates/harness-plugin/src/lib.rs) → 能力校验 [`capability.rs`](../crates/harness-plugin/src/capability.rs)、静态后端 [`static_plugin.rs`](../crates/harness-plugin/src/static_plugin.rs)、组件宿主 [`wasm.rs`](../crates/harness-plugin/src/wasm.rs)（`wasm` feature）、WIT [`wit/harness-plugin.wit`](../crates/harness-plugin/wit/harness-plugin.wit)
+  - 多 agent 编排（§14）[`crates/harness-orchestration/src/lib.rs`](../crates/harness-orchestration/src/lib.rs) → 子 agent [`subagent.rs`](../crates/harness-orchestration/src/subagent.rs)、团队 [`team.rs`](../crates/harness-orchestration/src/team.rs)、Intent/Task [`store.rs`](../crates/harness-orchestration/src/store.rs)、workflow DAG [`workflow.rs`](../crates/harness-orchestration/src/workflow.rs)、goal [`goal.rs`](../crates/harness-orchestration/src/goal.rs)
 - 端到端示例：[`crates/harness-cli/tests/e2e.rs`](../crates/harness-cli/tests/e2e.rs) 的 `golden_mock_chat_emits_expected_event_sequence`（SQLite 落盘 + 重新打开读回）与 `cli_exported_file_imports_back_event_for_event`（导出帧再导入）；§20 投影延迟基准在 [`crates/harness-persist/tests/projection.rs`](../crates/harness-persist/tests/projection.rs)；M3 L2 端到端（认证 / session 生命周期 / 审批 / 跨 scope 拒付 / 100 并发订阅无丢事件）在 [`crates/harness-server/tests/e2e.rs`](../crates/harness-server/tests/e2e.rs)
 
 ---
@@ -331,3 +344,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | 依赖升级 | 0.2.0 | `sqlx` 0.8 → 0.9（`libsqlite3-sys` 0.30 → 0.40），清掉 RUSTSEC-2026-0459 并把 `[advisories]` 纳入 CI；MSRV 随之 → 1.94 |
 | 许可正文 | 0.2.0 | 补上 `LICENSE-APACHE` / `LICENSE-MIT`（之前只有 `license = "MIT OR Apache-2.0"` 声明，无正文），§2 写明双许可与无 CLA |
 | M3 | 0.3.0 | 新增 `harness-security`（凭据加密 / 审批引擎 / 密钥遮蔽）与 `harness-server`（§24 JSON-RPC 2.0 over WebSocket，L2 就绪）；`EventBus` + `HookRegistry` 抽取；工具流水线 `approval` 阶段接通；figment 五层配置层叠（`load_layered`）+ CLI `--profile/--set`；事件新增 `approval/request@1` / `approval/decision@1`；§1/§2/§6/§7/§8/§9/§10 同步至 M3 |
+| M4 | 0.4.0 | 新增 `harness-plugin`（§5.3 静态注册宏 + 能力声明/校验，§30 wasmtime 组件宿主 behind `wasm` feature + WIT + 资源上限）与 `harness-orchestration`（§14 子 agent fork/spawn、团队 + Intent/Task、workflow DAG、goal 状态机）；core 新增 ids（Plugin/Workflow/Goal/Checkpoint/Actor）+ 八类编排事件 + `[plugins]/[orchestration]/[intent]` 配置段；CLI 新增 `plugin/agent/team/workflow/goal` 子命令；事件总数 14 → 22；§1/§2/§5/§9/§10 同步至 M4 |

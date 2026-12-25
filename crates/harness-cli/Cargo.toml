@@ -20,11 +20,22 @@ harness-tools = { workspace = true }
 harness-persist = { workspace = true }
 harness-sandbox = { workspace = true }
 harness-context = { workspace = true }
+harness-plugin = { workspace = true }
+harness-orchestration = { workspace = true }
 tokio         = { workspace = true }
 clap          = { workspace = true }
 serde_json    = { workspace = true }
+serde         = { workspace = true }
+figment       = { workspace = true }
+async-trait   = { workspace = true }
+tokio-util    = { workspace = true }
 tracing       = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[features]
+# Forward the wasmtime component host so `plugin load --wasm` works; off by
+# default so the CLI build never pulls the wasmtime tree (§5.3, PR-3).
+wasm = ["harness-plugin/wasm"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

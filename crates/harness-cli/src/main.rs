@@ -5,6 +5,11 @@
 //!   session list  list every session the store knows about
 //!   session export print the raw JSONL bytes of one session
 //!   tools list    dump every registered tool schema
+//!   plugin        list / load (validate) static or — with `--features wasm` — .wasm plugins
+//!   agent         spawn / fork a sub-agent turn (§14)
+//!   team          assign work to a team member (§14)
+//!   workflow      run a phase DAG (§14)
+//!   goal          inspect the goal state machine (§14)
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,15 +21,22 @@ use harness_context::ContextWiring;
 use harness_core::config::{HarnessConfig, LlmProviderKind, StorageBackend};
 use harness_core::error::{CoreError, Result};
 use harness_core::event::decode_line;
-use harness_core::ids::SessionId;
+use harness_core::ids::{AgentId, SessionId};
+use harness_core::llm::{ChatChunk, LlmAdapter};
 use harness_core::loop_engine::{AgentLoop, TurnUpdate};
 use harness_core::persist::SessionPersistence;
 use harness_core::session::manager::SessionManager;
 use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
+use harness_orchestration::{GoalTracker, Phase};
+use harness_orchestration::{
+    Orchestrator, PhaseKind, PhaseRunner, SubAgentCoordinator, WorkItem, Workflow, WorkflowSpec,
+};
 use harness_persist::{InMemoryPersistence, SqlitePersistence};
+use harness_plugin::{static_plugin, PluginHost};
 use harness_sandbox::Sandbox;
 use harness_tools::{registry_for, RegistryInvoker};
+use tokio_util::sync::CancellationToken;
 
 mod print;
 
@@ -82,6 +94,31 @@ enum Cmd {
         #[command(subcommand)]
         sub: ToolsCmd,
     },
+    /// Manage plugins (§5.3, §30).
+    Plugin {
+        #[command(subcommand)]
+        sub: PluginCmd,
+    },
+    /// Sub-agent fork / spawn (§14).
+    Agent {
+        #[command(subcommand)]
+        sub: AgentCmd,
+    },
+    /// Agent team assignment (§14).
+    Team {
+        #[command(subcommand)]
+        sub: TeamCmd,
+    },
+    /// Workflow DAG (§14).
+    Workflow {
+        #[command(subcommand)]
+        sub: WorkflowCmd,
+    },
+    /// Goal state machine (§14).
+    Goal {
+        #[command(subcommand)]
+        sub: GoalCmd,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -109,6 +146,71 @@ enum SessionCmd {
 #[derive(Subcommand)]
 enum ToolsCmd {
     List,
+}
+
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// List compiled-in static plugins plus `[plugins]` config declarations.
+    List,
+    /// Validate a plugin manifest (capability declaration) and print the grant.
+    Load {
+        /// Path to a `PluginManifest` JSON file.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Load a `.wasm` component instead of a static manifest (needs
+        /// `--features wasm`).
+        #[arg(long)]
+        wasm: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Run a fresh sub-agent in its own session.
+    Spawn {
+        #[arg(last = true, required = true)]
+        input: Vec<String>,
+    },
+    /// Fork from an existing session (read-only context inheritance).
+    Fork {
+        /// Parent session id to inherit context from.
+        #[arg(long)]
+        resume: String,
+        #[arg(last = true, required = true)]
+        input: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    /// Register a member and assign it a task, recording `team/assign@1`.
+    Assign {
+        /// Role for the member.
+        #[arg(long, default_value = "worker")]
+        role: String,
+        /// Task title to delegate.
+        #[arg(long)]
+        task: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkflowCmd {
+    /// Run a phase DAG defined in a TOML spec file (§14).
+    Run {
+        /// Path to a workflow spec TOML.
+        spec: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalCmd {
+    /// Recover goal state from a session log and print each goal's status.
+    Status {
+        /// Session id to read the `goal/state@1` events from.
+        #[arg(long)]
+        resume: String,
+    },
 }
 
 /// Open the configured store. SQLite in WAL mode is the default backend and
@@ -414,6 +516,293 @@ async fn run(
                 }
             }
         },
+        Cmd::Plugin { sub } => plugin_cmd(sub, &cfg)?,
+        Cmd::Agent { sub } => agent_cmd(sub, &cfg).await?,
+        Cmd::Team { sub } => team_cmd(sub, &cfg).await?,
+        Cmd::Workflow { sub } => workflow_cmd(sub, &cfg).await?,
+        Cmd::Goal { sub } => goal_cmd(sub, &cfg).await?,
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M4 orchestration + plugin assembly (§7 PR-7)
+// ---------------------------------------------------------------------------
+
+/// A mock-backed engine + in-store manager for driving orchestration commands
+/// offline: sub-agent turns, team/task recording and workflow phases all run
+/// against the real `AgentLoop` / `SessionManager`, just with a scripted reply.
+async fn orchestration_stack(cfg: &HarnessConfig) -> Result<(Arc<AgentLoop>, Arc<SessionManager>)> {
+    let wiring = Arc::new(ContextWiring::for_config(cfg));
+    let mgr = Arc::new(
+        SessionManager::new(build_store(cfg).await?).with_compaction_resolver(wiring.resolver()),
+    );
+    let adapter = Arc::new(MockAdapter::new(vec![vec![
+        ChatChunk::TextDelta("(orchestration reply)".to_string()),
+        ChatChunk::Done,
+    ]])) as Arc<dyn LlmAdapter>;
+    let registry = Arc::new(registry_for(cfg));
+    let sandbox = build_sandbox(cfg).await;
+    let invoker = Arc::new(RegistryInvoker::from_config(cfg, registry, Some(sandbox)));
+    let engine = Arc::new(wiring.apply_to(AgentLoop::new(adapter, invoker, &cfg.llm)));
+    Ok((engine, mgr))
+}
+
+fn plugin_cmd(sub: PluginCmd, cfg: &HarnessConfig) -> Result<()> {
+    use harness_plugin::{validate, PluginManifest};
+    match sub {
+        PluginCmd::List => {
+            let mut host = PluginHost::new();
+            for factory in static_plugin::take_registered() {
+                let plugin = factory();
+                let m = plugin.manifest();
+                match host.register(plugin) {
+                    Ok(_) => println!("plugin {} ({}) v{} — granted", m.id, m.name, m.version),
+                    Err(e) => println!("plugin {} ({}) — REJECTED: {e}", m.id, m.name),
+                }
+            }
+            for pc in &cfg.plugins {
+                println!(
+                    "[plugins] {} enabled={} tools={:?} events={:?}",
+                    pc.id, pc.enabled, pc.capabilities.tools, pc.capabilities.event_subscriptions
+                );
+            }
+            if host.is_empty() && cfg.plugins.is_empty() {
+                println!("(no plugins registered or declared)");
+            }
+            Ok(())
+        }
+        PluginCmd::Load { manifest, wasm } => {
+            if let Some(path) = wasm {
+                return load_wasm(&path, cfg);
+            }
+            let path = manifest.ok_or_else(|| {
+                CoreError::Config("provide --manifest <path> or --wasm <path>".into())
+            })?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| CoreError::Config(format!("read manifest: {e}")))?;
+            let m = PluginManifest::from_json(&text)
+                .map_err(|e| CoreError::Config(format!("manifest: {e}")))?;
+            // Report == declaration: mint the grant the capability gate would give.
+            let grant = validate(m.id, &m.capabilities, &m.capabilities)
+                .map_err(|e| CoreError::Config(format!("grant: {e}")))?;
+            let tools: Vec<&str> = grant.declared_tools().collect();
+            println!(
+                "granted plugin {} ({}) v{}: tools={tools:?} network={} mem={:?} cpu={:?}",
+                m.name,
+                m.id,
+                m.version,
+                grant.network(),
+                grant.max_memory_bytes(),
+                grant.max_cpu_ms()
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "wasm")]
+fn load_wasm(path: &std::path::Path, cfg: &HarnessConfig) -> Result<()> {
+    use harness_core::config::CapabilityDecl;
+    let bytes =
+        std::fs::read(path).map_err(|e| CoreError::Config(format!("read component: {e}")))?;
+    // A CLI-loaded component is granted exactly what its host config declares;
+    // here we mint a permissive-but-empty grant and let the guest self-report,
+    // which the host still bounds by the manifest it registers.
+    let decl = cfg
+        .plugins
+        .iter()
+        .find_map(|p| (p.enabled).then(|| p.capabilities.clone()))
+        .unwrap_or_else(CapabilityDecl::default);
+    let grant = std::sync::Arc::new(
+        harness_plugin::validate(harness_core::ids::PluginId::new(), &decl, &decl)
+            .map_err(|e| CoreError::Config(format!("grant: {e}")))?,
+    );
+    let plugin = harness_plugin::WasmPlugin::load(
+        &bytes,
+        grant,
+        None,
+        harness_core::ids::ScopeId::default_local(),
+    )
+    .map_err(|e| CoreError::Config(format!("wasm load: {e}")))?;
+    for t in plugin.tool_declarations() {
+        println!(
+            "wasm tool: {} (dangerous={} network={})",
+            t.name, t.dangerous, t.network
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "wasm"))]
+fn load_wasm(_path: &std::path::Path, _cfg: &HarnessConfig) -> Result<()> {
+    Err(CoreError::Config(
+        "component loading needs a build with --features wasm".into(),
+    ))
+}
+
+async fn agent_cmd(sub: AgentCmd, cfg: &HarnessConfig) -> Result<()> {
+    let (engine, mgr) = orchestration_stack(cfg).await?;
+    let coord = SubAgentCoordinator::new(mgr, engine, cfg.orchestration.clone());
+    let res = match sub {
+        AgentCmd::Spawn { input } => {
+            let prompt = input.join(" ");
+            coord
+                .spawn(AgentId::new(), &prompt, &CancellationToken::new())
+                .await
+        }
+        AgentCmd::Fork { resume, input } => {
+            let prompt = input.join(" ");
+            let sid = resume
+                .parse::<SessionId>()
+                .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
+            let parent = coord.manager().open(sid).await?;
+            coord
+                .fork(&parent, AgentId::new(), &prompt, &CancellationToken::new())
+                .await
+        }
+    }
+    .map_err(|e| CoreError::Config(e.to_string()))?;
+
+    println!(
+        "sub-agent {} status={:?} session={}",
+        res.subagent_id, res.status, res.session_id
+    );
+    if let Some(r) = &res.result_ref {
+        println!("  result_ref: {r}");
+    }
+    let child = coord
+        .manager()
+        .get(res.session_id)
+        .await?
+        .expect("child session exists");
+    for ev in child.read_all().await? {
+        println!("  event {}", ev.payload.kind());
+    }
+    Ok(())
+}
+
+async fn team_cmd(sub: TeamCmd, cfg: &HarnessConfig) -> Result<()> {
+    let TeamCmd::Assign { role, task } = sub;
+    let (_engine, mgr) = orchestration_stack(cfg).await?;
+    let session = mgr.create().await?;
+    let orch = Orchestrator::new(
+        session.clone(),
+        AgentId::new(),
+        harness_core::ids::ScopeId::default_local(),
+    );
+    let member = AgentId::new();
+    orch.register_member(member, role.clone()).await;
+    let task_id = orch.create_task(task.clone(), None).await;
+    let t = orch.task(task_id).await.expect("task registered");
+    let item = WorkItem {
+        task: t,
+        brief: format!("please {task}"),
+    };
+    let payload = orch
+        .assign(member, role, Some(task_id), item)
+        .await
+        .map_err(|e| CoreError::Config(e.to_string()))?;
+    println!(
+        "assigned team/{} member={} task={:?}",
+        payload.team_id, payload.member_id, payload.task_id
+    );
+    for ev in session.read_all().await? {
+        println!("  event {}", ev.payload.kind());
+    }
+    Ok(())
+}
+
+/// The on-disk workflow spec (`[[phases]]` blocks) parsed via figment/TOML.
+#[derive(serde::Deserialize)]
+struct WfFile {
+    phases: Vec<PhaseFile>,
+}
+
+#[derive(serde::Deserialize)]
+struct PhaseFile {
+    name: String,
+    #[serde(default = "default_kind")]
+    kind: String,
+    #[serde(default)]
+    units: Vec<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+}
+
+fn default_kind() -> String {
+    "pipeline".to_string()
+}
+
+/// A [`PhaseRunner`] that reports each unit to stdout — enough to demonstrate the
+/// DAG sequencing from the CLI without wiring real sub-agent work into phases.
+struct EchoRunner;
+
+#[async_trait::async_trait]
+impl PhaseRunner for EchoRunner {
+    async fn run_unit(&self, phase: &str, unit: &str) -> std::result::Result<(), String> {
+        println!("  run {phase}/{unit}");
+        Ok(())
+    }
+}
+
+async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
+    let WorkflowCmd::Run { spec } = sub;
+    use figment::providers::Format;
+    let file: WfFile = figment::Figment::from(figment::providers::Toml::file(&spec))
+        .extract()
+        .map_err(|e| CoreError::Config(format!("parse {}: {e}", spec.display())))?;
+    let mut s = WorkflowSpec::new();
+    for p in &file.phases {
+        let kind = match p.kind.as_str() {
+            "barrier" => PhaseKind::Barrier,
+            _ => PhaseKind::Pipeline,
+        };
+        s.phase(Phase {
+            name: p.name.clone(),
+            kind,
+            units: p.units.clone(),
+        });
+    }
+    for p in &file.phases {
+        for dep in &p.depends_on {
+            s.edge(dep.clone(), p.name.clone());
+        }
+    }
+
+    let (_engine, mgr) = orchestration_stack(cfg).await?;
+    let session = mgr.create().await?;
+    let wf = Workflow::new(harness_core::ids::WorkflowId::new(), s);
+    let completed = wf
+        .run(&session, Arc::new(EchoRunner))
+        .await
+        .map_err(|e| CoreError::Config(e.to_string()))?;
+    println!("workflow completed phases: {completed:?}");
+    for ev in session.read_all().await? {
+        if let harness_core::EventPayload::WorkflowPhase(p) = &ev.payload {
+            println!("  {} {} {:?}", ev.payload.kind(), p.phase, p.status);
+        }
+    }
+    Ok(())
+}
+
+async fn goal_cmd(sub: GoalCmd, cfg: &HarnessConfig) -> Result<()> {
+    let GoalCmd::Status { resume } = sub;
+    let mgr = SessionManager::new(build_store(cfg).await?);
+    let sid = resume
+        .parse::<SessionId>()
+        .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
+    let session = mgr.open(sid).await?;
+    let tracker = GoalTracker::recover(session)
+        .await
+        .map_err(|e| CoreError::Config(e.to_string()))?;
+    let goals = tracker.all().await;
+    if goals.is_empty() {
+        println!("no goals recorded for {sid}");
+        return Ok(());
+    }
+    for g in goals {
+        println!("goal {} status={:?}", g.id, g.status);
     }
     Ok(())
 }
