@@ -147,6 +147,14 @@ fn summarize(payload: &EventPayload) -> String {
             p.range.1,
             p.saved_tokens
         ),
+        EventPayload::ApprovalRequest(p) => format!(
+            "approval/request@1  tool={} policy={}",
+            p.tool_call_id, p.policy
+        ),
+        EventPayload::ApprovalDecision(p) => format!(
+            "approval/decision@1 verdict={:?} actor={:?}",
+            p.verdict, p.actor
+        ),
     }
 }
 

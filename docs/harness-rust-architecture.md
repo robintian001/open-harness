@@ -1,6 +1,6 @@
 # Rust Agent Harness 架构设计
 
-> 版本：v0.17（设计稿，产品中立 + 代码库边界版）
+> 版本：v0.18（设计稿，产品中立 + 代码库边界版）
 > 变更：v0.5 依据一轮架构评审补齐 5 个系统缺口（上下文管理、凭据/审批/认证、多 Agent 编排、会话恢复、多租户隔离）
 > 与 7 项薄弱点（事件清单、schema 演进、可观测性、测试策略、性能目标、配置/密钥细节、插件能力边界）；
 > v0.6 将事件模型细化到信封与 payload 字段级定义（17.1–17.3）；
@@ -15,6 +15,7 @@
 > v0.15 完成差距⑤（协议面收口）：§14 加 Intent / Task / Checkpoint 数据结构，§17.1 信封加 `intent_version` + `task_id`，§17.3 加 6 类事件（`file/change@1 / gate/result@1 / checkpoint/hit@1 / session/branch_promoted@1 / intent/version@1 / task/state@1`），§22 加 `checkpoint_wait` 挂起点，§24 加 6 组 RPC + 错误码 1008–1012，§26 SDK 同步扩方法——ADE 前端可经协议完整对接 §32/§33/§34 三个 crate。
 > v0.16 完成差距⑥（运行时细节收口）：§15 分三节固化刷盘水位 / 重放快照 / 归因检查点契约（含 `SnapshotStore` trait 与启动恢复顺序），§19 加 6 条契约测试（归因跳转 / 门禁裁决 / 分支对照 / 检查点挂起 / 快照一致性 / 索引重建），§20 加 8 项性能目标（归因 lookup 5 ms · 重建 3 s · 重放 start 2 s · 双轨迹对照 500 ms · checkpoint 挂起 5 ms · 快照写入 200 ms 等），§29 新增 `AttributionConfig / GateConfig / ReplayConfig / IntentConfig` 四段配置与 `SessionConfig` 扩展字段。
 > v0.17 代码库边界收口：新增 §35 定义 **harness 独立代码库 · ADE 及其他产品以外部依赖接入**（双通道：`Cargo.toml` 嵌入式 + JSON-RPC/SDK）；将 v0.15/v0.16 里产品绑定措辞（“对齐 ADE §X.Y”、“差距②/③/④ 的实现”）从 §14/§22.1/§32/§33/§34/§29 中剥离，harness 正文转为产品中立抽象；§31 重命名为「外部消费者案例：ADE」，§10.4 M8 追加代码库分离验收。
+> v0.18 **实现进度注记（不改协议）**：§7 里程碑 M1（v0.1.0）/ M2（v0.2.0）/ M3（v0.3.0）已交付。M3 落地 `harness-security`（凭据加密存储 + 审批策略引擎 + 密钥遮蔽，§13）、`harness-server`（§24 JSON-RPC 2.0 over WebSocket，L2 接入形态就绪）、`EventBus` + `HookRegistry`（§5.1/§22）、工具流水线 `approval` 阶段接通（§23 第 4 阶段）、figment 五层配置层叠（§21）；事件新增 `approval/request@1` / `approval/decision@1`（§17.3）。协议 kind 与错误码集合只增不改，向后兼容。
 > v0.9 细化工具 schema 与注册表（28）、配置 schema（29）、插件 WIT 接口（30）。
 > 参考：DeepSeek Harness 的架构（会话事件溯源、一切皆插件、能力 Seam、Profile/组合包分层），
 > 出处：知识库 → deepseek-harness-原理与架构.md（基于 DSH v0.3.0-rc.4 文档与源码整理）
@@ -209,9 +210,9 @@ turn/end
 
 ## 7. 里程碑路线图
 
-1. **M1 垂直切片**：`harness-core`（Session 日志 + 最小 Agent Loop + 事件清单 v0）+ 一个 LLM 适配器 + 一个工具 + JSONL 持久化 + CLI。跑通"问一句答一句、能调用一个工具"。
-2. **M2 并发与真实工具**：tokio 多会话、流式响应、bash/fs 工具、SQLite 持久化（WAL）、失败/重试/取消事件、**token 计量 + 基础压缩**。
-3. **M3 可替换能力 + 安全基础**：LlmAdapter/Sandbox/Persistence 多实现；事件总线 + 钩子；工具流水线；**凭据存储与注入、审批策略、密钥遮蔽**。
+1. **M1 垂直切片**（✅ 已完成 · v0.1.0）：`harness-core`（Session 日志 + 最小 Agent Loop + 事件清单 v0）+ 一个 LLM 适配器 + 一个工具 + JSONL 持久化 + CLI。跑通"问一句答一句、能调用一个工具"。
+2. **M2 并发与真实工具**（✅ 已完成 · v0.2.0）：tokio 多会话、流式响应、bash/fs 工具、SQLite 持久化（WAL）、失败/重试/取消事件、**token 计量 + 基础压缩**。
+3. **M3 可替换能力 + 安全基础**（✅ 已完成 · v0.3.0）：LlmAdapter/Sandbox/Persistence 多实现；事件总线（`EventBus`）+ 钩子（`HookRegistry`）；工具流水线（`approval` 阶段接通）；**凭据存储与注入（`EncryptedFileStore`）、审批策略（`ApprovalEngine`）、密钥遮蔽（`secret_mask`）**；figment 五层配置层叠（§21）；`harness-server` 落地 §24 JSON-RPC 2.0 over WebSocket（L2 接入形态就绪）。
 4. **M4 插件系统 + 编排**：wasmtime 插件宿主 + WIT + 能力声明/校验；静态注册宏；**子 agent（fork/spawn）+ agent 团队**。
 5. **M5 前端形态 + 接入认证**：axum server + Web UI + Tauri 桌面 + SDK/MCP 协议外露；**接入认证与租户识别起步**。
 6. **M6 平台化 + 打磨**：**多租户隔离、事件 schema 迁移链、OTel 指标/审计、回放与契约测试门**；Profile 层叠配置。

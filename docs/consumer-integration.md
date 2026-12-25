@@ -1,22 +1,22 @@
-# 外部消费者集成指南（Harness M2）
+# 外部消费者集成指南（Harness M3）
 
 > 面向对象：任何以独立代码库形态依赖 `open-harness` 的产品工程（架构文档 §31 举了一个消费者示例；本文保持产品中立，措辞遵循 §35.2）。
 >
-> 对应 harness 版本：`0.2.0`（milestone **M2**）。协议设计基线：架构文档 v0.17。
+> 对应 harness 版本：`0.3.0`（milestone **M3**）。协议设计基线：架构文档 v0.18。
 
 ---
 
 ## 1. 依赖形态（§35.4 三层次）
 
-| 层次 | 通道 | 当前状态（M2） |
+| 层次 | 通道 | 当前状态（M3） |
 |---|---|---|
 | L1 · 嵌入式库 | 消费者 `Cargo.toml` 直接依赖本仓库 crate，同进程调用 | **已就绪** |
-| L2 · 本地服务 | `harness-server` 起 axum + JSON-RPC 2.0 over WebSocket，SDK 走 §24 方法 | 计划 M3 |
+| L2 · 本地服务 | `harness-server` 起 axum + JSON-RPC 2.0 over WebSocket，SDK 走 §24 方法 | **已就绪**（M3） |
 | L3 · 运行时宿主 | Bundle / Profile / OTA（§10.1、§11） | 计划 M4+ |
 
-M2 期间 L1 仍是唯一可用形态（多会话并发 / 持久化 / 流式 / 工具 / 计量均已就绪）；M2 起会话真源是 SQLite（WAL），JSONL 仅作导出格式（§7）。L2 / L3 的对外契约本文 §5 / §6 已提前列出，消费者可据此预埋适配层，但**不要**在生产代码里假设其可用。
+M3 起 L1（多会话并发 / 持久化 / 流式 / 工具 / 计量）与 L2（跨进程 JSON-RPC 通道 `harness-server`：session / event / tools / approval / admin 方法）均可用；会话真源仍是 SQLite（WAL），JSONL 仅作导出格式（§7）。安全基础（凭据加密存储、审批策略、密钥遮蔽，§13）随 `harness-security` 落地，工具流水线的 `approval` 阶段已接通。L3 的对外契约本文 §6 已提前列出，消费者可据此预埋适配层，但**不要**在生产代码里假设其可用。
 
-**选型对齐**（与架构文档 §26 一致）：tokio 1.x · sqlx 0.9（仅 SQLite，default-features off） · reqwest 0.12（rustls） · thiserror 2.x · async-trait 0.1 · tracing 0.1 · figment 0.10（保留依赖但未接入） · rustls（不用 openssl）。
+**选型对齐**（与架构文档 §26 一致）：tokio 1.x · sqlx 0.9（仅 SQLite，default-features off） · reqwest 0.12（rustls） · thiserror 2.x · async-trait 0.1 · tracing 0.1 · figment 0.10（M3 已接入五层配置层叠，§21） · axum 0.7（`ws`，仅 `harness-server`） · rustls（不用 openssl）。
 
 > 持久化栈不用 rusqlite：M2 的会话写入在 async 上下文里，sqlx 0.9 提供原生 async + WAL PRAGMA 控制。
 >
@@ -32,25 +32,29 @@ M2 期间 L1 仍是唯一可用形态（多会话并发 / 持久化 / 流式 / �
 
 ```toml
 [workspace.dependencies]
-harness-core    = { version = "0.2", default-features = false }
-harness-llm     = { version = "0.2", features = ["openai"] }
-harness-tools   = { version = "0.2" }
-harness-persist = { version = "0.2" }
-harness-sandbox = { version = "0.2" }
-harness-context = { version = "0.2" }
+harness-core    = { version = "0.3", default-features = false }
+harness-llm     = { version = "0.3", features = ["openai"] }
+harness-tools   = { version = "0.3" }
+harness-persist = { version = "0.3" }
+harness-sandbox = { version = "0.3" }
+harness-context = { version = "0.3" }
+harness-security = { version = "0.3" }
 ```
 
 或按 crate 引用：
 
 ```toml
 [dependencies]
-harness-core    = "0.2"
-harness-llm     = { version = "0.2", default-features = false }
-harness-tools   = "0.2"
-harness-persist = "0.2"
-harness-sandbox = "0.2"
-harness-context = "0.2"
+harness-core    = "0.3"
+harness-llm     = { version = "0.3", default-features = false }
+harness-tools   = "0.3"
+harness-persist = "0.3"
+harness-sandbox = "0.3"
+harness-context = "0.3"
+harness-security = "0.3"
 ```
+
+L2 通道由 `harness-server`（`harness-core` / `harness-llm` / `harness-tools` / `harness-persist` / `harness-sandbox` / `harness-context` / `harness-security` 之上的薄层）提供，消费者通过 `harness-server` 二进制（`--host/--port/--profile/--token`，无 token 时需显式 `--insecure`）以进程外方式接入，无需把它当库依赖。
 
 实现 crate（`harness-tools` / `harness-persist` / `harness-sandbox` / `harness-context`）只依赖 `harness-core`，彼此之间没有依赖；`harness-core` 也不会反向依赖任何实现 crate。因此消费者可以只换持久化后端、只换沙箱后端，或自带 `SessionPersistence` / `Sandbox` / `Compaction` 实现。
 
@@ -63,7 +67,7 @@ harness-context = "0.2"
 
 **约定**
 
-- 版本号区间用语义化（`^0.2` 隐含 `>=0.2.0, <0.3.0`）；`0.x` 阶段的破坏性变更走 minor 号（M2 的 `SessionLog → Session`、`append` 变 async 即走此规则，见 §8）。
+- 版本号区间用语义化（`^0.3` 隐含 `>=0.3.0, <0.4.0`）；`0.x` 阶段的破坏性变更走 minor 号（M2 的 `SessionLog → Session`、`append` 变 async 即走此规则，见 §8）。
 - **MSRV = Rust 1.94**（`workspace.package.rust-version`），由依赖树本身决定（`sqlx` 0.9 要求 1.94，否则 `uuid` 1.30 要求 1.89）；CI 有 `msrv` job 跑 `cargo +1.94 check --workspace --all-targets --locked`。提高 MSRV 走 minor。
 - **许可**：`MIT OR Apache-2.0` 双许可（正文见仓库根 `LICENSE-MIT` / `LICENSE-APACHE`），消费者自行选一即可使用、修改、再分发；无 CLA，提 PR 默认按同一双许可回流。
 - **协议版本 ≠ 实现版本**：事件 payload 的 `@n` 后缀（`turn/start@1`）只随架构文档递增，与本 crate 版本独立。
@@ -161,7 +165,7 @@ let out = handle.join().await?;   // 收尾：本轮真正的 TurnOutcome
 
 | 类型 / 函数 | 作用 |
 |---|---|
-| `HarnessConfig::load()` | defaults + `HARNESS_*` env 覆盖（§21 完整 profile 层叠留 M3） |
+| `HarnessConfig::load()` | defaults + `HARNESS_*` env 覆盖；M3 新增 `HarnessConfig::load_layered(profile, overrides)` 走§21 五层叠（defaults → profile TOML → user TOML → env → CLI） |
 | `SessionManager::{new, open, list, get, cancel, recover, export_jsonl}` | 会话生命周期；进程内缓存 `Arc<Session>` |
 | `Session::{open, append, read_all, derive_history, subscribe, try_begin_turn, record_usage}` | 追加（seq/ts 由后端事务分配）+ 投影派生 + 事件广播 + BUSY 闸 |
 | `SessionPersistence`（trait） | 自带后端的桥接口；`SqlitePersistence` / `InMemoryPersistence` 已提供 |
@@ -200,7 +204,7 @@ pub struct SessionEvent {
 }
 ```
 
-**已支持的 payload kind**（12 类）：
+**已支持的 payload kind**（14 类，M3 新增末行两类审批事件）：
 
 ```
 turn/start@1        turn/end@1
@@ -209,6 +213,7 @@ user/message@1      assistant/message@1
 assistant/attempt@1 tool/call@1
 tool/result@1       request/header@1
 request/context@1   compaction/apply@1
+approval/request@1  approval/decision@1
 ```
 
 `assistant/attempt@1` 在重试 / 不可重试失败 / 取消三种时机发出；`compaction/apply@1` 只在历史超窗口预算时发出，默认 `window_tokens = 128_000` 下 mock 场景不会触发，因此消费者的金标准测试不必断言它们。
@@ -221,16 +226,16 @@ request/context@1   compaction/apply@1
 
 ## 6. RPC 方法清单（§24）——里程碑映射
 
-M2 期间仍**无 JSON-RPC 服务**（L2 未落地）；下表供消费者预算前端 / 服务侧适配层。注意“未实现”仅指 RPC 通道——列中的能力已在库 / CLI 层可用（如 `session/list`、`session/cancel`、`session/export`、`event/subscribe` 对应 `Session::subscribe`、`tools/list`）。
+M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下表标 **已实现（M3）** 的方法可直接对接；其余组仍按计划里程碑预留。错误码复用 `harness_core::error::codes`（含 `UNAUTHORIZED` / `SCOPE_DENIED` / `APPROVAL_REQUIRED=1004` 等）。
 
-| 组 | 方法 | M2 | 计划里程碑 |
+| 组 | 方法 | M3 | 计划里程碑 |
 |---|---|---|---|
-| Session | `session/start` `session/get` `session/list` `session/send` `session/cancel` `session/export` | 未实现 | M3 |
-| Event | `event/subscribe` | 未实现 | M3 |
-| Tool | `tools/list` `tools/call` | 未实现 | M3 |
-| Approval | `approval/respond` | 未实现 | M4（§13 完整版） |
+| Session | `session/start` `session/get` `session/list` `session/send` `session/cancel` `session/export` | **已实现** | — |
+| Event | `event/subscribe` | **已实现** | — |
+| Tool | `tools/list` `tools/call` | **已实现** | — |
+| Approval | `approval/respond` | **已实现**（策略引擎 + pending resolve） | M4（§13 更完整规则 UI） |
+| Admin | `health/ping` `config/get`（脱敏） | **已实现** | — |
 | Update | `update/status` `update/trigger` `update/rollback` | 未实现 | M5（§11 OTA） |
-| Admin | `health/ping` `config/get` | 未实现 | M3 |
 | Intent | `intent/create` `intent/get` `intent/list` `intent/update` | 类型已在 §14 定义；RPC 未实现 | M6（§31.3-⑤） |
 | Task | `task/list` `task/get` `task/state/set` | 类型已在 §14 定义；RPC 未实现 | M6 |
 | Attribution | `attribution/lookup` `attribution/history` | 未实现 | M7（§32） |
@@ -238,13 +243,13 @@ M2 期间仍**无 JSON-RPC 服务**（L2 未落地）；下表供消费者预算
 | Replay | `replay/start` `replay/status` `replay/diff` `replay/promote` | 未实现 | M8（§34） |
 | Checkpoint | `checkpoint/set` `checkpoint/clear` `checkpoint/release` | 未实现 | M6 |
 
-错误码 `1001–1012`（§24.2）已在 `harness_core::error::codes` 全部声明（含 M2 用上的 `BUSY=1007`、`REPLAY_READONLY=1010`）；M3 起 RPC 层直接复用。
+错误码 `1001–1012`（§24.2）已在 `harness_core::error::codes` 全部声明（含 `BUSY=1007`、`APPROVAL_REQUIRED=1004`、`REPLAY_READONLY=1010`）；M3 的 RPC 层直接复用。
 
 ---
 
 ## 7. SDK 计划签名（§26）
 
-TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SDK 可用**。消费者若需要 TypeScript 侧对接，暂时只能通过自有 HTTP 网关 + `session export` 导出的 JSONL 帧。§26 完整方法清单参考架构文档；本仓库不重复。
+M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-server` 二进制：`harness-server [--host] [--port] [--profile] [--token|--insecure]`），消费者可直接用任意 WebSocket 客户端按 §24 方法对接。但封装好的 TS SDK 包 `@open-harness/sdk` 仍未发布（计划 M4）；在此之前，TypeScript 侧可自行实现一层薄 WebSocket JSON-RPC 客户端，或通过 `session/export` 导出的 JSONL 帧做离线对接。§26 完整方法签名参考架构文档；本仓库不重复。
 
 ---
 
@@ -252,14 +257,14 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
 
 - 语义化版本：`MAJOR.MINOR.PATCH`，`0.x` 阶段破坏性变更走 minor 递增。
 - 事件 payload `kind@n` 独立版本化；升级规则：**同 kind 号内保持向后兼容**，破坏性字段变更走 `kind@(n+1)`，同时至少保留一个 minor 周期的双写窗口。
-- 消费者在 `Cargo.toml` 里声明 `harness-core = "^0.2"`；harness 侧 CI 会跑 `cargo check --locked` 保证同 minor 区间内不出现编译破坏。
+- 消费者在 `Cargo.toml` 里声明 `harness-core = "^0.3"`；harness 侧 CI 会跑 `cargo check --locked` 保证同 minor 区间内不出现编译破坏。
 - `harness-cli` 二进制对外接口（子命令 / flag）视同 API，破坏性变更走 minor。
 
 **`0.1.0 → 0.2.0`（M2）的破坏性变更清单**
 
 | 变更 | M1 形态 | M2 形态 | 迁移动作 |
 |---|---|---|---|
-| 会话类型 | `SessionLog`（`Mutex<File>` 追加 JSONL） | `Session`（绑定 `Arc<dyn SessionPersistence>`） | `#[deprecated] pub use Session as SessionLog` 过渡别名仍在，M3 移除 |
+| 会话类型 | `SessionLog`（`Mutex<File>` 追加 JSONL） | `Session`（绑定 `Arc<dyn SessionPersistence>`） | `#[deprecated] pub use Session as SessionLog` 过渡别名仍在（M3 保留一个双写窗口，计划 M4 移除） |
 | 追加事件 | `fn append(&self, …) -> Result<()>`（同步） | `async fn append(…)`，seq / ts 由后端事务分配 | 调用点加 `.await`；删除自维护的序号计数器 |
 | 会话管理 | `SessionManager::new(&dir)` | `SessionManager::new(Arc<dyn SessionPersistence>)` | 先 `SqlitePersistence::open(path).await` 再构造 |
 | 存储真源 | `sessions/*.jsonl` 逐文件 | SQLite（WAL）单文件，JSONL 降级为导出 / 导入编解码 | 不要再拼 `*.jsonl` 路径，改用 `SessionManager::export_jsonl` / `harness_persist::import_jsonl_file` |
@@ -268,28 +273,38 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
 
 新增 crate（`harness-persist` / `harness-sandbox` / `harness-context`）都是可选依赖，只换其中一个不会牵动其它 crate 的 API。事件 kind 集合只增不改：`@1` 后缀字段在 M2 保持向后兼容，新增 `assistant/attempt@1`、`compaction/apply@1` 两类。
 
+**`0.2.0 → 0.3.0`（M3）的变更清单（均为新增，无破坏性）**
+
+| 变更 | 形态 | 迁移动作 |
+|---|---|---|
+| 新 crate `harness-security` | 凭据加密存储（`EncryptedFileStore`）+ 审批引擎（`ApprovalEngine`）+ 密钥遮蔽（`secret_mask`） | 可选依赖；不开启审批时默认策略仍可 `AutoAllow` |
+| 新 crate `harness-server` | L2 JSON-RPC 2.0 over WebSocket 服务端 | 二进制接入（`harness-server --token <t>`），非库依赖 |
+| 事件总线 / 钩子 | `Session` 内部 `broadcast` 抽象为 `EventBus`；新增 `HookRegistry`（§22 拦截点） | 只读 API 兼容；需要拦截的工具 / loop 消费者可注册 `Hook` |
+| 新增事件 kind | `approval/request@1`、`approval/decision@1` | 消费者可安全忽略未知 kind；金标准测试若严格等 kind 集合需同步 |
+| 配置层叠 | `HarnessConfig::load_layered(profile, cli_overrides)` 走§21 五层（figment） | `load()` 行为不变（仍 defaults + env）；新代码可选用 `load_layered` |
+
 ---
 
-## 9. 当前 M2 已知未收口项（供消费者预留）
+## 9. 当前 M3 已知未收口项（供消费者预留）
 
 | 项 | 状态 | 影响 |
 |---|---|---|
 | 投影性能 | 缓存路径达标（release 下 1 万事件 warm derive ≈ 13–21 ms，§20 门 100 ms）；**冷启动全量重放 ≈ 218 ms** 仍高于 §20 | 进程首次 `derive_history` 会走冷路径；消费者若想避开，自己保持 `session_projection` 不被 invalidate（或等 M8 的快照机制） |
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
 | 事件 `parent_event_id` | 写入通道已在 `Session::append_with_parent` 就绪，loop 仍不写 | 轨迹 DAG 视图在 §31.3-① 落地后才有意义 |
-| Scope 树（§16） | M2 恒 `local/default`，仅作为列存进 `events` / `session_meta` | 多租户鉴权走消费者自己那一层 |
-| 工具审批（§13） | 流水线保留 `PipelineStage::Approval` 位但不使能 | 危险工具目前靠默认关闭 + 沙箱兜底，消费者不要把它当审批 |
+| Scope 树（§16） | M3 仅做二分：默认 `local/default` 与 auth 传入的单一 foreign scope；server 端 manager 打开的会话恒为默认 scope | 完整 scope 树 + 多级鉴权（§16）在 M4+ 落地；多租户鉴权目前仍主要由消费者上层负责 |
+| 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留 M4 |
 | 压缩策略 | 只有 `BasicCompaction`（无 LLM、确定性折叠早期消息） | 需要语义摘要的消费者自带 `impl Compaction`；`ToolResultPrune` / `ImageOffload` 仅占枚举位 |
-| JSON-RPC 服务（§24） | 未落地（M3） | 能力已在库 / CLI 层可用，但没有跨进程通道 |
-| `replay_snapshots` 表 | 仅建表（§15.1 预留） | M2 不写入，消费者不要依赖其内容 |
-| Profile 层叠 / figment（§21） | 未接入 | 配置仍是 defaults + `HARNESS_*` env 覆盖，无 TOML 层叠 |
+| TS SDK（§26） | 未发布（M3 仅交付 Rust `harness-server`） | TypeScript 侧需自实现薄 WebSocket JSON-RPC 客户端 |
+| `replay_snapshots` 表 | 仅建表（§15.1 预留） | M3 不写入，消费者不要依赖其内容 |
+| Profile 层叠 / figment（§21） | **M3 已接入**：defaults → profile TOML → user TOML → env → CLI 五层 | 更复杂的 profile include / schema 校验可继续演进 |
 
 ---
 
 ## 10. 参考位置
 
-- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.17
-  - §3 crate 布局 · §14 数据结构 · §17 事件 · §22 Agent Loop · §24 RPC · §26 SDK · §29 配置 · §35 代码库边界
+- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.18
+  - §3 crate 布局 · §13 安全 · §14 数据结构 · §17 事件 · §21 配置 · §22 Agent Loop · §24 RPC · §26 SDK · §35 代码库边界
 - 源码入口：
   - 事件模型 [`crates/harness-core/src/event/mod.rs`](../crates/harness-core/src/event/mod.rs)
   - 会话（投影 + BUSY 闸 + 广播）[`crates/harness-core/src/session/mod.rs`](../crates/harness-core/src/session/mod.rs)
@@ -299,7 +314,10 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
   - 上下文契约（estimator / budget / compaction）[`crates/harness-core/src/context.rs`](../crates/harness-core/src/context.rs) → 实现 [`crates/harness-context/src/compaction.rs`](../crates/harness-context/src/compaction.rs)、[`crates/harness-context/src/spill.rs`](../crates/harness-context/src/spill.rs)
   - 沙箱契约 [`crates/harness-sandbox/src/lib.rs`](../crates/harness-sandbox/src/lib.rs) → [`local.rs`](../crates/harness-sandbox/src/local.rs) / [`bwrap.rs`](../crates/harness-sandbox/src/bwrap.rs)
   - 工具流水线 [`crates/harness-tools/src/pipeline.rs`](../crates/harness-tools/src/pipeline.rs)、工具桥 [`crates/harness-tools/src/invoker.rs`](../crates/harness-tools/src/invoker.rs)
-- 端到端示例：[`crates/harness-cli/tests/e2e.rs`](../crates/harness-cli/tests/e2e.rs) 的 `golden_mock_chat_emits_expected_event_sequence`（SQLite 落盘 + 重新打开读回）与 `cli_exported_file_imports_back_event_for_event`（导出帧再导入）；§20 投影延迟基准在 [`crates/harness-persist/tests/projection.rs`](../crates/harness-persist/tests/projection.rs)
+  - 事件总线 [`crates/harness-core/src/event_bus.rs`](../crates/harness-core/src/event_bus.rs)、钩子 [`crates/harness-core/src/hooks.rs`](../crates/harness-core/src/hooks.rs)
+  - 安全（凭据 / 审批 / 遮蔽）[`crates/harness-security/src/credentials.rs`](../crates/harness-security/src/credentials.rs)、[`approval.rs`](../crates/harness-security/src/approval.rs)、[`mask.rs`](../crates/harness-security/src/mask.rs)
+  - L2 服务（§24）[`crates/harness-server/src/lib.rs`](../crates/harness-server/src/lib.rs) → 路由 [`ws.rs`](../crates/harness-server/src/ws.rs)、编解码 [`rpc.rs`](../crates/harness-server/src/rpc.rs)、方法 [`handlers/`](../crates/harness-server/src/handlers/)
+- 端到端示例：[`crates/harness-cli/tests/e2e.rs`](../crates/harness-cli/tests/e2e.rs) 的 `golden_mock_chat_emits_expected_event_sequence`（SQLite 落盘 + 重新打开读回）与 `cli_exported_file_imports_back_event_for_event`（导出帧再导入）；§20 投影延迟基准在 [`crates/harness-persist/tests/projection.rs`](../crates/harness-persist/tests/projection.rs)；M3 L2 端到端（认证 / session 生命周期 / 审批 / 跨 scope 拒付 / 100 并发订阅无丢事件）在 [`crates/harness-server/tests/e2e.rs`](../crates/harness-server/tests/e2e.rs)
 
 ---
 
@@ -312,3 +330,4 @@ TS SDK（`@open-harness/sdk`）与 RPC 同步发布，规划 M3。**M2 仍无 SD
 | M2 收口 | 0.2.0 | MSRV 校正（依赖树实测）+ CI `msrv` job；新增 §20 投影延迟基准，冷启动全量重放的超标值写进 §9 |
 | 依赖升级 | 0.2.0 | `sqlx` 0.8 → 0.9（`libsqlite3-sys` 0.30 → 0.40），清掉 RUSTSEC-2026-0459 并把 `[advisories]` 纳入 CI；MSRV 随之 → 1.94 |
 | 许可正文 | 0.2.0 | 补上 `LICENSE-APACHE` / `LICENSE-MIT`（之前只有 `license = "MIT OR Apache-2.0"` 声明，无正文），§2 写明双许可与无 CLA |
+| M3 | 0.3.0 | 新增 `harness-security`（凭据加密 / 审批引擎 / 密钥遮蔽）与 `harness-server`（§24 JSON-RPC 2.0 over WebSocket，L2 就绪）；`EventBus` + `HookRegistry` 抽取；工具流水线 `approval` 阶段接通；figment 五层配置层叠（`load_layered`）+ CLI `--profile/--set`；事件新增 `approval/request@1` / `approval/decision@1`；§1/§2/§6/§7/§8/§9/§10 同步至 M3 |

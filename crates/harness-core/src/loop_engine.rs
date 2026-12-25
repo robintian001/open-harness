@@ -12,11 +12,12 @@
 //! those are abstracted behind `LlmAdapter` (from `crate::llm`) and
 //! `ToolInvoker` (defined here and implemented in `harness-tools`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde_json::{Map as JsonMap, Value as JsonValue};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,7 @@ use crate::event::payload::{
     UserMessagePayload,
 };
 use crate::event::SessionEvent;
+use crate::hooks::{HookOutcome, HookPoint, HookRegistry};
 use crate::ids::{AgentId, CompactionId, MessageId, StepId, ToolCallId, TurnId};
 use crate::llm::{ChatChunk, ChatRequest, LlmAdapter, LlmError, ToolSpec};
 use crate::session::Session;
@@ -83,6 +85,9 @@ pub enum LoopError {
 /// which is why they travel on a channel instead of becoming a new event kind
 /// (§17.2 has no stream events; §22 `assistant/stream` is a hook, not an event).
 #[derive(Debug, Clone)]
+// The `Event` variant is intentionally inline: it is the common case on the
+// streaming path and boxing it would force a deref/clone at every consumer.
+#[allow(clippy::large_enum_variant)]
 pub enum TurnUpdate {
     /// Copy of an event that was just appended to the log.
     Event(SessionEvent),
@@ -197,6 +202,9 @@ pub struct AgentLoop {
     /// What to do when the history no longer fits. `None` never rewrites the
     /// context (§12).
     pub compaction: Option<Arc<dyn Compaction>>,
+    /// Named interception points observed by the loop (§22, §23). `None` runs
+    /// the loop with no hook overhead.
+    pub hooks: Option<Arc<HookRegistry>>,
 }
 
 /// Per-turn event collector.
@@ -279,7 +287,15 @@ impl AgentLoop {
             context: ContextConfig::default(),
             estimator: Arc::new(CharRatioEstimator::new()),
             compaction: None,
+            hooks: None,
         }
+    }
+
+    /// Attach a [`HookRegistry`] so the loop fires the §22/§23 interception
+    /// points (`agent/pre-step`, `tools/pre-execute`, `tools/post-execute`).
+    pub fn with_hooks(mut self, hooks: Arc<HookRegistry>) -> Self {
+        self.hooks = Some(hooks);
+        self
     }
 
     /// Inject the §12 measurement (§29 wiring lives in `harness-context`).
@@ -443,6 +459,21 @@ impl AgentLoop {
                 compacted |= applied;
             }
 
+            // §22 `agent/pre-step`: a rejection stops the loop before the step
+            // runs; the turn still closes normally (no invented output).
+            if let Some(reg) = &self.hooks {
+                if let HookOutcome::Reject(_) = reg
+                    .run(
+                        HookPoint::AgentPreStep,
+                        json!({"step": step_count, "turn_id": turn_id.to_string()}),
+                    )
+                    .await
+                {
+                    step_count = step_count.saturating_sub(1);
+                    break;
+                }
+            }
+
             let step_id = StepId::new();
             rec.emit(EventPayload::StepStart(
                 crate::event::payload::StepStartPayload {
@@ -552,6 +583,35 @@ impl AgentLoop {
                 .await?;
             }
 
+            // §23 `tools/pre-execute`: a rejection short-circuits a call into an
+            // error result (never invoked); a modification rewrites the
+            // arguments handed to the tool. Name is kept for the post-execute
+            // hook, which only sees the tool_call_id coming back from the task.
+            let mut pre_reject: HashMap<ToolCallId, String> = HashMap::new();
+            let mut pre_args: HashMap<ToolCallId, JsonValue> = HashMap::new();
+            let mut names: HashMap<ToolCallId, String> = HashMap::new();
+            for tr in &tool_refs {
+                names.insert(tr.tool_call_id, tr.name.clone());
+                if let Some(reg) = &self.hooks {
+                    let data = json!({
+                        "tool_name": tr.name,
+                        "tool_call_id": tr.tool_call_id.to_string(),
+                        "arguments": tr.arguments,
+                    });
+                    match reg.run(HookPoint::ToolsPreExecute, data).await {
+                        HookOutcome::Reject(reason) => {
+                            pre_reject.insert(tr.tool_call_id, reason);
+                        }
+                        HookOutcome::Modified(d) => {
+                            if let Some(args) = d.get("arguments") {
+                                pre_args.insert(tr.tool_call_id, args.clone());
+                            }
+                        }
+                        HookOutcome::Proceed => {}
+                    }
+                }
+            }
+
             let permits = Arc::new(tokio::sync::Semaphore::new(
                 self.max_tool_concurrency.max(1),
             ));
@@ -559,8 +619,15 @@ impl AgentLoop {
             let mut awaiting: Vec<ToolCallId> = Vec::new();
             for tr in &tool_refs {
                 let id = tr.tool_call_id;
+                // A pre-execute rejection is answered below without invoking.
+                if pre_reject.contains_key(&id) {
+                    continue;
+                }
                 let name = tr.name.clone();
-                let arguments = tr.arguments.clone();
+                let arguments = pre_args
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| tr.arguments.clone());
                 let tools = self.tools.clone();
                 let permits = permits.clone();
                 awaiting.push(id);
@@ -583,6 +650,25 @@ impl AgentLoop {
                     let outcome = tools.invoke(&name, arguments).await;
                     (id, outcome)
                 });
+            }
+            // Answer rejected calls immediately; their `tool/call@1` is already
+            // on the log and must not dangle unanswered (§15).
+            for tr in &tool_refs {
+                if let Some(reason) = pre_reject.get(&tr.tool_call_id) {
+                    rec.emit(EventPayload::ToolResult(ToolResultPayload {
+                        tool_call_id: tr.tool_call_id,
+                        status: ToolResultStatus::Error,
+                        output: Content::text(reason.clone()),
+                        truncated: false,
+                        duration_ms: 0,
+                        error: Some(ErrorInfo::new(
+                            crate::error::codes::APPROVAL_REQUIRED,
+                            reason.clone(),
+                            false,
+                        )),
+                    }))
+                    .await?;
+                }
             }
             // Results are collected as they finish. A cancellation wins over a
             // finished task (biased) so stopping is prompt, and every
@@ -632,6 +718,9 @@ impl AgentLoop {
                                 )
                             }
                         };
+                        let outcome = self
+                            .run_post_execute(names.get(&tool_call_id), tool_call_id, outcome)
+                            .await;
                         rec.emit(tool_result_event(tool_call_id, &outcome)).await?;
                     }
                 }
@@ -760,6 +849,39 @@ impl AgentLoop {
             "compacted the derived history (§12)"
         );
         Ok((session.derive_history().await?, true))
+    }
+
+    /// §23 `tools/post-execute`: let a hook rewrite or reject a completed
+    /// invocation before its `tool/result@1` reaches the log.
+    async fn run_post_execute(
+        &self,
+        name: Option<&String>,
+        tool_call_id: ToolCallId,
+        mut outcome: InvokeOutcome,
+    ) -> InvokeOutcome {
+        let (Some(reg), Some(name)) = (&self.hooks, name) else {
+            return outcome;
+        };
+        let data = json!({
+            "tool_name": name,
+            "tool_call_id": tool_call_id.to_string(),
+            "content": outcome.content,
+            "status": if outcome.status == InvokeStatus::Ok { "ok" } else { "error" },
+        });
+        match reg.run(HookPoint::ToolsPostExecute, data).await {
+            HookOutcome::Modified(d) => {
+                if let Some(c) = d.get("content").and_then(|v| v.as_str()) {
+                    outcome.content = c.to_string();
+                }
+            }
+            HookOutcome::Reject(reason) => {
+                outcome.status = InvokeStatus::Error;
+                outcome.error = Some(reason.clone());
+                outcome.content = reason;
+            }
+            HookOutcome::Proceed => {}
+        }
+        outcome
     }
 
     fn build_messages(&self, history: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -1861,5 +1983,51 @@ mod tests {
         let out = engine.run_turn(&s, "ping").await.unwrap();
         assert!(attempts(&out).is_empty());
         assert_eq!(out.events.len(), 8);
+    }
+
+    /// A hook that halts the loop before any step runs (§22 `agent/pre-step`).
+    struct HaltPreStep;
+    #[async_trait]
+    impl crate::hooks::Hook for HaltPreStep {
+        fn point(&self) -> HookPoint {
+            HookPoint::AgentPreStep
+        }
+        async fn intercept(&self, _ctx: &crate::hooks::HookContext) -> HookOutcome {
+            HookOutcome::Reject("stopped before the step".into())
+        }
+    }
+
+    /// §22 / §25: a pre-step rejection skips the step yet closes the turn
+    /// normally — no `step/start@1`, no invented assistant message.
+    #[tokio::test]
+    async fn pre_step_hook_reject_skips_step_but_ends_turn() {
+        let s = session().await;
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![vec![
+                ChatChunk::TextDelta("should not run".into()),
+                ChatChunk::Done,
+            ]]),
+        });
+        let mut registry = crate::hooks::HookRegistry::new();
+        registry.register(Arc::new(HaltPreStep));
+        let engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default())
+            .with_hooks(Arc::new(registry));
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.steps, 0);
+        // Only the user message, turn/start and turn/end are on the log.
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| matches!(e.payload, EventPayload::StepStart(_))));
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| matches!(e.payload, EventPayload::AssistantMessage(_))));
+        assert!(matches!(
+            out.events.last().unwrap().payload,
+            EventPayload::TurnEnd(_)
+        ));
     }
 }

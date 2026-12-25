@@ -12,6 +12,7 @@ publish       = { workspace = true }
 [dependencies]
 harness-core = { workspace = true }
 harness-sandbox = { workspace = true }
+harness-security = { workspace = true }
 tokio        = { workspace = true }
 futures      = { workspace = true }
 async-trait  = { workspace = true }

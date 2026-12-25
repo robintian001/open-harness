@@ -11,8 +11,8 @@
 
 use crate::error::ErrorInfo;
 use crate::ids::{
-    AgentId, CompactionId, ContentRef, IntentId, IntentVersion, MessageId, ModelId, StepId,
-    ToolCallId, TurnId,
+    AgentId, ApprovalId, CompactionId, ContentRef, IntentId, IntentVersion, MessageId, ModelId,
+    StepId, ToolCallId, TurnId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -269,7 +269,47 @@ pub struct CompactionApplyPayload {
     pub saved_tokens: u32,
 }
 
-/// Discriminated union of every M1 event payload, tagged on-wire by `kind`.
+// --- approval event payloads (§17.3, M3) ---------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalVerdict {
+    Allow,
+    Deny,
+    Timeout,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalActor {
+    User,
+    Policy,
+    System,
+}
+
+/// `approval/request@1` (§17.3): emitted when a tool invocation requires
+/// human or policy confirmation before execution proceeds.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct ApprovalRequestPayload {
+    pub approval_id: ApprovalId,
+    pub tool_call_id: ToolCallId,
+    pub requestor: AgentId,
+    pub reason: String,
+    pub policy: String,
+    pub deadline: i64,
+}
+
+/// `approval/decision@1` (§17.3): emitted once an approval is resolved.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct ApprovalDecisionPayload {
+    pub approval_id: ApprovalId,
+    pub verdict: ApprovalVerdict,
+    pub actor: ApprovalActor,
+}
+
+/// Discriminated union of every event payload, tagged on-wire by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", content = "data")]
 pub enum EventPayload {
@@ -297,6 +337,10 @@ pub enum EventPayload {
     RequestContext(RequestContextPayload),
     #[serde(rename = "compaction/apply@1")]
     CompactionApply(CompactionApplyPayload),
+    #[serde(rename = "approval/request@1")]
+    ApprovalRequest(ApprovalRequestPayload),
+    #[serde(rename = "approval/decision@1")]
+    ApprovalDecision(ApprovalDecisionPayload),
 }
 
 /// Convenience for `(IntentId, IntentVersion)` stored in envelope when set.

@@ -1,0 +1,194 @@
+//! `harness-server` — the cross-process L2 channel: JSON-RPC 2.0 over a
+//! WebSocket (§24, M3).
+//!
+//! A single [`ServerState`] (built by [`ServerBuilder`]) wires the runtime —
+//! [`SessionManager`], [`AgentLoop`], [`EventBus`], tool [`RegistryInvoker`]
+//! and [`ApprovalEngine`] — behind an axum router that exposes one `/ws`
+//! upgrade route. Each connection authenticates, then runs a request loop;
+//! streaming methods push `session/event` / `session/delta` notifications back
+//! over the same socket (§5.4).
+
+pub mod auth;
+pub mod handlers;
+pub mod rpc;
+pub mod state;
+pub mod ws;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::routing::get;
+use axum::Router;
+use tokio::task::JoinHandle;
+
+use harness_context::ContextWiring;
+use harness_core::config::{HarnessConfig, LlmProviderKind};
+use harness_core::error::{CoreError, Result};
+use harness_core::event_bus::EventBus;
+use harness_core::llm::LlmAdapter;
+use harness_core::loop_engine::AgentLoop;
+use harness_core::persist::{InMemoryPersistence, SessionPersistence};
+use harness_core::session::manager::SessionManager;
+use harness_persist::SqlitePersistence;
+use harness_security::ApprovalEngine;
+use harness_tools::{registry_for, Pipeline, RegistryInvoker};
+
+pub use state::ServerState;
+
+/// Assemble a [`ServerState`] from a loaded configuration plus the few pieces a
+/// caller must supply (an LLM adapter and a persistence backend). Everything
+/// else — bus, sandbox, pipeline, approval gate — follows the config.
+pub struct ServerBuilder {
+    config: HarnessConfig,
+    adapter: Option<Arc<dyn LlmAdapter>>,
+    store: Option<Arc<dyn SessionPersistence>>,
+    token: Option<String>,
+}
+
+impl ServerBuilder {
+    pub fn new(config: HarnessConfig) -> Self {
+        Self {
+            config,
+            adapter: None,
+            store: None,
+            token: None,
+        }
+    }
+
+    pub fn adapter(mut self, adapter: Arc<dyn LlmAdapter>) -> Self {
+        self.adapter = Some(adapter);
+        self
+    }
+
+    pub fn store(mut self, store: Arc<dyn SessionPersistence>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
+    }
+
+    pub async fn build(self) -> Result<Arc<ServerState>> {
+        let cfg = Arc::new(self.config);
+
+        let store: Arc<dyn SessionPersistence> = match self.store {
+            Some(s) => s,
+            None => match harness_core::config::StorageBackend::parse(cfg.session.backend.as_str())
+            {
+                Some(harness_core::config::StorageBackend::Memory) => {
+                    Arc::new(InMemoryPersistence::new())
+                }
+                _ => Arc::new(SqlitePersistence::open(&cfg.session.db_path).await?),
+            },
+        };
+
+        let adapter: Arc<dyn LlmAdapter> = match self.adapter {
+            Some(a) => a,
+            None => match cfg.llm.provider {
+                LlmProviderKind::Mock => harness_llm::mock_fs_read("README.md", "(mock reply)"),
+                LlmProviderKind::OpenAi => harness_llm::build_adapter(&cfg.llm)
+                    .map_err(|e| CoreError::Config(e.to_string()))?,
+            },
+        };
+
+        // One shared bus so every hosted session fans out through a single point.
+        let bus = Arc::new(EventBus::with_default_capacity());
+        let wiring = Arc::new(ContextWiring::for_config(&cfg));
+        let manager = Arc::new(
+            SessionManager::with_bus(store, bus.clone())
+                .with_compaction_resolver(wiring.resolver()),
+        );
+
+        // Approval gate mirrors the config default policy; timeout maps to Deny
+        // inside the pipeline (§13).
+        let approval = Arc::new(ApprovalEngine::with_default(
+            cfg.security.approval,
+            Duration::from_secs(cfg.security.approval_timeout_secs),
+        ));
+
+        let registry = Arc::new(registry_for(&cfg));
+        let sandbox = harness_sandbox::build(&cfg.sandbox, cfg.workspace.clone()).await;
+        let pipeline = Pipeline::new(cfg.workspace.clone())
+            .with_sandbox_config(cfg.sandbox.clone())
+            .with_capabilities(&cfg.tools)
+            .with_retry(cfg.retry.clone())
+            .with_sandbox(sandbox)
+            .with_approval(approval.clone())
+            .with_event_bus(bus.clone());
+        let invoker = Arc::new(RegistryInvoker::with_pipeline(registry.clone(), pipeline));
+
+        let engine = Arc::new(
+            wiring
+                .apply_to(AgentLoop::new(
+                    adapter,
+                    invoker.clone() as Arc<dyn harness_core::loop_engine::ToolInvoker>,
+                    &cfg.llm,
+                ))
+                .with_tool_concurrency(cfg.max_tool_concurrency())
+                .with_retry(cfg.retry.clone()),
+        );
+
+        Ok(Arc::new(ServerState {
+            config: cfg,
+            manager,
+            bus,
+            engine,
+            registry,
+            invoker,
+            approval,
+            token: self.token,
+        }))
+    }
+}
+
+/// The axum router: a single WebSocket upgrade endpoint plus a plain health
+/// route so a load balancer can probe without speaking JSON-RPC.
+pub fn router(state: Arc<ServerState>) -> Router {
+    Router::new()
+        .route("/ws", get(ws::route))
+        .route("/health", get(health_http))
+        .with_state(state)
+}
+
+async fn health_http() -> &'static str {
+    "ok"
+}
+
+/// Bind the router on `addr` and spawn the accept loop, returning the resolved
+/// local address (useful with port 0 in tests) and the server task handle.
+pub async fn bind(
+    state: Arc<ServerState>,
+    addr: SocketAddr,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router(state)).await {
+            tracing::error!(error = %e, "harness-server stopped");
+        }
+    });
+    Ok((local, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn builder_assembles_a_usable_state_with_in_memory_store() {
+        let cfg = HarnessConfig::default();
+        let state = ServerBuilder::new(cfg)
+            .store(Arc::new(InMemoryPersistence::new()))
+            .adapter(harness_llm::mock_fs_read("README.md", "hi"))
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(state.registry.len(), 3); // fs.read/write/list
+        assert!(state.approval.pending().is_empty());
+        // Router builds without a listener.
+        let _ = router(state);
+    }
+}

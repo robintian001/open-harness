@@ -33,12 +33,9 @@ use crate::event::payload::{
     UserMessagePayload,
 };
 use crate::event::SessionEvent;
+use crate::event_bus::EventBus;
 use crate::ids::{ContentRef, EventId, ScopeId, SessionId};
 use crate::persist::{Projection, SessionPersistence, SessionStatus};
-
-/// Capacity of the per-session live event channel. A lagging subscriber loses
-/// the oldest updates (broadcast semantics) instead of blocking the loop.
-const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// A session bound to a persistence backend.
 pub struct Session {
@@ -52,7 +49,10 @@ pub struct Session {
     /// Token of the turn that currently holds the slot, so another task — or
     /// the CLI's `session cancel` — can ask it to stop (§22 cancel edge).
     active_cancel: std::sync::Mutex<Option<CancellationToken>>,
-    events_tx: broadcast::Sender<SessionEvent>,
+    /// Live fan-out channel, decoupled from the durable log (§5.1). Shared
+    /// across sessions by the [`SessionManager`](manager::SessionManager) so a
+    /// server has a single broadcast point; a standalone session owns one.
+    bus: Arc<EventBus>,
 }
 
 impl Session {
@@ -70,7 +70,27 @@ impl Session {
             compaction: None,
             turn_lock: tokio::sync::Mutex::new(()),
             active_cancel: std::sync::Mutex::new(None),
-            events_tx: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
+            bus: Arc::new(EventBus::with_default_capacity()),
+        })
+    }
+
+    /// Open a session that publishes onto a shared [`EventBus`] (§5.1) instead
+    /// of a private channel, so several sessions fan out through one bus.
+    pub async fn open_with_bus(
+        store: Arc<dyn SessionPersistence>,
+        id: SessionId,
+        scope: ScopeId,
+        bus: Arc<EventBus>,
+    ) -> Result<Self> {
+        store.ensure_session(id, scope.clone()).await?;
+        Ok(Self {
+            id,
+            scope,
+            store,
+            compaction: None,
+            turn_lock: tokio::sync::Mutex::new(()),
+            active_cancel: std::sync::Mutex::new(None),
+            bus,
         })
     }
 
@@ -129,8 +149,8 @@ impl Session {
             .store
             .append(self.id, &self.scope, payload, parent)
             .await?;
-        // A closed channel just means nobody was listening.
-        let _ = self.events_tx.send(ev.clone());
+        // A bus with no receivers drops the event without affecting the log.
+        self.bus.publish(Arc::new(ev.clone()));
         Ok(ev)
     }
 
@@ -148,9 +168,15 @@ impl Session {
         self.store.latest_seq(self.id).await
     }
 
-    /// Live feed of events appended through this handle.
-    pub fn subscribe(&self) -> broadcast::Receiver<SessionEvent> {
-        self.events_tx.subscribe()
+    /// The live event bus this session publishes onto (§5.1, §22, §24).
+    pub fn event_bus(&self) -> &Arc<EventBus> {
+        &self.bus
+    }
+
+    /// Live feed of events appended through this handle, delegated to the
+    /// shared [`EventBus`].
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<SessionEvent>> {
+        self.bus.subscribe()
     }
 
     /// Claim the right to run a turn, or `None` if one is already running.

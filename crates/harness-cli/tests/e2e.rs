@@ -66,6 +66,8 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
             EventPayload::TurnEnd(_) => "turn/end@1",
             EventPayload::AssistantAttempt(_) => "assistant/attempt@1",
             EventPayload::CompactionApply(_) => "compaction/apply@1",
+            EventPayload::ApprovalRequest(_) => "approval/request@1",
+            EventPayload::ApprovalDecision(_) => "approval/decision@1",
         })
         .collect();
 

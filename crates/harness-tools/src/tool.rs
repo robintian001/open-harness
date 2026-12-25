@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::event_bus::EventBus;
 use harness_sandbox::SandboxSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,9 @@ pub struct ToolContext<'a> {
     /// Limits resolved by the §23 `sandbox_prepare` stage. A tool that runs
     /// anything outside the process inherits these instead of picking its own.
     pub sandbox_spec: SandboxSpec,
+    /// Live fan-out bus the §23 approval stage publishes `approval/*` events
+    /// onto (§5.1, §13). `None` when the host wires no event stream.
+    pub event_bus: Option<&'a EventBus>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -55,6 +59,7 @@ impl<'a> ToolContext<'a> {
             scratch_dir: None,
             sandbox: None,
             sandbox_spec: SandboxSpec::default(),
+            event_bus: None,
         }
     }
 

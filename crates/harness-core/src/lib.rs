@@ -7,6 +7,8 @@ pub mod config;
 pub mod context;
 pub mod error;
 pub mod event;
+pub mod event_bus;
+pub mod hooks;
 pub mod ids;
 pub mod llm;
 pub mod loop_engine;
@@ -15,8 +17,8 @@ pub mod session;
 
 pub use chat::{ChatMessage, Role};
 pub use config::{
-    CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig, LlmProviderKind, SessionConfig,
-    ToolConfig,
+    ApprovalPolicy, CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig, LlmProviderKind,
+    SecurityConfig, SessionConfig, ToolConfig,
 };
 pub use context::{
     estimate_history_tokens, Budget, CharRatioEstimator, Compaction, CompactionPlan,
@@ -26,9 +28,11 @@ pub use error::{codes, CoreError, ErrorInfo, FrameError, Result};
 pub use event::{
     decode_line, encode_line, Content, EventBuilder, EventPayload, SessionEvent, MAX_FRAME_LEN,
 };
+pub use event_bus::{EventBus, ScopeSubscriber};
+pub use hooks::{Hook, HookContext, HookOutcome, HookPoint, HookRegistry};
 pub use ids::{
-    AgentId, BranchId, CompactionId, ContentRef, EventId, IntentId, IntentVersion, MessageId,
-    ModelId, ScopeId, SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId,
+    AgentId, ApprovalId, BranchId, CompactionId, ContentRef, EventId, IntentId, IntentVersion,
+    MessageId, ModelId, ScopeId, SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId,
 };
 pub use persist::{
     InMemoryPersistence, Projection, RecoveryReport, SessionMeta, SessionPersistence, SessionStatus,

@@ -1,0 +1,43 @@
+[package]
+name          = "harness-server"
+description   = "Cross-process L2 channel: JSON-RPC 2.0 over WebSocket (§24, M3)"
+version       = { workspace = true }
+edition       = { workspace = true }
+rust-version  = { workspace = true }
+license       = { workspace = true }
+authors       = { workspace = true }
+repository    = { workspace = true }
+publish       = { workspace = true }
+
+[[bin]]
+name = "harness-server"
+path = "src/main.rs"
+
+[dependencies]
+tokio       = { workspace = true }
+futures     = { workspace = true }
+async-trait = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid        = { workspace = true }
+base64      = { workspace = true }
+clap        = { workspace = true }
+
+# HTTP + WebSocket frame (§24). axum owns the server socket; its `ws` feature
+# gives the upgrade, so the client side of the e2e tests uses tokio-tungstenite.
+axum = { workspace = true }
+
+harness-core    = { workspace = true }
+harness-llm     = { workspace = true }
+harness-tools   = { workspace = true }
+harness-persist = { workspace = true }
+harness-sandbox = { workspace = true }
+harness-context = { workspace = true }
+harness-security = { workspace = true }
+
+[dev-dependencies]
+tokio-tungstenite = { workspace = true }
+tempfile          = { workspace = true }

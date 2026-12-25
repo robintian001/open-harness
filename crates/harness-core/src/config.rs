@@ -3,7 +3,7 @@
 //! Loading order: defaults → profile TOML (optional) → env (`HARNESS_*`).
 //! Full profile / bundle resolution lands with §21 in later milestones.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ids::ModelId;
 use schemars::JsonSchema;
@@ -77,6 +77,36 @@ pub struct SessionConfig {
     /// Only used by the SQLite backend; relative paths resolve against the
     /// current working directory.
     pub db_path: PathBuf,
+    /// Optional ceiling on how long a checkpoint write may block; `None` lets
+    /// the store fall back to its own default. Serialized as whole seconds so
+    /// it layers cleanly through figment TOML/env like the other durations
+    /// (§21).
+    #[serde(default, with = "duration_secs_opt")]
+    #[schemars(with = "Option<u64>")]
+    pub checkpoint_timeout: Option<std::time::Duration>,
+}
+
+/// Serialize an `Option<Duration>` as an optional whole-seconds integer, so a
+/// profile can write `checkpoint_timeout = 30` without a nested struct (§21).
+mod duration_secs_opt {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Duration>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(d) => Some(d.as_secs()).serialize(serializer),
+            None => None::<u64>.serialize(serializer),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Duration>, D::Error> {
+        Ok(Option::<u64>::deserialize(deserializer)?.map(Duration::from_secs))
+    }
 }
 
 impl Default for SessionConfig {
@@ -91,6 +121,7 @@ impl SessionConfig {
             dir: PathBuf::from(".harness/sessions"),
             backend: StorageBackend::default(),
             db_path: PathBuf::from(".harness/sessions.db"),
+            checkpoint_timeout: None,
         }
     }
 
@@ -264,6 +295,57 @@ impl CompactionPolicy {
     }
 }
 
+/// Approval policy for dangerous tools (§13, M3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Automatically allow without human intervention.
+    AutoAllow,
+    /// Require explicit user confirmation before execution.
+    #[default]
+    RequireConfirm,
+    /// Always deny.
+    Deny,
+}
+
+impl ApprovalPolicy {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "auto_allow" | "auto-allow" => Some(Self::AutoAllow),
+            "require_confirm" | "require-confirm" => Some(Self::RequireConfirm),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AutoAllow => "auto_allow",
+            Self::RequireConfirm => "require_confirm",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// Security configuration for credential/approval/mask (§13, §29).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct SecurityConfig {
+    /// Default approval policy for dangerous tools.
+    pub approval: ApprovalPolicy,
+    /// Timeout for pending approvals; after this, default is Deny.
+    pub approval_timeout_secs: u64,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            approval: ApprovalPolicy::default(),
+            approval_timeout_secs: 300,
+        }
+    }
+}
+
 /// Context window accounting and compaction limits (§12, §29).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -302,6 +384,7 @@ pub struct HarnessConfig {
     pub retry: RetryConfig,
     pub sandbox: SandboxConfig,
     pub context: ContextConfig,
+    pub security: SecurityConfig,
 }
 
 impl Default for HarnessConfig {
@@ -343,15 +426,101 @@ impl Default for HarnessConfig {
             retry: RetryConfig::default(),
             sandbox: SandboxConfig::default(),
             context,
+            security: SecurityConfig::default(),
         }
     }
 }
 
 impl HarnessConfig {
-    /// Load defaults, then optionally merge `HARNESS_*` env overrides.
-    /// TOML profile files land with §21 (M2+).
+    /// Load defaults, then optionally merge the legacy `HARNESS_*` env names.
+    /// Kept as the M2 entry point; prefer [`HarnessConfig::load_full`] for the
+    /// full §21 five-layer merge.
     pub fn load() -> Self {
         let mut cfg = Self::default();
+        cfg.apply_legacy_env();
+        cfg
+    }
+
+    /// Full §21 layering with the default `.harness` base directory.
+    pub fn load_full() -> Self {
+        Self::load_from(&default_config_dir(), None, &[])
+    }
+
+    /// Full §21 layering selecting a named profile.
+    pub fn load_profile(profile: &str) -> Self {
+        Self::load_from(&default_config_dir(), Some(profile), &[])
+    }
+
+    /// Layered load against the default config dir, with an optional profile
+    /// and CLI `dotted.key=value` overrides — the entry point for frontends.
+    pub fn load_layered(profile: Option<&str>, cli: &[(String, String)]) -> Self {
+        Self::load_from(&default_config_dir(), profile, cli)
+    }
+
+    /// Layered load: defaults → profile TOML (`<base>/profiles/<name>.toml`) →
+    /// user patch (`<base>/config.toml`) → `HARNESS_*` env → CLI overrides.
+    /// Later layers win; TOML layers merge recursively against the defaults.
+    pub fn load_from(base: &Path, profile: Option<&str>, cli: &[(String, String)]) -> Self {
+        use figment::providers::{Env, Format, Serialized, Toml};
+        use figment::Figment;
+
+        let defaults = HarnessConfig::default();
+        let profile_name = profile.unwrap_or(defaults.profile.as_str()).to_string();
+        let mut figment = Figment::from(Serialized::defaults(&defaults));
+
+        let profile_path = base.join("profiles").join(format!("{profile_name}.toml"));
+        if profile_path.exists() {
+            figment = figment.merge(Toml::file(&profile_path));
+        } else if profile.is_some() {
+            tracing::warn!(
+                path = %profile_path.display(),
+                profile = %profile_name,
+                "profile TOML not found; falling back to defaults"
+            );
+        }
+
+        let user_path = base.join("config.toml");
+        if user_path.exists() {
+            figment = figment.merge(Toml::file(&user_path));
+        }
+
+        figment = figment.merge(Env::prefixed("HARNESS_").split("__"));
+
+        let mut cfg: HarnessConfig = figment.extract().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "config layering failed; using defaults");
+            defaults
+        });
+        cfg.profile = profile_name;
+        // Legacy single-underscore env names still apply, then CLI is highest.
+        cfg.apply_legacy_env();
+        cfg.apply_cli_overrides(cli);
+        cfg
+    }
+
+    /// Apply dotted-key CLI overrides (`llm.model=...`) as the top layer.
+    fn apply_cli_overrides(&mut self, cli: &[(String, String)]) {
+        if cli.is_empty() {
+            return;
+        }
+        let mut value = match serde_json::to_value(&*self) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        for (key, raw) in cli {
+            let parsed = serde_json::from_str::<serde_json::Value>(raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+            set_dotted(&mut value, key, parsed);
+        }
+        match serde_json::from_value::<HarnessConfig>(value) {
+            Ok(merged) => *self = merged,
+            Err(e) => tracing::warn!(error = %e, "CLI overrides failed to apply; config unchanged"),
+        }
+    }
+
+    /// The legacy single-underscore `HARNESS_*` environment names (§29 M2
+    /// surface), applied on top of the layered config for backwards compat.
+    fn apply_legacy_env(&mut self) {
+        let cfg = self;
         if let Ok(v) = std::env::var("HARNESS_LLM_PROVIDER") {
             match v.as_str() {
                 "openai" => cfg.llm.provider = LlmProviderKind::OpenAi,
@@ -427,7 +596,6 @@ impl HarnessConfig {
         if let Ok(v) = std::env::var("HARNESS_SPILL_DIR") {
             cfg.context.spill_dir = PathBuf::from(v);
         }
-        cfg
     }
 
     /// Relocate every durable store — session database and context spill — under
@@ -454,6 +622,38 @@ impl HarnessConfig {
     /// (§23 `capability`).
     pub fn tool(&self, name: &str) -> Option<&ToolConfig> {
         self.tools.iter().find(|t| t.name == name)
+    }
+}
+
+/// The `.harness` base directory for profile / user config, overridable via
+/// `HARNESS_CONFIG_DIR` (so tests and packagers can point elsewhere).
+fn default_config_dir() -> PathBuf {
+    match std::env::var("HARNESS_CONFIG_DIR") {
+        Ok(d) if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from(".harness"),
+    }
+}
+
+/// Insert `value` into a nested JSON object at the dotted `path`, creating
+/// intermediate objects as needed.
+fn set_dotted(root: &mut serde_json::Value, path: &str, value: serde_json::Value) {
+    let keys: Vec<&str> = path.split('.').collect();
+    set_dotted_rec(root, &keys, value);
+}
+
+fn set_dotted_rec(cur: &mut serde_json::Value, keys: &[&str], value: serde_json::Value) {
+    match keys.first() {
+        None => *cur = value,
+        Some(key) => {
+            if !cur.is_object() {
+                *cur = serde_json::Value::Object(serde_json::Map::new());
+            }
+            let obj = cur.as_object_mut().unwrap();
+            let entry = obj
+                .entry((*key).to_string())
+                .or_insert(serde_json::Value::Null);
+            set_dotted_rec(entry, &keys[1..], value);
+        }
     }
 }
 
@@ -591,5 +791,119 @@ mod tests {
         extra.max_concurrency = 7;
         cfg.tools.push(extra);
         assert_eq!(cfg.max_tool_concurrency(), 7);
+    }
+
+    // --- PR-4: §21 config layering --------------------------------------
+
+    fn write(base: &Path, rel: &str, contents: &str) {
+        let path = base.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn profile_toml_overrides_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/dev.toml",
+            "[llm]\nmodel = \"from-profile\"\nmax_tokens = 2048\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("dev"), &[]);
+        assert_eq!(cfg.llm.model, ModelId::new("from-profile"));
+        assert_eq!(cfg.llm.max_tokens, 2048);
+        // Untouched fields keep their defaults (recursive merge).
+        assert_eq!(cfg.llm.provider, LlmProviderKind::Mock);
+        assert_eq!(cfg.profile, "dev");
+    }
+
+    #[test]
+    fn user_patch_layers_over_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/dev.toml",
+            "[llm]\nmodel = \"from-profile\"\n",
+        );
+        // The user config sits beside the profiles dir (base/config.toml).
+        write(dir.path(), "config.toml", "[llm]\nmax_tokens = 4096\n");
+        let cfg = HarnessConfig::load_from(dir.path(), Some("dev"), &[]);
+        // Profile value survives, user patch adds its own field.
+        assert_eq!(cfg.llm.model, ModelId::new("from-profile"));
+        assert_eq!(cfg.llm.max_tokens, 4096);
+    }
+
+    #[test]
+    fn cli_override_is_the_highest_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/dev.toml",
+            "[llm]\nmodel = \"from-profile\"\n",
+        );
+        let cli = vec![
+            ("llm.model".to_string(), "from-cli".to_string()),
+            ("llm.max_tokens".to_string(), "8192".to_string()),
+        ];
+        let cfg = HarnessConfig::load_from(dir.path(), Some("dev"), &cli);
+        assert_eq!(cfg.llm.model, ModelId::new("from-cli"));
+        // A numeric CLI string is coerced to the field's number type.
+        assert_eq!(cfg.llm.max_tokens, 8192);
+    }
+
+    #[test]
+    fn env_layers_over_toml() {
+        // Uses `sandbox.timeout_ms`, a field no other layering test asserts on,
+        // so the process-global env write cannot make sibling tests flaky.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/dev.toml",
+            "[sandbox]\ntimeout_ms = 1234\n",
+        );
+        std::env::set_var("HARNESS_SANDBOX__TIMEOUT_MS", "9999");
+        let cfg = HarnessConfig::load_from(dir.path(), Some("dev"), &[]);
+        std::env::remove_var("HARNESS_SANDBOX__TIMEOUT_MS");
+        assert_eq!(cfg.sandbox.timeout_ms, 9999);
+    }
+
+    #[test]
+    fn missing_profile_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HarnessConfig::load_from(dir.path(), Some("does-not-exist"), &[]);
+        assert_eq!(cfg.llm.model, HarnessConfig::default().llm.model);
+        // The requested profile name is still recorded.
+        assert_eq!(cfg.profile, "does-not-exist");
+    }
+
+    #[test]
+    fn security_config_parses_from_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/locked.toml",
+            "[security]\napproval = \"deny\"\napproval_timeout_secs = 42\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("locked"), &[]);
+        assert_eq!(cfg.security.approval, ApprovalPolicy::Deny);
+        assert_eq!(cfg.security.approval_timeout_secs, 42);
+    }
+
+    #[test]
+    fn session_checkpoint_timeout_parses_from_profile() {
+        // §4.3: `checkpoint_timeout` is an `Option<Duration>` written in whole
+        // seconds through the layering, absent by default.
+        assert_eq!(HarnessConfig::default().session.checkpoint_timeout, None);
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/ck.toml",
+            "[session]\ncheckpoint_timeout = 30\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("ck"), &[]);
+        assert_eq!(
+            cfg.session.checkpoint_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
     }
 }

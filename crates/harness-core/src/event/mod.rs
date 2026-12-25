@@ -5,6 +5,7 @@ pub mod payload;
 
 pub use frame::{decode_line, encode_line, MAX_FRAME_LEN};
 pub use payload::{
+    ApprovalActor, ApprovalDecisionPayload, ApprovalRequestPayload, ApprovalVerdict,
     AssistantAttemptPayload, AssistantMessagePayload, AttachmentRef, AttemptStatus,
     CompactionApplyPayload, CompactionStrategy, Content, EventPayload, FinishReason,
     IntentVersionRef, RequestContextPayload, RequestHeaderPayload, StepEndPayload,

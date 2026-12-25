@@ -41,6 +41,13 @@ struct Cli {
     /// Override the session store directory.
     #[arg(long, global = true)]
     session_dir: Option<PathBuf>,
+    /// Named profile to layer from `.harness/profiles/<name>.toml` (§21).
+    #[arg(long, global = true)]
+    profile: Option<String>,
+    /// Ad-hoc dotted-key override applied as the topmost layer, e.g.
+    /// `--set llm.model=gpt-4o`. Repeatable (§21).
+    #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
+    set: Vec<String>,
     /// Print raw JSONL events instead of a human summary.
     #[arg(long, global = true)]
     json: bool,
@@ -153,7 +160,20 @@ async fn main() -> ExitCode {
 }
 
 fn load_config(cli: &Cli) -> HarnessConfig {
-    let mut cfg = HarnessConfig::load();
+    // §21 five-layer merge: defaults → profile TOML → user TOML → env → CLI
+    // `--set` overrides. The explicit workspace/session-dir flags sit on top.
+    let overrides: Vec<(String, String)> = cli
+        .set
+        .iter()
+        .filter_map(|s| match s.split_once('=') {
+            Some((k, v)) => Some((k.to_string(), v.to_string())),
+            None => {
+                tracing::warn!(value = %s, "ignoring malformed --set (expected KEY=VALUE)");
+                None
+            }
+        })
+        .collect();
+    let mut cfg = HarnessConfig::load_layered(cli.profile.as_deref(), &overrides);
     if let Some(w) = &cli.workspace {
         cfg.workspace = w.clone();
     }

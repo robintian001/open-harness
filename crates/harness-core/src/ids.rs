@@ -108,6 +108,7 @@ newtype_uuid_id!(EventId, "ev");
 newtype_uuid_id!(AgentId, "agent");
 newtype_uuid_id!(TaskId, "task");
 newtype_uuid_id!(IntentId, "int");
+newtype_uuid_id!(ApprovalId, "apr");
 
 newtype_str_id!(ModelId);
 newtype_str_id!(BranchId);

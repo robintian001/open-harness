@@ -18,7 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harness_core::config::{RetryConfig, SandboxConfig, ToolConfig};
+use harness_core::event::payload::{
+    ApprovalActor, ApprovalDecisionPayload, ApprovalRequestPayload, ApprovalVerdict, EventPayload,
+};
+use harness_core::event::EventBuilder;
+use harness_core::event_bus::EventBus;
+use harness_core::ids::{AgentId, SessionId, ToolCallId};
 use harness_sandbox::{Sandbox, SandboxSpec};
+use harness_security::{ApprovalDecision, ApprovalEngine, Verdict};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
 
@@ -98,6 +105,9 @@ pub enum PipelineError {
     /// capability
     #[error("capability denied: {0}")]
     Denied(String),
+    /// approval (§13): denied by policy, or a pending confirmation timed out.
+    #[error("approval denied: {0}")]
+    ApprovalDenied(String),
     /// sandbox_prepare
     #[error("sandbox preparation failed: {0}")]
     Sandbox(String),
@@ -112,6 +122,7 @@ impl PipelineError {
             PipelineError::UnknownTool(_) => PipelineStage::Dispatch,
             PipelineError::Validation(_) => PipelineStage::Validate,
             PipelineError::Denied(_) => PipelineStage::Capability,
+            PipelineError::ApprovalDenied(_) => PipelineStage::Approval,
             PipelineError::Sandbox(_) => PipelineStage::SandboxPrepare,
             PipelineError::Execution(_) => PipelineStage::Execute,
         }
@@ -168,6 +179,11 @@ pub struct Pipeline {
     pub sandbox_cfg: SandboxConfig,
     pub capability: Capability,
     pub retry: RetryConfig,
+    /// §13 approval engine. `None` leaves the approval stage a no-op.
+    pub approval: Option<Arc<ApprovalEngine>>,
+    /// Live bus the approval stage publishes `approval/request` /
+    /// `approval/decision` events onto so a frontend can react (§5.1, §24).
+    pub event_bus: Option<Arc<EventBus>>,
 }
 
 impl Pipeline {
@@ -198,6 +214,18 @@ impl Pipeline {
         self
     }
 
+    /// Enable the §13 approval stage with this policy engine.
+    pub fn with_approval(mut self, engine: Arc<ApprovalEngine>) -> Self {
+        self.approval = Some(engine);
+        self
+    }
+
+    /// Route approval events onto a shared [`EventBus`] (§5.1).
+    pub fn with_event_bus(mut self, bus: Arc<EventBus>) -> Self {
+        self.event_bus = Some(bus);
+        self
+    }
+
     /// `sandbox_prepare`: the limits a tool inherits instead of choosing its own.
     fn prepare_spec(&self) -> SandboxSpec {
         let root = self.workspace_root.clone();
@@ -212,6 +240,25 @@ impl Pipeline {
             network: self.sandbox_cfg.network,
         }
     }
+
+    /// Best-effort fan-out of an approval event onto the configured bus (§5.1).
+    /// The durable log is written by the loop; these are live notifications, so
+    /// a nil session id and seq 0 are expected on the bus envelope.
+    fn publish(&self, payload: EventPayload) {
+        if let Some(bus) = &self.event_bus {
+            let ev = EventBuilder::new(0, now_millis(), SessionId::from_uuid(uuid::Uuid::nil()))
+                .build(payload);
+            bus.publish(Arc::new(ev));
+        }
+    }
+}
+
+/// Unix epoch milliseconds, for the `ts` / approval `deadline` envelope fields.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Run the §23 pipeline for one tool call.
@@ -257,8 +304,85 @@ pub async fn run(
         )));
     }
 
-    // 4. approval: §13 lands in M3. TODO(M3): insert the approval decision here
-    // and map a denial to `ToolResultStatus::Cancelled`.
+    // 4. approval (§13): evaluate the call against the policy engine. A denial
+    // refuses without touching the tool; a confirmation request is published on
+    // the bus and awaited (bounded by the rule timeout) before proceeding, and a
+    // timeout or an absent verdict resolves to a denial.
+    let tool_call_id = ToolCallId::new();
+    if let Some(engine) = &pipeline.approval {
+        let outcome = engine.evaluate(schema.name.as_str());
+        match outcome.decision {
+            ApprovalDecision::Allow => {}
+            ApprovalDecision::Deny => {
+                return Err(PipelineError::ApprovalDenied(format!(
+                    "tool '{}' denied by approval policy",
+                    schema.name
+                )));
+            }
+            ApprovalDecision::RequireConfirm(approval_id) => {
+                let now = now_millis();
+                let deadline = now.saturating_add(outcome.timeout.as_millis() as i64);
+                pipeline.publish(EventPayload::ApprovalRequest(ApprovalRequestPayload {
+                    approval_id,
+                    tool_call_id,
+                    requestor: AgentId::new(),
+                    reason: format!("tool '{}' requires confirmation", schema.name),
+                    policy: "require_confirm".into(),
+                    deadline,
+                }));
+                let resolved = tokio::time::timeout(outcome.timeout, async {
+                    match outcome.receiver {
+                        Some(rx) => rx.await.ok(),
+                        None => Some(Verdict::Deny),
+                    }
+                })
+                .await;
+                match resolved {
+                    Ok(Some(Verdict::Allow)) => {
+                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                            approval_id,
+                            verdict: ApprovalVerdict::Allow,
+                            actor: ApprovalActor::User,
+                        }));
+                    }
+                    Ok(Some(Verdict::Deny)) => {
+                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                            approval_id,
+                            verdict: ApprovalVerdict::Deny,
+                            actor: ApprovalActor::User,
+                        }));
+                        return Err(PipelineError::ApprovalDenied(format!(
+                            "tool '{}' rejected by the approver",
+                            schema.name
+                        )));
+                    }
+                    // Timed out, or the sender dropped without a verdict.
+                    Err(_) => {
+                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                            approval_id,
+                            verdict: ApprovalVerdict::Timeout,
+                            actor: ApprovalActor::System,
+                        }));
+                        return Err(PipelineError::ApprovalDenied(format!(
+                            "tool '{}' confirmation timed out",
+                            schema.name
+                        )));
+                    }
+                    Ok(None) => {
+                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                            approval_id,
+                            verdict: ApprovalVerdict::Deny,
+                            actor: ApprovalActor::System,
+                        }));
+                        return Err(PipelineError::ApprovalDenied(format!(
+                            "tool '{}' approval channel closed",
+                            schema.name
+                        )));
+                    }
+                }
+            }
+        }
+    }
 
     // 5. sandbox_prepare: resolve the limits, and refuse a tool that needs a
     // boundary the host did not provide.
@@ -275,6 +399,7 @@ pub async fn run(
         scratch_dir: None,
         sandbox: pipeline.sandbox.as_ref(),
         sandbox_spec: spec,
+        event_bus: pipeline.event_bus.as_deref(),
     };
 
     // 6. execute, with the §7-2 retry policy applied to transient tool failures.
@@ -778,4 +903,152 @@ mod tests {
 
     #[allow(dead_code)]
     fn _path_marker(_p: &Path) {}
+
+    // --- PR-3: §13 approval stage -----------------------------------------
+
+    use harness_core::config::ApprovalPolicy;
+    use harness_core::event::payload::ApprovalVerdict;
+    use harness_security::{ApprovalEngine, ApprovalRule, Verdict};
+
+    fn fs_registry() -> ToolRegistry {
+        registry_with(vec![Arc::new(FsReadTool::new())])
+    }
+
+    fn write_file(dir: &Path) {
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+    }
+
+    #[tokio::test]
+    async fn approval_auto_allow_does_not_block() {
+        let dir = tempdir().unwrap();
+        write_file(dir.path());
+        let engine =
+            ApprovalEngine::with_default(ApprovalPolicy::AutoAllow, Duration::from_secs(5));
+        let p = Pipeline::new(dir.path()).with_approval(Arc::new(engine));
+        let rec = run(
+            &fs_registry(),
+            &p,
+            &ToolName::new("fs.read"),
+            json!({"path": "a.txt"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.status, ToolStatus::Ok);
+        assert_eq!(rec.stage, PipelineStage::Record);
+    }
+
+    #[tokio::test]
+    async fn approval_deny_refuses_before_execution() {
+        let dir = tempdir().unwrap();
+        write_file(dir.path());
+        let engine = ApprovalEngine::with_default(ApprovalPolicy::Deny, Duration::from_secs(5));
+        let p = Pipeline::new(dir.path()).with_approval(Arc::new(engine));
+        let err = run(
+            &fs_registry(),
+            &p,
+            &ToolName::new("fs.read"),
+            json!({"path": "a.txt"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.stage(), PipelineStage::Approval);
+        assert!(matches!(err, PipelineError::ApprovalDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn approval_require_confirm_resolves_and_proceeds() {
+        let dir = tempdir().unwrap();
+        write_file(dir.path());
+        let engine = ApprovalEngine::new(
+            vec![ApprovalRule {
+                tool_pattern: "fs.read".into(),
+                policy: ApprovalPolicy::RequireConfirm,
+                timeout_secs: 5,
+            }],
+            ApprovalPolicy::AutoAllow,
+            Duration::from_secs(5),
+        );
+        let bus = Arc::new(harness_core::event_bus::EventBus::new(16));
+        let mut collector = bus.subscribe();
+        let p = Pipeline::new(dir.path())
+            .with_approval(Arc::new(engine.clone()))
+            .with_event_bus(bus.clone());
+
+        // Resolve the pending approval once the pipeline registers it.
+        let engine2 = engine.clone();
+        tokio::spawn(async move {
+            // Poll until the pipeline registers a pending approval, then allow.
+            for _ in 0..200 {
+                if engine2.pending().resolve_any(Verdict::Allow).is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let rec = run(
+            &fs_registry(),
+            &p,
+            &ToolName::new("fs.read"),
+            json!({"path": "a.txt"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.status, ToolStatus::Ok);
+
+        // Both approval events reached the bus.
+        let mut saw_request = false;
+        let mut saw_allow = false;
+        while let Ok(ev) = collector.try_recv() {
+            match &ev.payload {
+                EventPayload::ApprovalRequest(_) => saw_request = true,
+                EventPayload::ApprovalDecision(d) if d.verdict == ApprovalVerdict::Allow => {
+                    saw_allow = true
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_request, "approval/request@1 must be published");
+        assert!(saw_allow, "approval/decision@1(Allow) must be published");
+    }
+
+    #[tokio::test]
+    async fn approval_require_confirm_times_out_to_deny() {
+        let dir = tempdir().unwrap();
+        write_file(dir.path());
+        // Nobody resolves it: the stage must fall back to a denial on timeout.
+        let engine = ApprovalEngine::new(
+            vec![ApprovalRule {
+                tool_pattern: "fs.read".into(),
+                policy: ApprovalPolicy::RequireConfirm,
+                timeout_secs: 0, // use engine default
+            }],
+            ApprovalPolicy::RequireConfirm,
+            Duration::from_millis(50),
+        );
+        let bus = Arc::new(harness_core::event_bus::EventBus::new(16));
+        let mut collector = bus.subscribe();
+        let p = Pipeline::new(dir.path())
+            .with_approval(Arc::new(engine))
+            .with_event_bus(bus);
+        let err = run(
+            &fs_registry(),
+            &p,
+            &ToolName::new("fs.read"),
+            json!({"path": "a.txt"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.stage(), PipelineStage::Approval);
+
+        let mut saw_timeout = false;
+        while let Ok(ev) = collector.try_recv() {
+            if let EventPayload::ApprovalDecision(d) = &ev.payload {
+                if d.verdict == ApprovalVerdict::Timeout {
+                    saw_timeout = true;
+                }
+            }
+        }
+        assert!(saw_timeout, "a timeout must publish a decision(Timeout)");
+    }
 }

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::Result;
+use crate::event_bus::EventBus;
 use crate::ids::{ScopeId, SessionId};
 use crate::persist::{RecoveryReport, SessionMeta, SessionPersistence};
 use crate::session::{CompactionResolver, Session};
@@ -16,6 +17,9 @@ use crate::session::{CompactionResolver, Session};
 pub struct SessionManager {
     store: Arc<dyn SessionPersistence>,
     compaction: Option<Arc<dyn CompactionResolver>>,
+    /// Shared fan-out bus so a server can subscribe once and receive events
+    /// from every session it hosts (§5.1, §16 broadcast partition).
+    bus: Arc<EventBus>,
     open: tokio::sync::Mutex<HashMap<SessionId, Arc<Session>>>,
 }
 
@@ -24,8 +28,25 @@ impl SessionManager {
         Self {
             store,
             compaction: None,
+            bus: Arc::new(EventBus::with_default_capacity()),
             open: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Build a manager over a caller-supplied [`EventBus`], letting several
+    /// managers (or a server and its sessions) share one broadcast point.
+    pub fn with_bus(store: Arc<dyn SessionPersistence>, bus: Arc<EventBus>) -> Self {
+        Self {
+            store,
+            compaction: None,
+            bus,
+            open: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The shared event bus every session opened here publishes onto.
+    pub fn event_bus(&self) -> &Arc<EventBus> {
+        &self.bus
     }
 
     pub fn store(&self) -> &Arc<dyn SessionPersistence> {
@@ -50,7 +71,13 @@ impl SessionManager {
         if let Some(existing) = self.open.lock().await.get(&id) {
             return Ok(existing.clone());
         }
-        let mut session = Session::open(self.store.clone(), id, ScopeId::default_local()).await?;
+        let mut session = Session::open_with_bus(
+            self.store.clone(),
+            id,
+            ScopeId::default_local(),
+            self.bus.clone(),
+        )
+        .await?;
         if let Some(resolver) = self.compaction.clone() {
             session = session.with_compaction_resolver(resolver);
         }

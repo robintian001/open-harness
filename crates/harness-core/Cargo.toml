@@ -19,8 +19,7 @@ serde_json   = { workspace = true }
 schemars     = { workspace = true }
 thiserror    = { workspace = true }
 tracing      = { workspace = true }
-# Retained but unused until M3: §21 profile layering is wired through figment
-# (defaults + env overrides today, no TOML layer).
+# §21 profile layering (defaults + profile/user TOML + env) is merged via figment.
 figment      = { workspace = true }
 uuid         = { workspace = true }
 crc32fast    = { workspace = true }

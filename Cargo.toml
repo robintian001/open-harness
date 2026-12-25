@@ -7,11 +7,13 @@ members = [
     "crates/harness-persist",
     "crates/harness-sandbox",
     "crates/harness-context",
+    "crates/harness-security",
+    "crates/harness-server",
     "crates/harness-cli",
 ]
 
 [workspace.package]
-version      = "0.2.0"
+version      = "0.3.0"
 edition      = "2021"
 # MSRV: 1.94 — the floor the resolved dependency tree actually imposes (`sqlx` 0.9
 # asks for 1.94; without it `uuid` 1.30 would still force 1.89, `proptest` 1.12
@@ -58,6 +60,11 @@ figment = { version = "0.10", features = ["toml", "env"] }
 # CLI
 clap = { version = "4", features = ["derive"] }
 
+# cross-process L2 channel (§24, M3): JSON-RPC 2.0 over WebSocket
+axum = { version = "0.7", features = ["ws"] }
+tokio-tungstenite = "0.24"
+base64 = "0.22"
+
 # HTTP / LLM
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
@@ -73,18 +80,25 @@ crc32fast = "1"
 # misc
 url = { version = "2", features = ["serde"] }
 
+# security (§13, M3)
+ring = "0.17"
+dashmap = "6"
+globset = "0.4"
+regex-lite = "0.1"
+
 # dev-deps
 tempfile = "3"
 insta    = { version = "1", features = ["json"] }
 proptest = "1"
 
 # workspace-internal
-harness-core    = { path = "crates/harness-core",    version = "0.2.0" }
-harness-llm     = { path = "crates/harness-llm",     version = "0.2.0" }
-harness-tools   = { path = "crates/harness-tools",   version = "0.2.0" }
-harness-persist = { path = "crates/harness-persist", version = "0.2.0" }
-harness-sandbox = { path = "crates/harness-sandbox", version = "0.2.0" }
-harness-context = { path = "crates/harness-context", version = "0.2.0" }
+harness-core    = { path = "crates/harness-core",    version = "0.3.0" }
+harness-llm     = { path = "crates/harness-llm",     version = "0.3.0" }
+harness-tools   = { path = "crates/harness-tools",   version = "0.3.0" }
+harness-persist = { path = "crates/harness-persist", version = "0.3.0" }
+harness-sandbox = { path = "crates/harness-sandbox", version = "0.3.0" }
+harness-context = { path = "crates/harness-context", version = "0.3.0" }
+harness-security = { path = "crates/harness-security", version = "0.3.0" }
 
 
 [profile.release]

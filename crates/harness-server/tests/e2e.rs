@@ -1,0 +1,605 @@
+//! End-to-end tests over a real WebSocket connection (§5.7).
+//!
+//! A server is bound on an ephemeral port; a `tokio-tungstenite` client speaks
+//! the §24 JSON-RPC dialect: auth handshake, session lifecycle, event fan-out,
+//! tool listing, approval resolution, and the two refusal paths (unauthorized
+//! and cross-scope).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use serde_json::{json, Value as Json};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use base64::Engine;
+use harness_core::config::{ApprovalPolicy, HarnessConfig};
+use harness_core::error::codes;
+use harness_core::persist::InMemoryPersistence;
+use harness_llm::MockAdapter;
+use harness_server::{bind, ServerBuilder, ServerState};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A connected test client that authenticates and correlates replies by id.
+struct Client {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    next_id: u64,
+}
+
+impl Client {
+    async fn connect(addr: SocketAddr) -> Self {
+        let url = format!("ws://{addr}/ws");
+        let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+            .await
+            .expect("connect timed out")
+            .expect("handshake failed");
+        Self { ws, next_id: 1 }
+    }
+
+    async fn send(&mut self, frame: Json) {
+        self.ws
+            .send(WsMessage::Text(frame.to_string()))
+            .await
+            .expect("send failed");
+    }
+
+    /// Read one text frame as JSON.
+    async fn recv(&mut self) -> Json {
+        loop {
+            let msg = tokio::time::timeout(TIMEOUT, self.ws.next())
+                .await
+                .expect("recv timed out")
+                .expect("stream closed")
+                .expect("ws error");
+            if let WsMessage::Text(t) = msg {
+                return serde_json::from_str(&t).unwrap();
+            }
+        }
+    }
+
+    /// Send a request (auto id) and wait for the reply carrying that id,
+    /// buffering any notifications that arrive first into `pending`.
+    async fn request(&mut self, method: &str, params: Json, pending: &mut Vec<Json>) -> Json {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        loop {
+            let frame = self.recv().await;
+            if frame.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                return frame;
+            }
+            if frame.get("method").is_some() {
+                pending.push(frame);
+            }
+        }
+    }
+
+    /// Await a notification whose `method` matches, scanning `pending` first.
+    async fn wait_notification(&mut self, pending: &mut Vec<Json>, method: &str) -> Json {
+        // Drain already-buffered frames.
+        if let Some(pos) = pending.iter().position(|f| f["method"] == method) {
+            return pending.remove(pos);
+        }
+        loop {
+            let frame = self.recv().await;
+            if frame.get("method").and_then(|v| v.as_str()) == Some(method) {
+                return frame;
+            }
+            if frame.get("method").is_some() {
+                pending.push(frame);
+            }
+        }
+    }
+}
+
+async fn spawn_server(state: Arc<ServerState>) -> SocketAddr {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let (local, _handle) = bind(state, addr).await.unwrap();
+    local
+}
+
+fn auto_allow_config() -> HarnessConfig {
+    HarnessConfig {
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    }
+}
+
+async fn authed_client(addr: SocketAddr, token: &str) -> Client {
+    let mut c = Client::connect(addr).await;
+    let mut pending = Vec::new();
+    let reply = c
+        .request("auth", json!({"token": token}), &mut pending)
+        .await;
+    assert_eq!(reply["result"]["auth"], "ok", "auth failed: {reply}");
+    c
+}
+
+#[tokio::test]
+async fn full_conversation_streams_events_and_ends_the_turn() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("the final answer")))
+        .token(Some("t0".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "t0").await;
+    let mut pending = Vec::new();
+
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let session_id = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sub = c
+        .request(
+            "event/subscribe",
+            json!({"session_id": session_id}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(sub["result"]["subscribed"], true);
+
+    let sent = c
+        .request(
+            "session/send",
+            json!({"session_id": session_id, "text": "hi"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(sent["result"]["streaming"], true);
+
+    // Drain notifications until a turn/end event arrives. `event/subscribe`
+    // already filters to this session server-side, so we only check the kind.
+    let turn_end = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let n = c.wait_notification(&mut pending, "session/event").await;
+            if n["params"]["kind"] == "turn/end@1" {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("no turn/end event observed");
+    assert_eq!(turn_end["method"], "session/event");
+}
+
+#[tokio::test]
+async fn tools_list_returns_registered_schemas() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("t1".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "t1").await;
+    let mut pending = Vec::new();
+    let reply = c.request("tools/list", json!({}), &mut pending).await;
+    let names: Vec<&str> = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"fs.read"), "{names:?}");
+    assert!(names.contains(&"fs.write"), "{names:?}");
+    assert!(names.contains(&"fs.list"), "{names:?}");
+}
+
+#[tokio::test]
+async fn unauthenticated_connection_is_rejected() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("secret".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // First frame is not an auth attempt.
+    let mut c = Client::connect(addr).await;
+    c.send(json!({"jsonrpc": "2.0", "id": 1, "method": "health/ping"}))
+        .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["error"]["code"], codes::UNAUTHORIZED, "{reply}");
+
+    // Wrong token is also rejected.
+    let mut c2 = Client::connect(addr).await;
+    c2.send(json!({"jsonrpc": "2.0", "id": 1, "method": "auth", "params": {"token": "nope"}}))
+        .await;
+    let reply2 = c2.recv().await;
+    assert_eq!(reply2["error"]["code"], codes::UNAUTHORIZED, "{reply2}");
+}
+
+#[tokio::test]
+async fn cross_scope_request_is_denied() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("t2".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // Authenticate into a foreign scope.
+    let mut c = Client::connect(addr).await;
+    let mut pending = Vec::new();
+    let auth = c
+        .request(
+            "auth",
+            json!({"token": "t2", "scope": "org/other"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(auth["result"]["auth"], "ok");
+
+    // Sessions the manager opens live in the default local scope, so reading
+    // one from a foreign-scope connection must be refused (§16).
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let session_id = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let got = c
+        .request(
+            "session/get",
+            json!({"session_id": session_id}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(got["error"]["code"], codes::SCOPE_DENIED, "{got}");
+}
+
+#[tokio::test]
+async fn approval_gate_blocks_until_resolved() {
+    // RequireConfirm makes every pipeline tool call wait for a verdict.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "hello gate").unwrap();
+    let cfg = HarnessConfig {
+        workspace: dir.path().to_path_buf(),
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::RequireConfirm,
+            approval_timeout_secs: 30,
+        },
+        ..HarnessConfig::default()
+    };
+    let state = ServerBuilder::new(cfg)
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("t3".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "t3").await;
+
+    // A direct tools/call runs the pipeline; fs.read is gated. Spawn the call,
+    // then poll approval/respond until the pending request exists and is
+    // allowed, which unblocks the call to return.
+    let id = c.next_id;
+    c.next_id += 1;
+    c.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "fs.read", "arguments": {"path": "README.md"}}
+    }))
+    .await;
+
+    // Resolve the gate (retry until it has registered).
+    let mut resolved = false;
+    for _ in 0..50 {
+        let mut pc = Client::connect(addr).await;
+        let mut pp = Vec::new();
+        let a = pc.request("auth", json!({"token": "t3"}), &mut pp).await;
+        assert_eq!(a["result"]["auth"], "ok");
+        let r = pc
+            .request("approval/respond", json!({"verdict": "allow"}), &mut pp)
+            .await;
+        if r.get("result").is_some() {
+            resolved = true;
+            break;
+        }
+        drop(pc);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(resolved, "approval never became pending");
+
+    // The original tools/call reply now arrives.
+    let reply = loop {
+        let frame = c.recv().await;
+        if frame.get("id").and_then(|v| v.as_u64()) == Some(id) {
+            break frame;
+        }
+    };
+    assert_eq!(
+        reply["result"]["status"], "ok",
+        "fs.read should have proceeded after allow: {reply}"
+    );
+}
+
+// ---- §6.2 integration: cancel + export -------------------------------------
+
+#[tokio::test]
+async fn session_export_round_trips_to_durable_events() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("exported answer")))
+        .token(Some("te".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "te").await;
+    let mut pending = Vec::new();
+
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let session_id = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = c
+        .request(
+            "event/subscribe",
+            json!({"session_id": session_id}),
+            &mut pending,
+        )
+        .await;
+    let _ = c
+        .request(
+            "session/send",
+            json!({"session_id": session_id, "text": "hi"}),
+            &mut pending,
+        )
+        .await;
+
+    // Let the turn land durably before exporting.
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let n = c.wait_notification(&mut pending, "session/event").await;
+            if n["params"]["kind"] == "turn/end@1" {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("no turn/end before export");
+
+    let exp = c
+        .request(
+            "session/export",
+            json!({"session_id": session_id}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(exp["result"]["format"], "jsonl");
+    let b64 = exp["result"]["base64"].as_str().unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
+    let (events, dropped) = harness_persist::decode_repair(&bytes).unwrap();
+    assert_eq!(dropped, 0, "export should be intact");
+    let kinds: Vec<String> = events
+        .iter()
+        .map(|e| {
+            serde_json::to_value(e).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert!(kinds.contains(&"turn/start@1".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"turn/end@1".to_string()), "{kinds:?}");
+}
+
+#[tokio::test]
+async fn session_cancel_is_wired_and_does_not_wedge_the_session() {
+    // A multi-step tool scenario keeps the turn alive across real `tokio::fs`
+    // awaits, giving the cancel RPC a window to observe.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "cancel me").unwrap();
+    let cfg = HarnessConfig {
+        workspace: dir.path().to_path_buf(),
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    };
+    let state = ServerBuilder::new(cfg)
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::fs_read_scenario(
+            "README.md",
+            "cancel me",
+        )))
+        .token(Some("tc".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "tc").await;
+    let mut pending = Vec::new();
+
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let session_id = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = c
+        .request(
+            "session/send",
+            json!({"session_id": session_id, "text": "read it"}),
+            &mut pending,
+        )
+        .await;
+
+    // Fire cancel; the RPC path must return a boolean either way.
+    let cancelled = c
+        .request(
+            "session/cancel",
+            json!({"session_id": session_id}),
+            &mut pending,
+        )
+        .await;
+    assert!(
+        cancelled["result"]["cancelled"].is_boolean(),
+        "cancel should return a bool: {cancelled}"
+    );
+
+    // Once the turn settles the BUSY gate must clear: a second send is accepted
+    // (proving cancel did not leave the session permanently locked).
+    let again = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let r = c
+                .request(
+                    "session/send",
+                    json!({"session_id": session_id, "text": "again"}),
+                    &mut pending,
+                )
+                .await;
+            if r["result"]["streaming"].as_bool() == Some(true) {
+                return r;
+            }
+            // Still BUSY: back off and retry until the prior turn is reaped.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session stayed BUSY after cancel");
+    assert_eq!(again["result"]["streaming"], true);
+}
+
+// ---- §6.3 performance ------------------------------------------------------
+
+#[tokio::test]
+async fn health_ping_round_trip_is_fast() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("tp".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "tp").await;
+    let mut pending = Vec::new();
+
+    // Warm the connection (first frame pays TLS-free setup + scheduler jitter).
+    for _ in 0..5 {
+        let _ = c.request("health/ping", json!({}), &mut pending).await;
+    }
+
+    let mut samples = Vec::new();
+    for _ in 0..50 {
+        let t0 = std::time::Instant::now();
+        let r = c.request("health/ping", json!({}), &mut pending).await;
+        samples.push(t0.elapsed());
+        assert_eq!(r["result"]["status"], "ok");
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    // §6.3: local round-trip under 5 ms (median, robust to scheduler blips).
+    assert!(
+        median < Duration::from_millis(5),
+        "ping median round-trip {median:?} exceeded 5 ms"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn many_concurrent_subscribers_all_receive_the_turn() {
+    const N: usize = 100;
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("fan-out")))
+        .token(Some("tf".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // One control connection mints the session that everyone will watch.
+    let mut ctrl = authed_client(addr, "tf").await;
+    let mut cp = Vec::new();
+    let started = ctrl.request("session/start", json!({}), &mut cp).await;
+    let session_id = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Barrier: the turn must only start once every subscriber has finished
+    // `event/subscribe`, otherwise late forwarders miss the terminal event.
+    let barrier = Arc::new(tokio::sync::Barrier::new(N + 1));
+
+    // Every subscriber connects, auths, subscribes, then waits for turn/end.
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..N {
+        let session_id = session_id.clone();
+        let barrier = barrier.clone();
+        tasks.spawn(async move {
+            let mut c = authed_client(addr, "tf").await;
+            let mut pending = Vec::new();
+            let sub = c
+                .request(
+                    "event/subscribe",
+                    json!({"session_id": session_id}),
+                    &mut pending,
+                )
+                .await;
+            if sub["result"]["subscribed"] != true {
+                // Still trip the barrier so the main task is not stranded.
+                let _ = tokio::time::timeout(Duration::from_secs(15), barrier.wait()).await;
+                return false;
+            }
+            // Park until every subscriber is ready and the turn has been sent.
+            if tokio::time::timeout(Duration::from_secs(15), barrier.wait())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            // Wait for the terminal event (server-side already session-filtered).
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let n = c.wait_notification(&mut pending, "session/event").await;
+                    if n["params"]["kind"] == "turn/end@1" {
+                        return true;
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        });
+    }
+
+    // Release all subscribers, then drive one turn on the shared session.
+    barrier.wait().await;
+    let _ = ctrl
+        .request(
+            "session/send",
+            json!({"session_id": session_id, "text": "broadcast"}),
+            &mut cp,
+        )
+        .await;
+
+    let mut received = 0usize;
+    while let Some(done) = tasks.join_next().await {
+        if done.unwrap_or(false) {
+            received += 1;
+        }
+    }
+    // Fan-out must be lossless: all N subscribers see the terminal event.
+    assert_eq!(received, N, "{received}/{N} subscribers received turn/end");
+}
