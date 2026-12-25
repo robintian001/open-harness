@@ -3,6 +3,7 @@ import {
   activeEvents,
   initialState,
   MAX_EVENTS,
+  normalizeSessionId,
   openApprovals,
   reducer,
   toWsUrl,
@@ -86,6 +87,19 @@ describe("reducer", () => {
     s = reducer(s, { type: "event/append", event: ev({ session_id: "s1", seq: 1 }) });
     s = reducer(s, { type: "event/append", event: ev({ session_id: "s2", seq: 2 }) });
     expect(activeEvents(s).map((e) => e.session_id)).toEqual(["s1"]);
+  });
+
+  it("correlates a prefixed active session id with bare-uuid event frames", () => {
+    // session/start returns `ses_<uuid>` (Display); serialized events carry the
+    // bare `<uuid>` (§14). The selector must still match them (§5.4 correlation).
+    const bare = "45a7e681-8f3e-43ee-ac6d-d403ae862337";
+    let s = reducer(initialState, { type: "session/started", sessionId: `ses_${bare}` });
+    s = reducer(s, { type: "event/append", event: ev({ session_id: bare, seq: 1 }) });
+    s = reducer(s, { type: "event/append", event: ev({ session_id: "other", seq: 2 }) });
+    expect(activeEvents(s).map((e) => e.seq)).toEqual([1]);
+    expect(normalizeSessionId(`ses_${bare}`)).toBe(bare);
+    expect(normalizeSessionId(bare)).toBe(bare);
+    expect(normalizeSessionId(undefined)).toBeUndefined();
   });
 
   it("logout clears token and selections but keeps endpoints", () => {

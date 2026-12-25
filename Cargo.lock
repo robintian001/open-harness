@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "harness-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "harness-context"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "harness-core",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "harness-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "crc32fast",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "harness-llm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "harness-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "clap",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "harness-orchestration"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "harness-persist"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "crc32fast",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "harness-plugin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "ctor",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "harness-sandbox"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "harness-security"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "harness-tools"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures",

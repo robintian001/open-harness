@@ -2,14 +2,15 @@
 
 Rust Agent Runtime — event-sourced session log + capability seams + plugin host.
 
-Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.19.
+Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.20.
 
 ## Status
 
-Milestone **M4** (plugin host + multi-agent orchestration) has landed at version
-`0.4.0`. It follows M1 (vertical slice, `0.1.0`), M2 (concurrency, durability,
-real tools, metering, `0.2.0`) and M3 (JSON-RPC/WS server + security foundation,
-`0.3.0`). Current workspace (11 crates):
+Milestone **M5** (access authentication + frontend-facing surface) has landed at
+version `0.5.0`. It follows M1 (vertical slice, `0.1.0`), M2 (concurrency,
+durability, real tools, metering, `0.2.0`), M3 (JSON-RPC/WS server + security
+foundation, `0.3.0`) and M4 (plugin host + multi-agent orchestration, `0.4.0`).
+Current workspace (12 crates):
 
 | crate                 | role                                                        |
 |-----------------------|-------------------------------------------------------------|
@@ -20,10 +21,17 @@ real tools, metering, `0.2.0`) and M3 (JSON-RPC/WS server + security foundation,
 | `harness-sandbox`     | `Sandbox` backends — `local` and `bwrap`                    |
 | `harness-context`     | token metering, window budget, compaction, spill store      |
 | `harness-security`    | credential vault + approval policy engine + secret redaction |
-| `harness-server`      | axum JSON-RPC 2.0 over WebSocket (§24, L2 access)           |
+| `harness-server`      | axum JSON-RPC 2.0 over WebSocket (§24, L2 access) + JWT auth (`POST /auth/token`) |
+| `harness-mcp`         | HTTP/SSE Model Context Protocol server (§26, `initialize`/`tools/list`/`tools/call`) |
 | `harness-plugin`      | plugin host — static registry + capability checks; wasmtime component host behind `wasm` (§5.3, §30) |
 | `harness-orchestration` | sub-agents, agent teams, workflow DAG, goal state machine, Intent/Task (§14) |
 | `harness-cli`         | `harness-cli chat / session / tools / plugin / agent / team / workflow / goal` entrypoint |
+
+Beyond the Rust workspace, M5 ships three front-end artifacts under the repo root:
+`sdk/` (`@open-harness/sdk`, a TypeScript client for the §24 protocol), `ui/` (a
+React/TS SPA built with Vite that consumes the SDK) and `desktop/` (a Tauri v2
+shell wrapping the same SPA — a standalone cargo project excluded from the
+workspace so its heavy native deps stay out of the main CI/MSRV/deny gates).
 
 M1 acceptance — a scripted turn that calls one tool and appends every
 event to the session log — is now covered against the durable backend by
@@ -91,6 +99,27 @@ event to the session log — is now covered against the durable backend by
   `harness-cli` subcommands; the `harness-server` `intent/*` / `task/*` RPC is
   deferred to M6 (§31.3).
 
+## What M5 added
+
+- **Access authentication** (§16, §24): `harness-core` gains an `[auth]` config
+  section (`AuthConfig` / `JwtAlg` — `Hmac` | `Ed25519` | `Rs256`); the signing
+  key is only ever an env var name, never a value in the config (§13 red line).
+  `harness-server` self-issues JWTs via `POST /auth/token` and verifies them on
+  the WS handshake, deriving the tenant **scope only from the verified claim**
+  (`scope` → `sub` → `default_scope`) instead of trusting a client-supplied
+  scope. `session/list` is filtered by scope; `enforce = false` keeps the M3
+  `--token` / `--insecure` single-tenant path intact. No new protocol kinds or
+  error codes were introduced — only the transport/auth layer grew.
+- **MCP server** (§26): the new `harness-mcp` crate exposes the tool registry
+  over HTTP + SSE using a hand-written JSON-RPC subset (`initialize` /
+  `tools/list` / `tools/call`), gated by the same `[auth]` JWT tenancy.
+- **TypeScript SDK** (§26): `@open-harness/sdk` (top-level `sdk/`) — a
+  `HarnessClient` mirroring the §24 method table plus `fetchToken`; published as
+  an npm package, not a cargo member.
+- **Web UI + desktop shell**: `ui/` is a React/Vite SPA (login → connect →
+  sessions → live event stream → tool/approval panels) built on the SDK; `desktop/`
+  wraps the same SPA in a Tauri v2 shell (excluded from the workspace).
+
 ## Build & Run
 
 Rust **1.94** is the MSRV (`workspace.package.rust-version`) — the floor the
@@ -114,6 +143,17 @@ HARNESS_ENABLE_BASH=1 cargo run -p harness-cli -- chat --provider mock -- "列�
 
 # M3: L2 server (JSON-RPC over WebSocket)
 cargo run   -p harness-server
+
+# M5: JWT access auth (enforced) — signing key lives only in the named env var
+#   [auth] section: enforce=true, alg="hmac", secret_env="HARNESS_AUTH_SECRET", ...
+HARNESS_AUTH_SECRET=devsecret cargo run -p harness-server    # POST /auth/token + Bearer WS
+# M5: MCP server (HTTP + SSE) over the same [auth] tenancy
+cargo run   -p harness-mcp -- --host 127.0.0.1 --port 8766
+
+# M5: front-end artifacts (own toolchains, not cargo members)
+cd sdk     && npm install && npm run build && npm test   # @open-harness/sdk
+cd ../ui    && npm install && npm run build && npm test   # React SPA (consumes the SDK)
+cd ../desktop && npm install && npm run dev               # Tauri v2 shell (needs system WebView; see desktop/README.md)
 
 # M4: plugin host
 cargo run   -p harness-cli -- plugin list                 # static + [plugins] declarations
@@ -164,17 +204,17 @@ through `Cargo.toml` version ranges; the runtime contract is JSON-RPC 2.0
 over WebSocket (§24) plus the thin SDK (§26). No product name (ADE or
 otherwise) may appear under `crates/**` outside this README and `docs/`.
 
-## What comes next (M5+)
+## What comes next (M6+)
 
-M1–M4 are on `main` (tags `m1-complete` … `m4-complete`). Remaining roadmap items:
+M1–M5 are on `main` (tags `m1-complete` … `m5-complete`). Remaining roadmap items:
 
-- **M5** — frontend-facing surface: authentication on the L2 server and the
-  product integration layer (see the ADE consumer docs under `docs/`).
-- **M6** — `harness-server` `intent/*` / `task/*` RPC (§31.3), which also starts
-  writing the session-envelope `task_id` / `intent_version` columns today carried
-  only inside orchestration event payloads.
+- **M6** — full tenancy: the complete scope tree + scoped-create (make the
+  session manager tenant-aware) + multi-level authz (§16); `harness-server`
+  `intent/*` / `task/*` RPC (§31.3), which also starts writing the
+  session-envelope `task_id` / `intent_version` columns today carried only inside
+  orchestration event payloads.
 - Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is
-  reserved), Bundle packaging / OTA (§11), and multi-tenant / platform work.
+  reserved), Bundle packaging / OTA (§11), and further platform work.
 
 Fields already reserved inside the event envelope (`parent_event_id`, `branch`,
 `task_id`, `intent_version`) are written by the log today and are consumed

@@ -1,17 +1,17 @@
-# 外部消费者集成指南（Harness M4）
+# 外部消费者集成指南（Harness M5）
 
 > 面向对象：任何以独立代码库形态依赖 `open-harness` 的产品工程（架构文档 §31 举了一个消费者示例；本文保持产品中立，措辞遵循 §35.2）。
 >
-> 对应 harness 版本：`0.4.0`（milestone **M4**）。协议设计基线：架构文档 v0.19。
+> 对应 harness 版本：`0.5.0`（milestone **M5**）。协议设计基线：架构文档 v0.20。
 
 ---
 
 ## 1. 依赖形态（§35.4 三层次）
 
-| 层次 | 通道 | 当前状态（M4） |
+| 层次 | 通道 | 当前状态（M5） |
 |---|---|---|
 | L1 · 嵌入式库 | 消费者 `Cargo.toml` 直接依赖本仓库 crate，同进程调用 | **已就绪**（M4 起含 `harness-plugin` 插件宿主 + `harness-orchestration` 多 agent 编排） |
-| L2 · 本地服务 | `harness-server` 起 axum + JSON-RPC 2.0 over WebSocket，SDK 走 §24 方法 | **已就绪**（M3） |
+| L2 · 本地服务 | `harness-server` 起 axum + JSON-RPC 2.0 over WebSocket，SDK 走 §24 方法 | **已就绪 + M5 接入认证**（`[auth]` JWT 签发/验签、claim 派生租户 scope；新增 `harness-mcp` HTTP/SSE MCP server、`@open-harness/sdk` TS 包、React Web UI + Tauri 桌面壳） |
 | L3 · 运行时宿主 | Bundle / Profile / OTA（§10.1、§11） | 部分（M4 已落 §5.3 静态插件宿主 + §30 wasmtime 组件宿主 behind `wasm` feature + §14 编排；Bundle 打包 / OTA 仍计划后续） |
 
 M4 起 L1 在原有多会话并发 / 持久化 / 流式 / 工具 / 计量之上，新增 **插件系统**（`harness-plugin`：静态注册宏 + 能力声明/校验，完整 wasmtime 组件宿主 behind `wasm` feature，§5.3、§30）与 **多 agent 编排**（`harness-orchestration`：子 agent fork/spawn、agent 团队、workflow DAG、goal 状态机 + Intent/Task，§14）。编排与插件均以库层 + `harness-cli` 子命令暴露；`harness-server` 的 `intent/*`、`task/*` RPC 按 §31.3 归 M6，本里程碑不暴露。L2（跨进程 JSON-RPC 通道 `harness-server`）自 M3 起可用；会话真源仍是 SQLite（WAL），JSONL 仅作导出格式（§7）。安全基础（凭据加密存储、审批策略、密钥遮蔽，§13）随 `harness-security` 落地，工具流水线的 `approval` 阶段已接通。L3 的 Bundle 打包 / OTA 对外契约本文 §6 已提前列出，消费者可据此预埋适配层，但**不要**在生产代码里假设其可用。
@@ -237,6 +237,8 @@ checkpoint/hit@1    goal/state@1           # M4 §14 检查点 / goal 状态机
 
 M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下表标 **已实现（M3）** 的方法可直接对接；其余组仍按计划里程碑预留。错误码复用 `harness_core::error::codes`（含 `UNAUTHORIZED` / `SCOPE_DENIED` / `APPROVAL_REQUIRED=1004` 等）。
 
+> **M5 接入认证（§24.3、§16）**：新增 HTTP `POST /auth/token`（body `{subject, scope?}` → `{access_token, token_type:"Bearer", expires_in}`）由 server 自签发 JWT；`[auth].enforce=true` 时 `/ws` 与 `harness-mcp` 均要求携带 Bearer（握手 `auth` 帧或 `Authorization` 头），**连接租户 scope 仅从验签后的 claim 派生**（`scope`→`sub`→`default_scope`），不再采信客户端自报。`enforce=false` 保持 M3 的 `--token` 共享令牌 / `--insecure` 单租路径不变。kind / 错误码集合只增不改（M5 未新增协议 kind，仅拓展传输与认证层）。
+
 | 组 | 方法 | M3 | 计划里程碑 |
 |---|---|---|---|
 | Session | `session/start` `session/get` `session/list` `session/send` `session/cancel` `session/export` | **已实现** | — |
@@ -258,7 +260,7 @@ M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下�
 
 ## 7. SDK 计划签名（§26）
 
-M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-server` 二进制：`harness-server [--host] [--port] [--profile] [--token|--insecure]`），消费者可直接用任意 WebSocket 客户端按 §24 方法对接。但封装好的 TS SDK 包 `@open-harness/sdk` 仍未发布（计划 M4）；在此之前，TypeScript 侧可自行实现一层薄 WebSocket JSON-RPC 客户端，或通过 `session/export` 导出的 JSONL 帧做离线对接。§26 完整方法签名参考架构文档；本仓库不重复。
+M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-server` 二进制：`harness-server [--host] [--port] [--profile] [--token|--insecure]`），消费者可直接用任意 WebSocket 客户端按 §24 方法对接。**M5 起封装好的 TS SDK 包 `@open-harness/sdk` 已发布**（仓库顶层 `sdk/`，独立 npm 包、不进 cargo workspace）：`HarnessClient` 镜像上表方法（`sessionStart/get/list/send/cancel/export`、`eventSubscribe`、`toolsList/call`、`approvalRespond`、`healthPing`、`configGet`）+ `authenticate(token)` 握手，另提供 `fetchToken(baseUrl, {subject, scope})` 辅手获取 JWT；事件帧对齐 §17 的 22 类 kind。同一 SDK 被 `ui/`（React Web SPA）与 `desktop/`（Tauri v2 壳）共用。`harness-mcp` 另提供 MCP（JSON-RPC over HTTP + SSE）对外接入，最小子集 `initialize` / `tools/list` / `tools/call`，同样受 `[auth]` JWT 租户约束（手写帧实现，风格对齐 `harness-server/src/rpc.rs`；官方 `rmcp` 作为备选未引入）。**注意审批门（§13）**：`tools/call` 走的是与 WebSocket 完全相同的 §23 工具流水线，`[security].approval` 默认 `require_confirm`，而被门控的工具在 MCP 最小子集里没有 `approval/respond` 回通道——调用会挂到 `approval_timeout_secs`（缺省 300s）后按超时→Deny 收口。要让 MCP 客户端直接跑通门控工具，需把 `[security].approval` 设为 `auto_allow`（或等后续把审批通道桥接进 MCP）。§26 完整方法签名参考架构文档；本仓库不重复。
 
 ---
 
@@ -294,17 +296,17 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 
 ---
 
-## 9. 当前 M4 已知未收口项（供消费者预留）
+## 9. 当前 M5 已知未收口项（供消费者预留）
 
 | 项 | 状态 | 影响 |
 |---|---|---|
 | 投影性能 | 缓存路径达标（release 下 1 万事件 warm derive ≈ 13–21 ms，§20 门 100 ms）；**冷启动全量重放 ≈ 218 ms** 仍高于 §20 | 进程首次 `derive_history` 会走冷路径；消费者若想避开，自己保持 `session_projection` 不被 invalidate（或等 M8 的快照机制） |
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
 | 事件 `parent_event_id` | 写入通道已在 `Session::append_with_parent` 就绪，loop 仍不写 | 轨迹 DAG 视图在 §31.3-① 落地后才有意义 |
-| Scope 树（§16） | M3 仅做二分：默认 `local/default` 与 auth 传入的单一 foreign scope；server 端 manager 打开的会话恒为默认 scope | 完整 scope 树 + 多级鉴权（§16）在 M4+ 落地；多租户鉴权目前仍主要由消费者上层负责 |
-| 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留 M4 |
+| Scope 树（§16） | **M5 起步**：连接租户 scope 改由验签后的 JWT claim 派生（不再采信客户端自报）；`session/list` 按 scope 过滤，`session/get/send/...` 沿用 `require_scope` 读隔离；manager 打开的会话仍恒为默认 scope | 完整 scope 树 + scoped-create（manager 感知租户）+ 多级鉴权（§16）在 M6 落地；M5 不改变“manager 非 scope 感知”导致的写隔离边界 |
+| 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留后续 |
 | 压缩策略 | 只有 `BasicCompaction`（无 LLM、确定性折叠早期消息） | 需要语义摘要的消费者自带 `impl Compaction`；`ToolResultPrune` / `ImageOffload` 仅占枚举位 |
-| TS SDK（§26） | 未发布（M3 仅交付 Rust `harness-server`） | TypeScript 侧需自实现薄 WebSocket JSON-RPC 客户端 |
+| TS SDK（§26） | **M5 已发布**：`@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`） | 浏览器 / Node / Tauri 均可直接依赖；`ui/` + `desktop/` 即用它 |
 | `replay_snapshots` 表 | 仅建表（§15.1 预留） | M3 不写入，消费者不要依赖其内容 |
 | Profile 层叠 / figment（§21） | **M3 已接入**：defaults → profile TOML → user TOML → env → CLI 五层 | 更复杂的 profile include / schema 校验可继续演进 |
 | 插件宿主（§5.3、§30） | **M4 已落地**：`harness-plugin` 静态注册宏 + 能力声明/校验；wasmtime 组件宿主 behind `wasm` feature（默认 `static`） | 子进程 / `separate` 插件宿主（事件 `host` 枚举已预留）留后续；§11 `core_version_range` 仅解析不强制 |
@@ -314,8 +316,8 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 
 ## 10. 参考位置
 
-- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.18
-  - §3 crate 布局 · §13 安全 · §14 数据结构 · §17 事件 · §21 配置 · §22 Agent Loop · §24 RPC · §26 SDK · §35 代码库边界
+- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.20
+  - §3 crate 布局 · §13 安全 · §14 数据结构 · §16 租户/Scope · §17 事件 · §21 配置 · §22 Agent Loop · §24 RPC · §26 SDK · §35 代码库边界
 - 源码入口：
   - 事件模型 [`crates/harness-core/src/event/mod.rs`](../crates/harness-core/src/event/mod.rs)
   - 会话（投影 + BUSY 闸 + 广播）[`crates/harness-core/src/session/mod.rs`](../crates/harness-core/src/session/mod.rs)
@@ -327,7 +329,11 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
   - 工具流水线 [`crates/harness-tools/src/pipeline.rs`](../crates/harness-tools/src/pipeline.rs)、工具桥 [`crates/harness-tools/src/invoker.rs`](../crates/harness-tools/src/invoker.rs)
   - 事件总线 [`crates/harness-core/src/event_bus.rs`](../crates/harness-core/src/event_bus.rs)、钩子 [`crates/harness-core/src/hooks.rs`](../crates/harness-core/src/hooks.rs)
   - 安全（凭据 / 审批 / 遮蔽）[`crates/harness-security/src/credentials.rs`](../crates/harness-security/src/credentials.rs)、[`approval.rs`](../crates/harness-security/src/approval.rs)、[`mask.rs`](../crates/harness-security/src/mask.rs)
-  - L2 服务（§24）[`crates/harness-server/src/lib.rs`](../crates/harness-server/src/lib.rs) → 路由 [`ws.rs`](../crates/harness-server/src/ws.rs)、编解码 [`rpc.rs`](../crates/harness-server/src/rpc.rs)、方法 [`handlers/`](../crates/harness-server/src/handlers/)
+  - L2 服务（§24）[`crates/harness-server/src/lib.rs`](../crates/harness-server/src/lib.rs) → 路由 [`ws.rs`](../crates/harness-server/src/ws.rs)、编解码 [`rpc.rs`](../crates/harness-server/src/rpc.rs)、认证 [`auth.rs`](../crates/harness-server/src/auth.rs)（`sign_token` / `verify_jwt` / `scope_from_claims`）、签发 [`POST /auth/token` 挂在 `lib.rs` router](../crates/harness-server/src/lib.rs)、方法 [`handlers/`](../crates/harness-server/src/handlers/)
+  - MCP 对外接入（§26、HTTP/SSE）[`crates/harness-mcp/src/lib.rs`](../crates/harness-mcp/src/lib.rs) → JSON-RPC 帧 [`protocol.rs`](../crates/harness-mcp/src/protocol.rs)、SSE 通知流 [`sse.rs`](../crates/harness-mcp/src/sse.rs)、二进制 [`main.rs`](../crates/harness-mcp/src/main.rs)
+  - TS SDK（§26）[`sdk/src/client.ts`](../sdk/src/client.ts)（`HarnessClient`）、[`sdk/src/auth.ts`](../sdk/src/auth.ts)（`fetchToken`）、类型 [`sdk/src/types.ts`](../sdk/src/types.ts)
+  - Web UI（React SPA）[`ui/src/App.tsx`](../ui/src/App.tsx) → 状态 [`ui/src/state.ts`](../ui/src/state.ts)、SDK 接触点 [`ui/src/useHarness.ts`](../ui/src/useHarness.ts)、面板 [`ui/src/components.tsx`](../ui/src/components.tsx)
+  - 桌面壳（Tauri v2，独立工程 / workspace exclude）[`desktop/src-tauri/tauri.conf.json`](../desktop/src-tauri/tauri.conf.json)、[`desktop/README.md`](../desktop/README.md)
   - 插件宿主（§5.3、§30）[`crates/harness-plugin/src/lib.rs`](../crates/harness-plugin/src/lib.rs) → 能力校验 [`capability.rs`](../crates/harness-plugin/src/capability.rs)、静态后端 [`static_plugin.rs`](../crates/harness-plugin/src/static_plugin.rs)、组件宿主 [`wasm.rs`](../crates/harness-plugin/src/wasm.rs)（`wasm` feature）、WIT [`wit/harness-plugin.wit`](../crates/harness-plugin/wit/harness-plugin.wit)
   - 多 agent 编排（§14）[`crates/harness-orchestration/src/lib.rs`](../crates/harness-orchestration/src/lib.rs) → 子 agent [`subagent.rs`](../crates/harness-orchestration/src/subagent.rs)、团队 [`team.rs`](../crates/harness-orchestration/src/team.rs)、Intent/Task [`store.rs`](../crates/harness-orchestration/src/store.rs)、workflow DAG [`workflow.rs`](../crates/harness-orchestration/src/workflow.rs)、goal [`goal.rs`](../crates/harness-orchestration/src/goal.rs)
 - 端到端示例：[`crates/harness-cli/tests/e2e.rs`](../crates/harness-cli/tests/e2e.rs) 的 `golden_mock_chat_emits_expected_event_sequence`（SQLite 落盘 + 重新打开读回）与 `cli_exported_file_imports_back_event_for_event`（导出帧再导入）；§20 投影延迟基准在 [`crates/harness-persist/tests/projection.rs`](../crates/harness-persist/tests/projection.rs)；M3 L2 端到端（认证 / session 生命周期 / 审批 / 跨 scope 拒付 / 100 并发订阅无丢事件）在 [`crates/harness-server/tests/e2e.rs`](../crates/harness-server/tests/e2e.rs)
@@ -345,3 +351,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | 许可正文 | 0.2.0 | 补上 `LICENSE-APACHE` / `LICENSE-MIT`（之前只有 `license = "MIT OR Apache-2.0"` 声明，无正文），§2 写明双许可与无 CLA |
 | M3 | 0.3.0 | 新增 `harness-security`（凭据加密 / 审批引擎 / 密钥遮蔽）与 `harness-server`（§24 JSON-RPC 2.0 over WebSocket，L2 就绪）；`EventBus` + `HookRegistry` 抽取；工具流水线 `approval` 阶段接通；figment 五层配置层叠（`load_layered`）+ CLI `--profile/--set`；事件新增 `approval/request@1` / `approval/decision@1`；§1/§2/§6/§7/§8/§9/§10 同步至 M3 |
 | M4 | 0.4.0 | 新增 `harness-plugin`（§5.3 静态注册宏 + 能力声明/校验，§30 wasmtime 组件宿主 behind `wasm` feature + WIT + 资源上限）与 `harness-orchestration`（§14 子 agent fork/spawn、团队 + Intent/Task、workflow DAG、goal 状态机）；core 新增 ids（Plugin/Workflow/Goal/Checkpoint/Actor）+ 八类编排事件 + `[plugins]/[orchestration]/[intent]` 配置段；CLI 新增 `plugin/agent/team/workflow/goal` 子命令；事件总数 14 → 22；§1/§2/§5/§9/§10 同步至 M4 |
+| M5 | 0.5.0 | **接入认证 + 前端形态**：core 新增 `[auth]` 段（`AuthConfig` / `JwtAlg`{Hmac/Ed25519/Rs256}，密钥只存 env 变量名）；`harness-server` 迁 JWT（`POST /auth/token` 自签发 + 握手验签，租户 scope 仅从验签后 claim 派生，`session/list` 按 scope 过滤），`enforce=false` 保留 `--token`/`--insecure` 单租路径；新 crate `harness-mcp`（HTTP/SSE MCP server，手写 JSON-RPC 子集 `initialize`/`tools/list`/`tools/call`，同受 `[auth]` 约束）；发布 `@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`）；`ui/` React SPA（Vite，消费 SDK）；`desktop/` Tauri v2 壳（独立 cargo 工程，根 workspace `exclude`）；未新增协议 kind / 错误码（仅拓展认证与传输层）；§1/§6/§7/§9/§10 同步至 M5 |

@@ -150,10 +150,26 @@ export function toWsUrl(baseUrl: string): string {
   return trimmed.replace(/^http/, "ws") + "/ws";
 }
 
+/**
+ * Normalise a session id to its bare-UUID form for correlation.
+ *
+ * The runtime returns session ids from the request/response surface (`session/*`,
+ * `event/subscribe`, the `session/delta` notification) in their Display form
+ * (`ses_<uuid>`), but embeds the *bare* `<uuid>` inside serialized event frames
+ * (§14 id newtypes derive `Serialize` on the inner `Uuid`). A naive equality
+ * check therefore drops every event. `FromStr` already accepts both forms, so we
+ * canonicalise on the client by stripping the known `ses_` prefix.
+ */
+export function normalizeSessionId(id: string | undefined): string | undefined {
+  if (id == null) return id;
+  return id.startsWith("ses_") ? id.slice("ses_".length) : id;
+}
+
 /** Selector: events for the currently selected session (all when none chosen). */
 export function activeEvents(state: AppState): SessionEvent[] {
   if (!state.activeSessionId) return state.events;
-  return state.events.filter((e) => e.session_id === state.activeSessionId);
+  const active = normalizeSessionId(state.activeSessionId);
+  return state.events.filter((e) => normalizeSessionId(e.session_id) === active);
 }
 
 /** Selector: approvals not yet decided. */

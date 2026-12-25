@@ -21,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.4.0"
+version      = "0.5.0"
 edition      = "2021"
 # MSRV: 1.94 — the floor the resolved dependency tree actually imposes (`sqlx` 0.9
 # asks for 1.94; without it `uuid` 1.30 would still force 1.89, `proptest` 1.12
@@ -109,19 +109,19 @@ insta    = { version = "1", features = ["json"] }
 proptest = "1"
 
 # workspace-internal
-harness-core    = { path = "crates/harness-core",    version = "0.4.0" }
-harness-llm     = { path = "crates/harness-llm",     version = "0.4.0" }
-harness-tools   = { path = "crates/harness-tools",   version = "0.4.0" }
-harness-persist = { path = "crates/harness-persist", version = "0.4.0" }
-harness-sandbox = { path = "crates/harness-sandbox", version = "0.4.0" }
-harness-context = { path = "crates/harness-context", version = "0.4.0" }
-harness-security = { path = "crates/harness-security", version = "0.4.0" }
+harness-core    = { path = "crates/harness-core",    version = "0.5.0" }
+harness-llm     = { path = "crates/harness-llm",     version = "0.5.0" }
+harness-tools   = { path = "crates/harness-tools",   version = "0.5.0" }
+harness-persist = { path = "crates/harness-persist", version = "0.5.0" }
+harness-sandbox = { path = "crates/harness-sandbox", version = "0.5.0" }
+harness-context = { path = "crates/harness-context", version = "0.5.0" }
+harness-security = { path = "crates/harness-security", version = "0.5.0" }
 # M3 L2 channel; M5's MCP facade builds on it to reuse the runtime + auth codec.
-harness-server = { path = "crates/harness-server", version = "0.4.0" }
+harness-server = { path = "crates/harness-server", version = "0.5.0" }
 # M4: the plugin host and multi-agent orchestration are consumed by harness-cli
 # (§7 PR-7). wasmtime stays behind harness-plugin's `wasm` feature, off by default.
-harness-plugin = { path = "crates/harness-plugin", version = "0.4.0" }
-harness-orchestration = { path = "crates/harness-orchestration", version = "0.4.0" }
+harness-plugin = { path = "crates/harness-plugin", version = "0.5.0" }
+harness-orchestration = { path = "crates/harness-orchestration", version = "0.5.0" }
 
 
 [profile.release]
