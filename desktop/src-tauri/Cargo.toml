@@ -1,0 +1,26 @@
+[package]
+name = "harness-desktop"
+version = "0.5.0"
+description = "open-harness desktop shell (Tauri v2) wrapping the shared web UI"
+edition = "2021"
+rust-version = "1.94"
+publish = false
+
+# Declaring an (empty) `[workspace]` makes this a standalone cargo project, so
+# running `cargo` inside `desktop/src-tauri` never reaches up into the main
+# open-harness workspace. Combined with the root `exclude`, the two trees are
+# fully independent: the desktop's native deps stay out of the library gates.
+[workspace]
+
+[lib]
+name = "harness_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

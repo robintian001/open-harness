@@ -1,0 +1,4 @@
+# Tauri build artifacts (this project is intentionally outside the root cargo
+# workspace; its target dir is separate from the library's).
+/target/
+/gen/schemas/

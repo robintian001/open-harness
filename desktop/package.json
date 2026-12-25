@@ -1,0 +1,16 @@
+{
+  "name": "@open-harness/desktop",
+  "private": true,
+  "version": "0.5.0",
+  "type": "module",
+  "description": "Tauri v2 desktop wrapper around the open-harness web UI.",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icons": "tauri icon"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

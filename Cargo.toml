@@ -1,5 +1,10 @@
 [workspace]
 resolver = "2"
+# The Tauri v2 desktop shell is a *separate* cargo project: its heavy native
+# dependency tree (webkit2gtk, etc.) must not leak into the main workspace's
+# check / MSRV / `cargo deny` gates (§7 PR-6). `exclude` keeps it invisible here
+# even though it sits inside the repo.
+exclude = ["desktop/src-tauri"]
 members = [
     "crates/harness-core",
     "crates/harness-llm",
