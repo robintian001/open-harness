@@ -28,7 +28,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Handle `GET /sse`: authenticate like `/mcp`, then stream scoped notifications.
 pub async fn route(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
     let scope = match authenticate(&headers, &state) {
-        Ok(scope) => scope,
+        Ok(principal) => principal.scope,
         Err(resp) => return resp,
     };
     let stream = notification_stream(state.bus.clone(), scope, state.config.auth.scope_tree);

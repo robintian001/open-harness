@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use harness_core::audit::{AuditSink, NullAuditSink};
 use harness_core::checkpoint::{CheckpointStore, CheckpointWatch};
 use harness_core::config::HarnessConfig;
 use harness_core::event_bus::EventBus;
@@ -14,6 +15,7 @@ use harness_core::ids::{ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
 use harness_core::session::manager::SessionManager;
 use harness_security::ApprovalEngine;
+use harness_telemetry::metrics::Metrics;
 use harness_tools::{RegistryInvoker, ToolRegistry};
 
 pub struct ServerState {
@@ -47,11 +49,27 @@ pub struct ServerState {
     /// nothing — and every connection to one session shares the watch that is
     /// parking the turn, which is what makes 1011 observable.
     pub watches: Mutex<HashMap<SessionId, Arc<CheckpointWatch>>>,
+    /// §18: where the audit rows go. A [`NullAuditSink`] when
+    /// `[telemetry].audit_enabled = false` or the backend keeps no audit table,
+    /// so the handlers stay unconditional and the decision lives in one place.
+    pub audit: Arc<dyn AuditSink>,
+    /// §18: the host-side metrics. Bound to the pipeline this server built, not to
+    /// whatever happens to be installed globally.
+    pub metrics: Metrics,
+    /// The provider behind [`Self::metrics`], kept alive for the state's lifetime.
+    /// `None` only when the config could not build one.
+    pub telemetry: Option<Arc<harness_telemetry::TelemetryPipeline>>,
 }
 
 impl ServerState {
     pub fn token_required(&self) -> bool {
         self.token.is_some()
+    }
+
+    /// A state whose observability surfaces are inert, for tests and embedders
+    /// that build a [`ServerState`] without [`crate::ServerBuilder`].
+    pub fn audit_stub() -> Arc<dyn AuditSink> {
+        Arc::new(NullAuditSink)
     }
 
     /// The watch a turn of `session` runs under, creating it if needed.

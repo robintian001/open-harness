@@ -5,7 +5,7 @@
 //! map so the server can resolve them asynchronously.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use globset::{Glob, GlobMatcher};
@@ -151,8 +151,12 @@ pub enum Verdict {
 }
 
 /// Thread-safe registry of in-flight approval requests awaiting a response.
+///
+/// Each entry carries the moment it started waiting, because §18's
+/// `harness.approval.duration_ms` is a human-latency number: it is only the gate
+/// itself that knows when the request was raised.
 pub struct PendingApprovals {
-    map: DashMap<ApprovalId, oneshot::Sender<Verdict>>,
+    map: DashMap<ApprovalId, (oneshot::Sender<Verdict>, Instant)>,
 }
 
 impl PendingApprovals {
@@ -163,30 +167,34 @@ impl PendingApprovals {
     }
 
     fn insert(&self, id: ApprovalId, tx: oneshot::Sender<Verdict>) {
-        self.map.insert(id, tx);
+        self.map.insert(id, (tx, Instant::now()));
     }
 
     /// Resolve a pending approval by id. Returns true if found.
     pub fn resolve(&self, id: &ApprovalId, verdict: Verdict) -> bool {
-        if let Some((_, tx)) = self.map.remove(id) {
-            // The receiver may already have been dropped (e.g. timeout); that's ok.
-            let _ = tx.send(verdict);
-            true
-        } else {
-            false
-        }
+        self.resolve_timed(id, verdict).is_some()
+    }
+
+    /// [`Self::resolve`], returning how long the request had been pending — the
+    /// approval wait §18 measures.
+    pub fn resolve_timed(&self, id: &ApprovalId, verdict: Verdict) -> Option<Duration> {
+        let (_, started) = self.map.remove(id)?;
+        // The receiver may already have been dropped (e.g. timeout); that's ok.
+        let _ = started.0.send(verdict);
+        Some(started.1.elapsed())
     }
 
     /// Resolve whichever approval is pending (arbitrary order), returning its id
     /// if one existed. Handy for tests and single-request frontends that learn
     /// the id only from the published `approval/request@1` event.
     pub fn resolve_any(&self, verdict: Verdict) -> Option<ApprovalId> {
+        self.resolve_any_timed(verdict).map(|(id, _)| id)
+    }
+
+    /// [`Self::resolve_any`] together with the time that request had been waiting.
+    pub fn resolve_any_timed(&self, verdict: Verdict) -> Option<(ApprovalId, Duration)> {
         let id = *self.map.iter().next()?.key();
-        if self.resolve(&id, verdict) {
-            Some(id)
-        } else {
-            None
-        }
+        self.resolve_timed(&id, verdict).map(|d| (id, d))
     }
 
     /// Number of currently pending approvals.
@@ -270,5 +278,29 @@ mod tests {
     fn resolve_nonexistent_returns_false() {
         let pending = PendingApprovals::new();
         assert!(!pending.resolve(&ApprovalId::new(), Verdict::Allow));
+    }
+
+    /// §18: only the gate knows how long a confirmation sat unanswered, so the
+    /// timed resolve has to report that wait — and report nothing when there is no
+    /// request to resolve.
+    #[test]
+    fn resolving_reports_how_long_the_request_waited() {
+        let engine =
+            ApprovalEngine::with_default(ApprovalPolicy::RequireConfirm, Duration::from_secs(30));
+        let id = match engine.evaluate("bash").decision {
+            ApprovalDecision::RequireConfirm(id) => id,
+            other => panic!("expected RequireConfirm, got {other:?}"),
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        let waited = engine
+            .pending()
+            .resolve_timed(&id, Verdict::Deny)
+            .expect("the request was pending");
+        assert!(
+            waited >= Duration::from_millis(20),
+            "the wait must be measured, not assumed: {waited:?}"
+        );
+        assert_eq!(engine.pending().len(), 0);
+        assert!(engine.pending().resolve_any_timed(Verdict::Allow).is_none());
     }
 }

@@ -3,7 +3,8 @@
 //!
 //! Coverage tracks §PR-3 of the M5 plan: `initialize`, `tools/list` returning the
 //! built-in tools, an end-to-end `tools/call`, the SSE push path, and both auth
-//! refusals (no bearer / bad bearer) under `[auth].enforce`.
+//! refusals (no bearer / bad bearer) under `[auth].enforce` — plus §18's promise
+//! that this front door writes into the same audit chain as the WebSocket one.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -355,4 +356,55 @@ fn make_event(scope: ScopeId) -> Arc<SessionEvent> {
             .scope(scope)
             .build(payload),
     )
+}
+
+/// §18: MCP is a second front door onto the same runtime, so a tool called through
+/// it has to land in the same tamper-evident chain, with the bearer's subject as the
+/// actor. Otherwise the chain only records what the WebSocket was told.
+#[tokio::test]
+async fn tools_call_over_mcp_lands_in_the_audit_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("t.txt"), "audited-over-mcp").unwrap();
+    let mut cfg = enforce_config("HARNESS_MCP_TEST_SECRET_C", "local/default");
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.session.backend = harness_core::config::StorageBackend::Sqlite;
+    cfg.session.db_path = dir.path().join("harness.db");
+    let sqlite = Arc::new(
+        harness_persist::SqlitePersistence::open(&cfg.session.db_path)
+            .await
+            .unwrap(),
+    );
+    let audit = sqlite.audit_log();
+    let state = ServerBuilder::new(cfg)
+        .store(sqlite as Arc<dyn harness_core::persist::SessionPersistence>)
+        .adapter(Arc::new(MockAdapter::reply("(mock)")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn(state.clone()).await;
+    let (token, _) =
+        auth::sign_token(&state.config.auth, "mcp-operator", Some("local/default")).unwrap();
+
+    let (_, frame) = rpc(
+        addr,
+        Some(&token),
+        json!({
+            "jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{"name":"fs.read","arguments":{"path":"t.txt"}}
+        }),
+    )
+    .await;
+    assert_eq!(frame["result"]["isError"], json!(false), "{frame}");
+
+    let rows = audit.list(None, Some("tools/call"), 20).await.unwrap();
+    assert_eq!(rows.len(), 1, "an MCP tools/call must be audited: {frame}");
+    assert_eq!(rows[0].actor, "mcp-operator", "{:?}", rows[0]);
+    assert_eq!(rows[0].scope, "local/default");
+    assert_eq!(rows[0].target, "fs.read");
+    // Writing from this door must not disturb the chain the other door keeps.
+    let statuses = audit.verify_all().await.unwrap();
+    assert!(
+        statuses.iter().all(|s| s.ok),
+        "audit chain broke after an MCP write: {statuses:?}"
+    );
 }

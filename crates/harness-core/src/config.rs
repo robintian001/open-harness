@@ -590,6 +590,51 @@ pub struct HarnessConfig {
     pub orchestration: OrchestrationConfig,
     pub intent: IntentConfig,
     pub auth: AuthConfig,
+    /// §18 observability: trace/metric pipeline and the audit channel. Absent in a
+    /// pre-§18 TOML, which is exactly the `enabled = false` / no-endpoint default.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+/// §18 / §29: the observability switchboard.
+///
+/// Both halves default to **in-process only**: `enabled = false` installs nothing
+/// beyond the structured-log subscriber, and `otlp_endpoint = None` means the OTel
+/// pipeline is never built, so a stock harness binary makes no outbound
+/// connection and opens no extra socket on its own.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct TelemetryConfig {
+    /// Build the OTel trace/metric pipeline and attach it to the subscriber.
+    pub enabled: bool,
+    /// OTLP HTTP ingest URL (`http://host:4318/v1/traces` form, or bare `host:port`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otlp_endpoint: Option<String>,
+    /// Root-span sampling ratio; children follow their parent.
+    pub sample_ratio: f64,
+    /// Append the tamper-evident audit chain (§18, §16 scope isolation).
+    pub audit_enabled: bool,
+    /// Where the audit store lives; `None` puts it beside the session store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_dir: Option<PathBuf>,
+    /// `EnvFilter` directive for the tracing layer.
+    pub filter: String,
+    /// Periodic metric export interval, in whole seconds.
+    pub metric_flush_secs: u64,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            otlp_endpoint: None,
+            sample_ratio: 1.0,
+            audit_enabled: true,
+            audit_dir: None,
+            filter: "info".into(),
+            metric_flush_secs: 15,
+        }
+    }
 }
 
 impl Default for HarnessConfig {
@@ -636,6 +681,7 @@ impl Default for HarnessConfig {
             orchestration: OrchestrationConfig::default(),
             intent: IntentConfig::default(),
             auth: AuthConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }

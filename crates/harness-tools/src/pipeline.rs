@@ -28,6 +28,7 @@ use harness_sandbox::{Sandbox, SandboxSpec};
 use harness_security::{ApprovalDecision, ApprovalEngine, Verdict};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
+use tracing::Instrument as _;
 
 use crate::registry::{ToolName, ToolRegistry};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
@@ -330,13 +331,32 @@ pub async fn run(
                     policy: "require_confirm".into(),
                     deadline,
                 }));
+                // §18: the confirmation wait is its own `approval` segment, so a
+                // human taking 4 minutes shows up as exactly that.
+                let approval_span = tracing::info_span!(
+                    "approval",
+                    approval.id = %approval_id,
+                    tool.name = schema.name.as_str(),
+                    approval.policy = "require_confirm",
+                    approval.verdict = tracing::field::Empty,
+                );
                 let resolved = tokio::time::timeout(outcome.timeout, async {
                     match outcome.receiver {
                         Some(rx) => rx.await.ok(),
                         None => Some(Verdict::Deny),
                     }
                 })
+                .instrument(approval_span.clone())
                 .await;
+                approval_span.record(
+                    "approval.verdict",
+                    match &resolved {
+                        Ok(Some(Verdict::Allow)) => "allow",
+                        Ok(Some(Verdict::Deny)) => "deny",
+                        Ok(None) => "no-verdict",
+                        Err(_) => "timeout",
+                    },
+                );
                 match resolved {
                     Ok(Some(Verdict::Allow)) => {
                         pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {

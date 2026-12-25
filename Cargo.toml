@@ -17,6 +17,7 @@ members = [
     "crates/harness-mcp",
     "crates/harness-plugin",
     "crates/harness-orchestration",
+    "crates/harness-telemetry",
     "crates/harness-cli",
 ]
 
@@ -61,6 +62,20 @@ thiserror = "1"
 # observability
 tracing               = "0.1"
 tracing-subscriber    = { version = "0.3", features = ["env-filter"] }
+# §18 (M6 PR-B): the OTel pipeline lives in `harness-telemetry` only, so no other
+# crate sees these types. The OTLP exporter rides the `reqwest`/`rustls` stack that
+# `harness-llm` already pulls, which keeps tonic/hyper-proto out of the tree (and
+# the `cargo deny` surface small); `testing` gives the in-memory exporters the
+# span-tree and metric assertions run against.
+opentelemetry         = "0.33"
+opentelemetry_sdk     = { version = "0.33", features = ["testing"] }
+opentelemetry-otlp    = { version = "0.33", default-features = false, features = [
+    "trace",
+    "metrics",
+    "http-proto",
+    "reqwest-blocking-client",
+] }
+tracing-opentelemetry = "0.34"
 
 # config
 figment = { version = "0.10", features = ["toml", "env"] }
@@ -124,6 +139,9 @@ harness-server = { path = "crates/harness-server", version = "0.5.0" }
 # (§7 PR-7). wasmtime stays behind harness-plugin's `wasm` feature, off by default.
 harness-plugin = { path = "crates/harness-plugin", version = "0.5.0" }
 harness-orchestration = { path = "crates/harness-orchestration", version = "0.5.0" }
+# §18: the telemetry facade depends on harness-core (config + error), so it is a
+# leaf that server/mcp/cli sit on top of — never the other way round.
+harness-telemetry = { path = "crates/harness-telemetry", version = "0.5.0" }
 
 
 [profile.release]

@@ -34,6 +34,8 @@ harness-tools  = { workspace = true }
 # assembled ServerState (invoker / registry / bus), the JWT auth codec and the
 # JSON-RPC frame helpers rather than duplicating them (§24, M5).
 harness-server = { workspace = true }
+# §18: the MCP front door emits the same request spans as the WebSocket one.
+harness-telemetry = { workspace = true }
 
 [dev-dependencies]
 harness-llm     = { workspace = true }

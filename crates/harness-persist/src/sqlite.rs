@@ -576,6 +576,12 @@ impl SessionPersistence for SqlitePersistence {
     fn checkpoint_store(&self) -> Option<Arc<dyn CheckpointStore>> {
         Some(Arc::new(self.checkpoint_registry()))
     }
+
+    /// §18: the audit chain lives in the same database, so an operator holding
+    /// the file can verify it without this crate.
+    fn audit_sink(&self) -> Option<Arc<dyn harness_core::audit::AuditSink>> {
+        Some(Arc::new(self.audit_log()))
+    }
 }
 
 /// §14.3 / §22.1: armed checkpoints live in the same database as the log they
@@ -670,6 +676,13 @@ impl SqlitePersistence {
         SqliteCheckpointStore {
             pool: self.pool.clone(),
         }
+    }
+
+    /// §18: the append-only audit channel over the same database, so an audit
+    /// row and the event it describes commit in one WAL and a leaked file still
+    /// verifies on its own.
+    pub fn audit_log(&self) -> crate::audit::AuditLog {
+        crate::audit::AuditLog::new(self.pool.clone())
     }
 }
 

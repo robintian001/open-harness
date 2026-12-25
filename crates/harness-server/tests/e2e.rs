@@ -335,6 +335,10 @@ async fn listed_ids(c: &mut Client, pending: &mut Vec<Json>) -> Vec<String> {
 
 #[tokio::test]
 async fn approval_gate_blocks_until_resolved() {
+    // Install the process-wide pipeline *before* the server binds its instruments:
+    // `Metrics::global()` resolves the meter provider at creation time, so a server
+    // built first would record into a provider nothing reads (§18).
+    let capture = span_capture();
     // RequireConfirm makes every pipeline tool call wait for a verdict.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("README.md"), "hello gate").unwrap();
@@ -343,6 +347,12 @@ async fn approval_gate_blocks_until_resolved() {
         security: harness_core::config::SecurityConfig {
             approval: ApprovalPolicy::RequireConfirm,
             approval_timeout_secs: 30,
+        },
+        // §18: the gate is the one place that knows how long a confirmation waited,
+        // so this test also proves `harness.approval.duration_ms` has a producer.
+        telemetry: harness_core::config::TelemetryConfig {
+            enabled: true,
+            ..Default::default()
         },
         ..HarnessConfig::default()
     };
@@ -396,6 +406,25 @@ async fn approval_gate_blocks_until_resolved() {
     assert_eq!(
         reply["result"]["status"], "ok",
         "fs.read should have proceeded after allow: {reply}"
+    );
+
+    // The wait was measured, not assumed: one sample carries the allow verdict.
+    let mut samples = 0;
+    for _ in 0..100 {
+        samples = capture
+            .histogram_samples(
+                "harness.approval.duration_ms",
+                &[("verdict", "allow"), ("policy", "require_confirm")],
+            )
+            .unwrap_or(0);
+        if samples >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        samples >= 1,
+        "approval/respond must record the wait it measured (§18)"
     );
 }
 
@@ -1605,4 +1634,329 @@ async fn checkpoint_methods_are_routed_not_method_not_found() {
     .await;
     let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
     assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+}
+
+// --- PR-B (§18): the trace pipeline and the tamper-evident audit chain -------
+
+use std::sync::OnceLock;
+
+use harness_core::config::StorageBackend;
+use harness_core::ids::ScopeId;
+use harness_persist::SqlitePersistence;
+use harness_telemetry::TelemetryPipeline;
+
+static SPAN_CAPTURE: OnceLock<TelemetryPipeline> = OnceLock::new();
+
+/// One in-memory OTel pipeline for the whole binary: a process holds exactly one
+/// global subscriber, so the tests share its exporter and each one filters the
+/// finished spans by the session id it created (§18).
+fn span_capture() -> &'static TelemetryPipeline {
+    SPAN_CAPTURE.get_or_init(|| {
+        let mut cfg = HarnessConfig::default();
+        cfg.telemetry.enabled = true;
+        // The turn tree is built from `info_span!`s, so a quieter filter would
+        // drop the very spans this asserts on; the log output stays readable
+        // because the assertions read spans, not lines.
+        cfg.telemetry.filter = "info".into();
+        let pipeline = TelemetryPipeline::in_memory(&cfg);
+        // First caller wins the global slot; a second `set_global_default` would
+        // fail, and the pipeline in this `OnceLock` is the one already installed.
+        let _ = pipeline.install_global();
+        pipeline
+    })
+}
+
+/// `(name, span id, parent id, attributes, trace id)` of every finished span that
+/// names this session — either as the turn tree's `session.id` or as the request
+/// span's `rpc.session_id` (§24).
+type SpanRow = (String, String, String, Vec<(String, String)>, String);
+
+fn session_spans(pipeline: &TelemetryPipeline, session: &str) -> Vec<SpanRow> {
+    pipeline
+        .exported_spans()
+        .iter()
+        .filter_map(|s| {
+            let attrs: Vec<(String, String)> = s
+                .attributes
+                .iter()
+                .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                .collect();
+            let named = ["session.id", "rpc.session_id"];
+            if !attrs
+                .iter()
+                .any(|(k, v)| named.contains(&k.as_str()) && v == session)
+            {
+                return None;
+            }
+            Some((
+                s.name.to_string(),
+                s.span_context.span_id().to_string(),
+                s.parent_span_id.to_string(),
+                attrs,
+                s.span_context.trace_id().to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Names of every finished span in the traces this session's tree belongs to.
+/// `llm.request` carries a `step.id` but no session attribute of its own, so the
+/// trace — not the attribute — is how it is found (§18).
+fn trace_names(pipeline: &TelemetryPipeline, traces: &[String]) -> Vec<String> {
+    pipeline
+        .exported_spans()
+        .iter()
+        .filter(|s| traces.contains(&s.span_context.trace_id().to_string()))
+        .map(|s| s.name.to_string())
+        .collect()
+}
+
+fn attr<'a>(row: &'a SpanRow, key: &str) -> Option<&'a str> {
+    row.3
+        .iter()
+        .find(|(k, _)| k.as_str() == key)
+        .map(|(_, v)| v.as_str())
+}
+
+/// §18 + §24: one served turn has to arrive as the documented three-level tree,
+/// hanging off the request span that started it. A flat list of spans would let a
+/// regression in the wiring pass unnoticed.
+#[tokio::test]
+async fn a_served_turn_traces_turn_step_and_tool() {
+    let capture = span_capture();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "trace me").unwrap();
+    let cfg = HarnessConfig {
+        workspace: dir.path().to_path_buf(),
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        // The metric pump runs only under `[telemetry].enabled`. With no
+        // `otlp_endpoint` the server's own pipeline exports nothing, so it records
+        // through the process-wide provider — which is this test's in-memory
+        // pipeline (§29).
+        telemetry: harness_core::config::TelemetryConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    };
+    let state = ServerBuilder::new(cfg)
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::fs_read_scenario(
+            "README.md",
+            "trace me",
+        )))
+        .token(Some("ttrace".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "ttrace").await;
+    let mut pending = Vec::new();
+
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "read the readme"}),
+        &mut pending,
+    )
+    .await;
+    let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+
+    // A span reaches the exporter when it *ends*, and the `turn/end` notification
+    // can beat the turn span's close, so poll instead of guessing a sleep.
+    let mut tree: Vec<SpanRow> = Vec::new();
+    for _ in 0..100 {
+        tree = session_spans(capture, &sid);
+        let have = |n: &str| tree.iter().any(|r| r.0 == n);
+        // A span reaches the exporter when it ends, and the turn closes last, so
+        // wait for the whole shape rather than for the first piece.
+        if have("turn") && have("step") && have("tool") && have("rpc") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let find = |name: &str| tree.iter().find(|r| r.0 == name).cloned();
+    let turn = find("turn").expect("no turn span for the served turn");
+    let step = find("step").expect("no step span under the turn");
+    let tool = find("tool").expect("no tool span under the step");
+    // Several requests name this session (`event/subscribe` included), so the
+    // parent has to be the one that actually started the turn.
+    let request = tree
+        .iter()
+        .find(|r| r.0 == "rpc" && attr(r, "rpc.method") == Some("session/send"))
+        .cloned()
+        .expect("the served request has no span (§24)");
+
+    assert_eq!(step.2, turn.1, "step must be a child of the turn");
+    assert_eq!(tool.2, step.1, "tool must be a child of the step");
+    assert_eq!(
+        turn.2, request.1,
+        "the turn must hang off the request that started it"
+    );
+    assert_eq!(attr(&request, "rpc.method"), Some("session/send"));
+    assert_eq!(attr(&turn, "session.id"), Some(sid.as_str()));
+    assert_eq!(attr(&tool, "tool.name"), Some("fs.read"));
+    // One trace id for the whole tree, so any node can be the entry point — and the
+    // request that started it is in the same trace (§24).
+    assert_eq!(turn.4, step.4);
+    assert_eq!(step.4, tool.4);
+    assert_eq!(request.4, turn.4);
+    // §18 also asks for the provider attempt as its own segment under the step; it
+    // carries no session attribute, so the trace is how it is located.
+    let names = trace_names(capture, std::slice::from_ref(&turn.4));
+    assert!(
+        names.iter().any(|n| n == "llm.request"),
+        "no llm.request segment in the turn's trace: {names:?}"
+    );
+
+    // The same turn has to move the §18 numbers, not just draw spans: the counters
+    // the event pump folds off the bus, the token accounting the loop hands over,
+    // and the live-session gauge. Recording is asynchronous, so poll for it.
+    let mut tokens = 0;
+    let mut appended = 0;
+    let mut live = 0;
+    for _ in 0..100 {
+        tokens = capture
+            .gauge_metric("harness.token.budget_remaining", &[])
+            .unwrap_or(0);
+        appended = capture
+            .sum_metric("harness.events.append_total", &[("kind", "turn/end@1")])
+            .unwrap_or(0);
+        live = capture
+            .gauge_metric("harness.sessions.active", &[])
+            .unwrap_or(0);
+        if tokens > 0 && appended > 0 && live >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        tokens > 0,
+        "the loop never reported its window budget to the host's meters"
+    );
+    assert!(
+        appended >= 1,
+        "an append of turn/end@1 must reach harness.events.append_total (got {appended})"
+    );
+    // Floors rather than exact counts, in this assertion and the next: every server
+    // built by this test binary records into the one process-wide meter provider and
+    // samples its own session cache, so only the floor this turn can prove is ours.
+    assert!(
+        live >= 1,
+        "the session this server holds open must show on harness.sessions.active"
+    );
+}
+
+/// §18: the audit channel records the actions a client took and the attempts it
+/// was refused, per tenant scope, and the chain still verifies afterwards.
+#[tokio::test]
+async fn the_audit_chain_records_actions_and_cross_tenant_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "audited").unwrap();
+    let mut cfg = auto_allow_config();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.session.backend = StorageBackend::Sqlite;
+    cfg.session.db_path = dir.path().join("harness.db");
+    let sqlite = Arc::new(SqlitePersistence::open(&cfg.session.db_path).await.unwrap());
+    let audit = sqlite.audit_log();
+    let store: Arc<dyn harness_core::persist::SessionPersistence> = sqlite;
+    let state = ServerBuilder::new(cfg)
+        .store(store)
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("taudit".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // Tenant A: open a session and call a tool through the pipeline.
+    let mut a = Client::connect(addr).await;
+    let mut ap = Vec::new();
+    let auth_a = a.request("auth", json!({"token": "taudit"}), &mut ap).await;
+    assert_eq!(auth_a["result"]["auth"], "ok");
+    let started = a.request("session/start", json!({}), &mut ap).await;
+    let a_sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let called = a
+        .request(
+            "tools/call",
+            json!({"name": "fs.read", "arguments": {"path": "README.md"}}),
+            &mut ap,
+        )
+        .await;
+    assert!(called.get("error").is_none(), "{called}");
+
+    // Tenant B reaches for A's session and is refused (1003) — the refusal is the
+    // event an operator actually wants back.
+    let mut b = Client::connect(addr).await;
+    let mut bp = Vec::new();
+    let auth_b = b
+        .request(
+            "auth",
+            json!({"token": "taudit", "scope": "org/other"}),
+            &mut bp,
+        )
+        .await;
+    assert_eq!(auth_b["result"]["auth"], "ok");
+    let denied = b
+        .request("session/get", json!({"session_id": &a_sid}), &mut bp)
+        .await;
+    assert_eq!(denied["error"]["code"], codes::SCOPE_DENIED, "{denied}");
+
+    let local = ScopeId::default_local();
+    let other = ScopeId::new("org/other");
+    let rows = audit.list(None, None, 200).await.unwrap();
+    let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+    assert!(kinds.contains(&"session/start"), "{kinds:?}");
+    assert!(kinds.contains(&"tools/call"), "{kinds:?}");
+    assert!(kinds.contains(&"scope/denied"), "{kinds:?}");
+    // Every row names who did it — a chain of anonymous entries is not an audit.
+    assert!(
+        rows.iter().all(|r| !r.actor.is_empty()),
+        "an audit row without an actor: {rows:?}"
+    );
+
+    let opened = audit
+        .list(Some(&local), Some("session/start"), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        opened.len(),
+        1,
+        "{}",
+        "session/start must land in its own scope"
+    );
+    assert_eq!(opened[0].target, a_sid);
+    let refusals = audit
+        .list(Some(&other), Some("scope/denied"), 10)
+        .await
+        .unwrap();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].target, a_sid);
+
+    // Both chains verify, and they are separate chains: appending to one never
+    // moves the other's head (§16 scope isolation, §18 tamper evidence).
+    for scope in [&local, &other] {
+        let status = audit.verify_chain(scope).await.unwrap();
+        assert!(
+            status.ok,
+            "chain broke in {scope}: {:?} @{:?}",
+            status.reason, status.broken_at
+        );
+        assert!(status.rows > 0);
+    }
+    let all = audit.verify_all().await.unwrap();
+    assert!(all.iter().all(|s| s.ok), "{all:?}");
 }

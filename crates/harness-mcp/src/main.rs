@@ -41,14 +41,6 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_ansi(false)
-        .init();
-
     let args = Args::parse();
     let overrides: Vec<(String, String)> = args
         .set
@@ -59,6 +51,18 @@ async fn main() -> ExitCode {
         })
         .collect();
     let cfg = HarnessConfig::load_layered(args.profile.as_deref(), &overrides);
+
+    // §18: the subscriber and (when `[telemetry].enabled`) the OTel pipeline come
+    // from harness-telemetry, so the MCP front door traces with the same vocabulary
+    // as the WebSocket server. With the defaults this is a plain log subscriber and
+    // no exporter is built.
+    let telemetry = match harness_telemetry::init_from_config(&cfg) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("error: telemetry init failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let addr: SocketAddr = match format!("{}:{}", args.host, args.port).parse() {
         Ok(a) => a,
@@ -80,6 +84,9 @@ async fn main() -> ExitCode {
         Ok((local, _handle)) => {
             println!("harness-mcp listening on http://{local}/mcp (SSE at /sse)");
             let _ = tokio::signal::ctrl_c().await;
+            if let Some(t) = telemetry {
+                let _ = t.shutdown();
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

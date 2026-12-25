@@ -41,14 +41,6 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_ansi(false)
-        .init();
-
     let args = Args::parse();
     if args.token.is_none() && !args.insecure {
         eprintln!("error: refusing to start without a token; pass --token <t> or --insecure");
@@ -64,6 +56,17 @@ async fn main() -> ExitCode {
         })
         .collect();
     let cfg = HarnessConfig::load_layered(args.profile.as_deref(), &overrides);
+
+    // §18: the subscriber comes from the telemetry pipeline, so `RUST_LOG` still
+    // wins over `[telemetry].filter` and a stock server logs exactly as before.
+    // Nothing is exported unless `[telemetry].otlp_endpoint` names a collector.
+    let telemetry = match harness_telemetry::init_from_config(&cfg) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("error: bad [telemetry] configuration: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let addr: SocketAddr = match format!("{}:{}", args.host, args.port).parse() {
         Ok(a) => a,
@@ -86,6 +89,12 @@ async fn main() -> ExitCode {
             println!("harness-server listening on ws://{local}/ws");
             // Park until Ctrl-C; the accept loop runs on the spawned task.
             let _ = tokio::signal::ctrl_c().await;
+            // Push whatever the last turns buffered before exiting (§18).
+            if let Some(t) = telemetry {
+                if let Err(e) = t.shutdown() {
+                    eprintln!("warning: telemetry flush failed: {e}");
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

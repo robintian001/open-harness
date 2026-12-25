@@ -98,6 +98,33 @@ CREATE TABLE IF NOT EXISTS checkpoints(
 CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, status);
 "#;
 
+/// §18 audit channel: an append-only, hash-chained record of the actions a
+/// tenant or operator took, isolated per scope.
+///
+/// Two triggers, not a convention, make it append-only: any `UPDATE` or `DELETE`
+/// aborts inside SQLite, so a client that skips `harness-persist`'s API still
+/// cannot rewrite history. `prev_hash` / `hash` chain rows *within a scope*, so
+/// verifying one tenant never needs the other's rows (§16).
+const V8_AUDIT: &str = r#"
+CREATE TABLE IF NOT EXISTS audit(
+  audit_id TEXT PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_scope ON audit(scope, ts);
+CREATE INDEX IF NOT EXISTS idx_audit_kind ON audit(kind, ts);
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
+BEGIN SELECT RAISE(ABORT, 'audit rows are append-only (18)'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+BEGIN SELECT RAISE(ABORT, 'audit rows are append-only (18)'); END;
+"#;
+
 /// Every migration, newest last. Adding a statement here is the whole cost of
 /// a schema change; `migrate` applies only what a database has not seen.
 pub const MIGRATIONS: &[&str] = &[
@@ -108,6 +135,7 @@ pub const MIGRATIONS: &[&str] = &[
     V1_REPLAY_SNAPSHOTS,
     V2_EVENTS_ENVELOPE,
     V3_CHECKPOINTS,
+    V8_AUDIT,
 ];
 
 /// The step that adds `events.event_id`, i.e. the one [`PostMigration`] backfills
@@ -246,11 +274,74 @@ pub async fn backfill_event_ids(pool: &SqlitePool) -> Result<()> {
 }
 
 fn split_statements(script: &str) -> Vec<String> {
-    script
-        .split(';')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    // A `CREATE TRIGGER` body carries its own `;` (`BEGIN SELECT ...; END;`), so a
+    // naive split hands SQLite half a statement and it answers "incomplete input".
+    // A `;` only ends a statement while no `BEGIN` body is open; string literals
+    // are skipped so a semicolon or the word `END` inside one cannot steer this.
+    let chars: Vec<char> = script.chars().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut open_bodies: usize = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            current.push(c);
+            i += 1;
+            while i < chars.len() {
+                let q = chars[i];
+                current.push(q);
+                i += 1;
+                if q != '\'' {
+                    continue;
+                }
+                // `''` is an escaped quote, not the end of the literal.
+                if i < chars.len() && chars[i] == '\'' {
+                    current.push('\'');
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if c == ';' && open_bodies > 0 {
+            current.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ';' {
+            push_statement(&mut out, &mut current);
+            i += 1;
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            match word.to_ascii_uppercase().as_str() {
+                "BEGIN" => open_bodies += 1,
+                "END" => open_bodies = open_bodies.saturating_sub(1),
+                _ => {}
+            }
+            current.push_str(&word);
+            continue;
+        }
+        current.push(c);
+        i += 1;
+    }
+    push_statement(&mut out, &mut current);
+    out
+}
+
+fn push_statement(out: &mut Vec<String>, current: &mut String) {
+    let stmt = current.trim().trim_end_matches(';').trim().to_string();
+    if !stmt.is_empty() {
+        out.push(stmt);
+    }
+    current.clear();
 }
 
 pub(crate) fn db_err(e: sqlx::Error) -> CoreError {
@@ -284,6 +375,7 @@ mod tests {
             "session_projection",
             "replay_snapshots",
             "checkpoints",
+            "audit",
             "schema_version",
         ] {
             let exists: i64 = sqlx::query(
@@ -311,5 +403,48 @@ mod tests {
             .try_get::<i64, _>("c")
             .unwrap();
         assert_eq!(rows as u32, SCHEMA_VERSION);
+    }
+
+    /// §18: the append-only guarantee is DDL, not a convention, so the triggers
+    /// have to exist after a fresh migrate — and a `CREATE TRIGGER` is exactly
+    /// the statement shape the splitter must not cut in half.
+    #[tokio::test]
+    async fn migrate_installs_the_audit_triggers() {
+        let p = pool().await;
+        migrate(&p).await.unwrap();
+        for trigger in ["audit_no_update", "audit_no_delete"] {
+            let exists: i64 = sqlx::query(
+                "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='trigger' AND name = ?",
+            )
+            .bind(trigger)
+            .fetch_one(&p)
+            .await
+            .unwrap()
+            .try_get::<i64, _>("c")
+            .unwrap();
+            assert_eq!(exists, 1, "missing trigger {trigger}");
+        }
+    }
+
+    #[test]
+    fn split_statements_keeps_trigger_bodies_whole() {
+        let parts = split_statements(V8_AUDIT);
+        // table + 2 indexes + 2 triggers, and each trigger is one statement.
+        assert_eq!(parts.len(), 5, "{parts:#?}");
+        assert!(parts[3].starts_with("CREATE TRIGGER") && parts[3].ends_with("END"));
+        assert!(parts[4].starts_with("CREATE TRIGGER") && parts[4].ends_with("END"));
+        assert!(parts
+            .iter()
+            .all(|p| !p.contains(';') || p.contains("BEGIN")));
+    }
+
+    #[test]
+    fn split_statements_ignores_punctuation_inside_literals() {
+        let parts = split_statements(
+            "INSERT INTO t(v) VALUES ('a;b');\nINSERT INTO t(v) VALUES ('it''s END');",
+        );
+        assert_eq!(parts.len(), 2, "{parts:#?}");
+        assert!(parts[0].contains("'a;b'"));
+        assert!(parts[1].contains("'it''s END'"));
     }
 }

@@ -1111,3 +1111,106 @@ fn cli_checkpoint_subcommands_arm_list_clear() {
     let (ok, out) = run(&["checkpoint", "list", "--session", &sid]);
     assert!(ok && out.contains("no armed checkpoints"), "{out}");
 }
+
+/// §18: this front door has no RPC layer to record actions for it, so the commands
+/// themselves write the rows. A chat run, an export and a checkpoint arm/clear all have
+/// to show up in the same append-only chain the server keeps — and it must still verify.
+#[tokio::test]
+async fn cli_actions_land_in_the_audit_chain() {
+    let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("README.md"), b"hi\n").unwrap();
+    let run = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(&bin)
+            .args([
+                "--session-dir",
+                dir.path().to_str().unwrap(),
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .expect("run harness-cli");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    let (ok, chat) = run(&[
+        "chat",
+        "--provider",
+        "mock",
+        "--no-stream",
+        "--json",
+        "--",
+        "read README.md",
+    ]);
+    assert!(ok, "chat failed: {chat}");
+    let events: Vec<serde_json::Value> = chat
+        .lines()
+        .filter(|l| l.contains("\"kind\""))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let sid = events[0]["session_id"].as_str().unwrap().to_string();
+    let anchor = events
+        .iter()
+        .find(|e| e["kind"] == "turn/end@1")
+        .and_then(|e| e["event_id"].as_str())
+        .expect("the turn ended with an id")
+        .to_string();
+
+    let (ok, out) = run(&["session", "export", &sid]);
+    assert!(ok, "{out}");
+    let (ok, out) = run(&["checkpoint", "arm", "--session", &sid, "--at", &anchor]);
+    assert!(ok, "{out}");
+    let cp: CheckpointId = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let (ok, out) = run(&["checkpoint", "clear", &cp.to_string()]);
+    assert!(ok, "{out}");
+
+    // Read the chain back through a second handle: an audit row a later process cannot
+    // find is not an audit trail.
+    let store = SqlitePersistence::open(dir.path().join("sessions.db"))
+        .await
+        .unwrap();
+    let audit = store.audit_log();
+    let rows = audit.list(None, None, 200).await.unwrap();
+    let kinds: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
+    for want in [
+        "session/start",
+        "session/export",
+        "checkpoint/set",
+        "checkpoint/clear",
+    ] {
+        assert!(kinds.contains(&want), "missing {want} in {kinds:?}");
+    }
+    assert_eq!(
+        rows.iter().filter(|r| r.kind == "session/start").count(),
+        1,
+        "one chat run is one row: {kinds:?}"
+    );
+    // Every row names who did it and belongs to the config's default partition.
+    assert!(
+        rows.iter().all(|r| !r.actor.is_empty()),
+        "an audit row without an actor: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.scope == ScopeId::default_local().as_str()),
+        "{rows:?}"
+    );
+    let statuses = audit.verify_all().await.unwrap();
+    assert!(
+        statuses.iter().all(|s| s.ok),
+        "the CLI's own writes must not break the chain: {statuses:?}"
+    );
+}

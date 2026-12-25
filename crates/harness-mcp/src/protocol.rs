@@ -7,10 +7,13 @@
 //! reply frame, and the transport in `lib.rs` decides how that frame is written.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use harness_core::loop_engine::{InvokeStatus, ToolInvoker};
 use serde_json::{json, Value as JsonValue};
+use tracing::Instrument as _;
 
+use harness_server::handlers::{observe, request_target, Principal};
 use harness_server::rpc::{jsonrpc_codes, reply, ErrorObject, Request};
 use harness_server::ServerState;
 
@@ -18,21 +21,50 @@ use crate::sse::MCP_PROTOCOL_VERSION;
 
 /// Route one inbound request to its handler and build the reply frame. A
 /// notification (no `id`) yields `None` so no body is written back.
+///
+/// §18: the MCP transport is a second front door onto the same runtime, so it goes
+/// through the same observability funnel as the WebSocket one — a tool called over
+/// MCP lands in the same audit chain, with the bearer's subject as the actor.
 pub async fn dispatch(
     state: &Arc<ServerState>,
-    scope: &harness_core::ids::ScopeId,
+    principal: &Principal,
     req: Request,
 ) -> Option<JsonValue> {
-    let outcome: Result<JsonValue, ErrorObject> = match req.method.as_str() {
-        "initialize" => Ok(initialize()),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools_list(state)),
-        "tools/call" => tools_call(state, scope, req.params).await,
-        other => Err(ErrorObject::new(
-            jsonrpc_codes::METHOD_NOT_FOUND,
-            format!("unknown method: {other}"),
-        )),
-    };
+    let hint = request_target(&req.params);
+    let span = harness_telemetry::request_span(
+        &req.method,
+        req.params.get("session_id").and_then(|v| v.as_str()),
+        principal.scope.as_str(),
+    );
+    let mut tool_ms = None;
+    let outcome: Result<JsonValue, ErrorObject> = async {
+        match req.method.as_str() {
+            "initialize" => Ok(initialize()),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(tools_list(state)),
+            "tools/call" => {
+                let started = Instant::now();
+                let r = tools_call(state, &principal.scope, req.params).await;
+                tool_ms = Some(started.elapsed().as_millis() as u64);
+                r
+            }
+            other => Err(ErrorObject::new(
+                jsonrpc_codes::METHOD_NOT_FOUND,
+                format!("unknown method: {other}"),
+            )),
+        }
+    }
+    .instrument(span.clone())
+    .await;
+    match &outcome {
+        Ok(_) => {
+            span.record("rpc.ok", true);
+        }
+        Err(e) => {
+            span.record("rpc.error_code", e.code);
+        }
+    }
+    observe(state, principal, &req.method, &hint, tool_ms, &outcome).await;
     reply(req.id, outcome)
 }
 

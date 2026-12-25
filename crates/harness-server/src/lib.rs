@@ -132,8 +132,10 @@ impl ServerBuilder {
             .auth
             .parsed_default_scope()
             .map_err(|e| CoreError::Config(e.to_string()))?;
+        // §18: assembled before the store moves into the manager.
+        let obs = observability(&cfg, &store);
         let manager = Arc::new(
-            SessionManager::with_bus(store, bus.clone())
+            SessionManager::with_bus(store.clone(), bus.clone())
                 .with_compaction_resolver(wiring.resolver())
                 // §16: a session a connection mints belongs to that connection's
                 // tenant, not to `local/default`; the manager's default covers the
@@ -159,6 +161,12 @@ impl ServerBuilder {
             .with_approval(approval.clone())
             .with_event_bus(bus.clone());
         let invoker = Arc::new(RegistryInvoker::with_pipeline(registry.clone(), pipeline));
+        // Every appended event funnels through the bus, so one subscriber there is
+        // the whole `harness.events.append_total` / tool / compaction accounting
+        // (§18) — `harness-core` records nothing itself.
+        if cfg.telemetry.enabled {
+            spawn_metrics_pump(bus.clone(), obs.metrics.clone(), manager.clone());
+        }
 
         let engine = Arc::new(
             wiring
@@ -168,7 +176,10 @@ impl ServerBuilder {
                     &cfg.llm,
                 ))
                 .with_tool_concurrency(cfg.max_tool_concurrency())
-                .with_retry(cfg.retry.clone()),
+                .with_retry(cfg.retry.clone())
+                // §18: `harness.token.*` is the one instrument whose numbers only
+                // the loop has, so the server's own metrics handle is injected.
+                .with_usage_sink(std::sync::Arc::new(obs.metrics.clone())),
         );
 
         Ok(warm_pending_checkpoints(Arc::new(ServerState {
@@ -183,9 +194,93 @@ impl ServerBuilder {
             default_scope,
             checkpoints,
             watches: Mutex::new(HashMap::new()),
+            audit: obs.audit,
+            metrics: obs.metrics,
+            telemetry: obs.pipeline,
         }))
         .await)
     }
+}
+
+/// §18: the host side of observability, assembled once per server.
+///
+/// The audit sink is the store's own chain when `[telemetry].audit_enabled` is on
+/// and there is one to reach; otherwise a null sink, so the handlers never branch.
+/// The metrics come from a pipeline bound to this server rather than the global
+/// provider, which is what lets a test assert on the counters it caused — and the
+/// pipeline itself has to stay alive, because dropping it would drop the meter
+/// provider its instruments report into.
+struct Observability {
+    audit: Arc<dyn harness_core::audit::AuditSink>,
+    metrics: harness_telemetry::metrics::Metrics,
+    pipeline: Option<Arc<harness_telemetry::TelemetryPipeline>>,
+}
+
+fn observability(cfg: &HarnessConfig, store: &Arc<dyn SessionPersistence>) -> Observability {
+    let audit: Arc<dyn harness_core::audit::AuditSink> = if cfg.telemetry.audit_enabled {
+        store
+            .audit_sink()
+            .unwrap_or_else(|| Arc::new(harness_core::audit::NullAuditSink))
+    } else {
+        Arc::new(harness_core::audit::NullAuditSink)
+    };
+    let pipeline = match harness_telemetry::TelemetryPipeline::from_config(cfg) {
+        Ok(p) => Some(Arc::new(p)),
+        Err(e) => {
+            // A bad `[telemetry]` section must not stop the server from serving: the
+            // pipeline is how data leaves the process, so falling back to an
+            // in-process meter is the conservative answer.
+            tracing::error!(error = %e, "telemetry pipeline disabled; using in-process meters");
+            None
+        }
+    };
+    // A pipeline only aggregates what it exports, so `enabled = true` with no
+    // `otlp_endpoint` yields instruments that record into nothing. Falling back to
+    // the process-wide provider keeps a host that installed a collector (a test with
+    // an in-memory pipeline, an embedding product) measuring something real (§29).
+    let metrics = match &pipeline {
+        Some(p) if p.is_exporting() => p.metrics(),
+        _ => harness_telemetry::metrics::Metrics::global(),
+    };
+    Observability {
+        audit,
+        metrics,
+        pipeline,
+    }
+}
+
+/// Drain the bus into the metric instruments until the bus closes with its
+/// server. A lagged receiver skips ahead rather than stopping: losing counters is
+/// acceptable, losing the request path is not (§18).
+///
+/// The same task samples the session cache, because `harness.sessions.active` is a
+/// gauge of how many handles *this* process holds — a number no single RPC reply
+/// tells the truth about (§18).
+fn spawn_metrics_pump(
+    bus: Arc<EventBus>,
+    metrics: harness_telemetry::metrics::Metrics,
+    manager: Arc<SessionManager>,
+) {
+    tokio::spawn(async move {
+        let mut rx = bus.subscribe();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                got = rx.recv() => match got {
+                    Ok(ev) => {
+                        metrics.record_event(&ev);
+                        metrics.set_sessions_active(manager.cached().await as u64);
+                    }
+                    // A slow pump must not stop: skip the backlog and keep counting.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                _ = tick.tick() => {
+                    metrics.set_sessions_active(manager.cached().await as u64);
+                }
+            }
+        }
+    });
 }
 
 /// §15.2 step 5: hand every still-armed checkpoint back to the loop's watch before

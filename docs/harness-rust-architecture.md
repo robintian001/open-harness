@@ -221,7 +221,7 @@ turn/end
 3. **M3 可替换能力 + 安全基础**（✅ 已完成 · v0.3.0）：LlmAdapter/Sandbox/Persistence 多实现；事件总线（`EventBus`）+ 钩子（`HookRegistry`）；工具流水线（`approval` 阶段接通）；**凭据存储与注入（`EncryptedFileStore`）、审批策略（`ApprovalEngine`）、密钥遮蔽（`secret_mask`）**；figment 五层配置层叠（§21）；`harness-server` 落地 §24 JSON-RPC 2.0 over WebSocket（L2 接入形态就绪）。
 4. **M4 插件系统 + 编排**（✅ 已完成 · v0.4.0）：wasmtime 插件宿主 + WIT + 能力声明/校验；静态注册宏；**子 agent（fork/spawn）+ agent 团队** + Intent/Task + workflow DAG + goal 系统。
 5. **M5 前端形态 + 接入认证**（✅ 已完成 · v0.5.0）：axum server + Web UI + Tauri 桌面 + SDK/MCP  协议外露；**接入认证与租户识别起步**（JWT `[auth]` 签发/验签、claim 派生 scope、`harness-mcp` HTTP/SSE、`@open-harness/sdk`、React Web UI + Tauri v2 壳）。
-6. **M6 平台化 + 打磨**：**多租户隔离**、**事件 schema 迁移链**、**OTel 指标/审计**、**回放与契约测试门**；**Profile 层叠配置**。逐件状态（M6 清账 PR-A 标注）：tenancy `[code]`（PR-1/2）、Profile 层叠 `[code]`（§21 五层已落，见 §36.2）、迁移链 `[code 一半]`（DDL + 回填已落，payload `@n → @(n+1)` 重放待补）、OTel 指标/审计 与 回放/契约测试门 本轮清账开工（PR-B … PR-F）。**注意边界**：`update/*@1` 与 `update/*` RPC 属 M7 本体、平台化验收属 M8，**不在 M6 内**——本行历史上把它们误算作 M6 欠项。
+6. **M6 平台化 + 打磨**：**多租户隔离**、**事件 schema 迁移链**、**OTel 指标/审计**、**回放与契约测试门**；**Profile 层叠配置**。逐件状态（M6 清账 PR-A / PR-B 标注）：tenancy `[code]`（PR-1/2）、Profile 层叠 `[code]`（§21 五层已落，见 §36.2）、迁移链 `[code 一半]`（DDL + 回填已落，payload `@n → @(n+1)` 重放待补 = PR-C）、**OTel 指标/审计 `[code]`**（PR-B 已交付：`harness-telemetry` 第 13 个 crate + `harness-persist::AuditLog` 链式哈希，见 §18 对账注；`harness.update.*` 与审计的 wire 导出仍 `[spec]`）、回放/契约测试门 本轮清账开工（PR-D … PR-F）。**注意边界**：`update/*@1` 与 `update/*` RPC 属 M7 本体、平台化验收属 M8，**不在 M6 内**——本行历史上把它们误算作 M6 欠项。
 7. **M7 更新与发布（OTA）**：签名 manifest、核心自更新、插件热替换、灰度回滚、离线通道；**会话恢复协议配合重启**（见 15）。
 8. **M8 性能达标与收尾**：按 20 的性能目标验收、安全测试门（沙箱逃逸/插件滥用）、平台化验收（10.4）。
 
@@ -653,6 +653,20 @@ pub trait SnapshotStore: Send + Sync {
 
 > **对账（v0.22）**：本节整体为 `[spec]`。工作区只引入 `tracing` / `tracing-subscriber`（结构化日志，CLI/server/mcp 入口初始化），**无任何 `opentelemetry*` 依赖、无 span 树、无指标、无独立审计通道**；`harness-telemetry` crate 未建。已有的只能算“可观测性地基”：事件溯源（§17）+ token 计量列（`session_meta.input_tokens/output_tokens`）。
 
+> **对账（M6 PR-B）**：上注整体过时——本节三层现为 **`[code]`**（除下述三条明确未做）。工作区 12 → **13** 个 crate，新增 `crates/harness-telemetry`（`tracing-opentelemetry` + `opentelemetry_sdk` + `opentelemetry-otlp`，HTTP/protobuf）。依赖方向是刻意的：`harness-core` 只写 `tracing` 宏、不出现任何 OTel 类型，本 crate 站在它之上把 span 翻成 OTel span，宿主（server / mcp / cli）安装 pipeline；没装 pipeline 的进程一分钱不付。
+>
+> **（一）trace** —— 七个 span 全部有真实生产者：`turn`（`loop_engine.rs:903`）、`step`（`:1036`）、`tool`（`:1214`）、`llm.request`（`:1526`，含流式分段）、`compaction`（`:1008`）、`approval`（`harness-tools/src/pipeline.rs:337`）、`subagent.spawn`（`harness-orchestration/src/subagent.rs:157`）；宿主侧再加每请求一段 `rpc`（`harness-server/src/handlers/mod.rs:96` 的 `.instrument(...)`，MCP 的 `protocol.rs::dispatch` 复用同一 funnel）。span 名与属性键（`session.id` / `scope` / `turn.id` / `step.id` / `task.id` / `intent.version` / `tool.name` / `llm.model`）集中在 `harness-telemetry/src/traces.rs:11-32`，两侧不会拼错。采样是**根采样**（`sample_ratio`），子节点跟随父节点，不会出现半棵树。
+>
+> **（二）指标** —— 名字集中在 `harness-telemetry/src/metrics.rs:29-40`（11 个 + `harness.tool.call_total` 作 `failure_total` 的分母），调用点不得自造名字。生产者逐条：`harness.token.input` / `output` / `budget_remaining` 由 loop 收尾上报，走 core 侧新增的 trait `harness_core::observability::UsageSink`（`Metrics` 实现它，server `lib.rs:250` 与 cli `main.rs:526,743` 注入 `with_usage_sink`）——`budget_remaining` 取 `Budget::new(&context, estimator.estimate_messages(&history)).remaining()`，是事件日志给不出的那个数；`harness.sessions.active` 是 **gauge**，由 server 的 `spawn_metrics_pump` 采样 `SessionManager::cached()` 的绝对读数（不是 RPC 计数——`session/cancel` 只中断 turn，句柄仍在缓存，计数会说谎）；`harness.events.append_total`、`harness.tool.latency_ms` / `call_total` / `failure_total`、`harness.compaction_total`、`harness.approval.verdict_total`、`harness.checkpoint.waiting` 由 `Metrics::record_event` 折叠 EventBus；`harness.approval.duration_ms` 用的是 `harness-security` 新增的 `PendingApprovals::resolve_timed` / `resolve_any_timed` 实测的等待时长（只有闸门知道请求何时被举起）。
+>
+> **（三）审计** —— 契约在 `harness-core/src/audit.rs`（`AuditEntry` / `AuditSink` / 9 个 kind 常量 / `MemoryAuditSink` / `NullAuditSink`），防篡改实现（“只追加”）在 `harness-persist/src/audit.rs` 的 `AuditLog`：表 `audit` 是迁移 **V8**（`schema.rs:108`，`SCHEMA_VERSION` 7 → **8**），配两个 `BEFORE UPDATE/DELETE … RAISE(ABORT)` 触发器（`:122,:124`）把“只追加”下推到 schema 层，`hash = sha256(prev_hash || canonical_row)`（`canonical_row` 是 `len:bytes` 逐字段编码，长度前缀消歧），**按 scope 分链**（§16）。读接口：`append` / `verify_chain(scope)` / `verify_all()` / `list(scope, kind, limit)` / `head(scope)`，断链报 `broken_at`。写入点：server `handlers/mod.rs::observe`（`session/start` / `session/cancel` / `session/export` / `tools/call` / `approval/decision` / `checkpoint/{set,clear,release}`，以及跨租户被拒时的 `scope/denied`——被拒才是这个通道存在的理由）；MCP 经同一 `observe`；CLI 在自己的命令里写（`main.rs:418,617,654,1103,1153,1198`，actor = `$USER`）。审计写失败只记 `tracing::error!`，不把已完成的动作变成客户端会盲重试的错误。
+>
+> **配置**：新增 `[telemetry]`（`enabled` / `otlp_endpoint` / `sample_ratio` / `audit_enabled` / `audit_dir` / `filter` / `metric_flush_secs`），见 §29。**默认 exporter 确实是 `none`**：`enabled = false` 时一个 OTel 对象都不建；`enabled = true` 但无 `otlp_endpoint` 时只在进程内聚合、不外发（此时宿主回落 `Metrics::global()`，否则指标记进无人读的 instruments——§36.2 的判定就是这个）。
+>
+> **仍 `[spec]`（三条，不得写成已支持）**：① 本节最后一项“更新状态机停留时长”属 §11/§25 的 M7 本体，无状态机 ⇒ 未定义任何 `harness.update.*` instrument；② OTLP 只走 HTTP/protobuf，无 gRPC，且没有真正的 collector 在线验收（in-memory exporter 断的是“数据进得去”，不是“后端收得到”）；③ 审计的“导出可回放”只有 Rust 读接口（`list` / `verify_*`），§24.1 未列 `audit/*` 方法，故外部工具无法经 wire 取链——归 PR-G 一并裁定是否扩面。
+>
+> **测试（三层各一层，名字可直接 `cargo test`）**：trace + 指标在 `crates/harness-telemetry/tests/pipeline.rs` 的 8 条——`the_turn_tree_keeps_its_parent_links`（父子链）、`the_tree_carries_the_agreed_attributes`（属性）、`sampling_drops_the_whole_tree_rather_than_a_branch`、`metrics_aggregate_under_the_agreed_names`（counter/histogram/**gauge** 的形态各自断言）、`the_remaining_instruments_move_when_their_event_lands`（§36.1 的死通道检查：`compaction_total` / `tool.call_total` / `checkpoint.waiting` 的 **双向** 均走生产路径 `record_event` 被断）、`the_loop_reports_its_token_accounting_through_the_sink`（经 trait 注入才有的 token 数）、`disabled_telemetry_builds_no_exporter`（默认不外联）、`otlp_endpoint_forms_are_normalised_or_refused`；审计链在 `crates/harness-persist/tests/audit.rs` 的 8 条——`chain_is_continuous_and_starts_at_genesis`、`update_and_delete_are_refused_by_the_schema`（绕过 API 直接 `UPDATE`/`DELETE` 被触发器拒）、`editing_a_row_breaks_the_chain`、`deleting_a_row_breaks_the_link_to_the_predecessor`、`chains_are_isolated_per_scope`、`listing_filters_by_scope_and_kind`、`verify_all_walks_every_scope_present`、`the_store_hands_the_chain_out_as_an_audit_sink`；宿主侧在 `harness-server/tests/e2e.rs::a_served_turn_traces_turn_step_and_tool`（一次真请求产出 `rpc → turn → step → tool` 同 trace + `llm.request` 段，并断 token/events/sessions 三个指标）、`::the_audit_chain_records_actions_and_cross_tenant_refusals`（含 1003 → `scope/denied` 与 actor 非空）、`::approval_gate_blocks_until_resolved`（`approval.duration_ms` 有样本）、`harness-mcp/tests/e2e.rs::tools_call_over_mcp_lands_in_the_audit_chain`（第二个前门写进同一条链，actor = bearer subject）、`harness-cli/tests/e2e.rs::cli_actions_land_in_the_audit_chain`（真二进制跑 chat/export/arm/clear，再由后一个进程读回链）、`harness-security` 的 `resolving_reports_how_long_the_request_waited`、`harness-core` 的 `the_turn_hands_its_usage_to_the_injected_sink`。可重跑命令见 §36.4 的 PR-B 段。
+
 ## 19. 测试与验证策略（v0.5 补）
 
 > 缺口的理由：事件溯源的最大红利是回放测试；沙箱需要逃逸测试；协议需要契约测试。DSH 的稳定靠的是这套验证。
@@ -1081,6 +1095,7 @@ pub struct HarnessConfig {
     pub gate: GateConfig,               // 见 33
     pub replay: ReplayConfig,           // 见 34、15.3
     pub intent: IntentConfig,           // 见 14.1
+    pub telemetry: TelemetryConfig,     // 见 18（M6 PR-B 已落 `[code]`）
 }
 
 pub struct ContextConfig {
@@ -1149,11 +1164,24 @@ pub struct IntentConfig {
     pub fixed_context_ref_limit: usize,         // §12 context_refs 预算上限（防上下文爆炸，典型风险见 §31 R3）
     pub version_stale_rejects: bool,            // §24 1008 INTENT_VERSION_STALE 开关
 }
+
+// === M6 PR-B 新增：§18 可观测性（`config.rs::TelemetryConfig`，`[code]`）===
+pub struct TelemetryConfig {
+    pub enabled: bool,                   // 关：只装结构化 `tracing` 层，不建任何 OTel 对象
+    pub otlp_endpoint: Option<String>,   // 有值才真的外发（HTTP/protobuf）；默认 None = 不外发
+    pub sample_ratio: f64,               // 根采样比，子节点跟随父节点
+    pub audit_enabled: bool,             // 防篡改审计链（默认 true；关 = NullAuditSink）
+    pub audit_dir: Option<PathBuf>,      // None = 与会话库同址（SQLite 下即同一个 db）
+    pub filter: String,                  // EnvFilter 指令（CLI 入口默认降到 warn）
+    pub metric_flush_secs: u64,          // 周期导出间隔
+}
 ```
 
 层叠实现：serde 合并（profile 是命名配置组合，patch 是覆盖层）；环境变量与 CLI 覆盖不写回配置文件。`--profile` 选壳，产品自定义 profile = 平台化的接入方式（见 10）。
 
 > **对账（v0.22）**：`harness-core/src/config.rs` 的 `HarnessConfig` 实际字段是 `profile` / `workspace` / `session` / `llm` / `tools[]` / `retry` / `sandbox` / `context` / `security` / `plugins[]` / `orchestration` / `intent` / `auth`，**无 `[server]` 段**（监听地址等走 CLI flag）；其中 `[auth]`（M5）与新增的 `auth.scope_tree` / `AuthConfig::parsed_default_scope()`（M6 PR-1/PR-2）为 `[code]`；本节上方 `AttributionConfig / GateConfig / ReplayConfig` **三段未定义**（`[spec]`），因为对应 crate 不存在。`IntentConfig` 已定义，但只有字段与默认值，消费方限于 orchestration 层的版本链/约束沉淀，与 §24 RPC 无关。
+
+> **对账（M6 PR-B）**：上注的字段清单已扩：`HarnessConfig` 现在多一个 `telemetry: TelemetryConfig`（`config.rs:596`，默认值 `:684`），即上方新增的那段——**`[code]`**：七个字段全有消费者（`enabled` / `otlp_endpoint` / `sample_ratio` / `metric_flush_secs` 走 `TelemetryPipeline::from_config`；`audit_enabled` 决定 `AuditSink` 选 `AuditLog` 依旧 `NullAuditSink`；`audit_dir` 解析审计库位置；`filter` 进 `EnvFilter`）。层叠仍走 §21 的五层，所以 `harness-cli --set telemetry.filter=info` 与环境变量 `HARNESS_TELEMETRY__FILTER` 都能覆盖。`AttributionConfig / GateConfig / ReplayConfig` 三段**依旧 `[spec]`**（本轮不接，归 PR-D/E/F）。
 
 ## 30. 插件 WIT 接口定义（v0.9 细化）
 
@@ -1466,11 +1494,11 @@ pub struct ReplayResult {
 | `[code 一半]` | 字段/表/API 存在，但**无运行时写入者或调用者**（死通道） | grep 调用点 = 0 或非测试 |
 | `[spec]` | 仅本稿章节定稿，代码中无对应对象 | grep 类型名 / `ls crates/` |
 
-### 36.2 逐项对账（版本基准 0.5.0 · commit 3b895c6 建立 · v0.23 / b499223 复核 · M6 清账 PR-A 再复核）
+### 36.2 逐项对账（版本基准 0.5.0 · commit 3b895c6 建立 · v0.23 / b499223 复核 · M6 清账 PR-A 再复核 · M6 清账 PR-B 再复核）
 
 | 设计稿条目 | 稿内宣称 | 实际 | 标记 | 证据 |
 |---|---|---|---|---|
-| §3 crate 划分（17 个） | 目标准备 | 12 个；缺 `harness-format/telemetry/attribution/gate/replay/api/web`；协议层在 `harness-server`，MCP 在 `harness-mcp` | `[spec 部分]` | `ls crates/`、`Cargo.toml` members |
+| §3 crate 划分（17 个） | 目标准备 | 13 个（M6 PR-B 新增 `harness-telemetry`）；缺 `harness-format/attribution/gate/replay/api/web`；协议层在 `harness-server`，MCP 在 `harness-mcp`；归因/门禁/重放按 2026-12 裁定落 `harness-core` 模块，不建 crate | `[spec 部分]` | `ls crates/`、`Cargo.toml` members |
 | §17.1 信封 DAG 字段 | 可用 | `parent_event_id` 有真实生产者：`TurnRecorder` 按 §17.1 规则表逐项填，导入路径原样保留，`resolve_event` 能把 id 换回 `seq` | `[code]` | `loop_engine.rs:268` `TurnAnchors` / `parent_for:284`；测试 `dag_parents_follow_the_rule_table`、`harness-persist/tests/dag.rs` |
 | §17.1 `event_id`（v0.23 新增） | §14.3/§15.3/§17.1 的锚点均靠它 | 后端在 append 事务内铸造随机 uuid；`EventDraft.event_id` 让导入路径保留源身份；存量行由迁移按 uuid v5 回填（幂等） | `[code]` | `event/mod.rs:34`、`persist.rs:39` `EventDraft`、`schema.rs:80` V2 + `backfill_event_ids:213`；测试 `harness-persist/tests/migration.rs` |
 | §17.2 13 类会话事件 | 全部 | 11 类 | `[code 一半]` | 缺 `system/message@1`、`session/end-seed@1` |
@@ -1478,13 +1506,13 @@ pub struct ReplayResult {
 | §17.3 表格完整性 | — | 代码有 `team/assign@1` / `goal/state@1`，表格缺行（前者只在 §14 列出） | 文档欠记 | `payload.rs:522,532` |
 | §17.1 `branch` 读回（v0.23 修） | 写而不读 | `event_from_row` 现在读回 `branch` 列 → 非 main 分支不再被读成 main。**仍是 `[code 一半]`**：通道双向可用（`EventDraft.branch` 可写），但运行时无任何分支生产者（§34 未开工）——不得写成“分支已支持” | `[code 一半]` | `sqlite.rs:205`；测试 `harness-persist/tests/dag.rs` 的 branch 往返 |
 | §17.1 `intent_version` / `task_id` 落盘（v0.23 修） | 信封字段 | 旧 `V1_EVENTS` 无 `intent_version` 列 → 进 SQLite 即静默丢失；现 V2 加 `intent_id`/`intent_version` 两列，生产者 = `Session` 粘着归因槽 + orchestration 四个写入方（create/revise intent、transit/assign task） | `[code]` | `schema.rs:80`、`session/mod.rs:176` `set_attribution`；测试 `harness-orchestration/tests/team.rs::task_and_intent_land_in_the_envelope` |
-| §17.4 schema 迁移链 / `harness-format` | v0→vN 纯函数重放 | `schema.rs` 现有 **7 步迁移链** + `POST_MIGRATIONS`（DDL 提交后跑 Rust 回填）+ 存量库升级测试；**但 `harness-format` crate 仍未建，事 件 payload 的 `@n → @(n+1)` 重放函数为 0**（本轮只加列/建表） | `[code 一半]` | `schema.rs:103` `MIGRATIONS`、`:130` `POST_MIGRATIONS`；测试 `harness-persist/tests/migration.rs` |
-| §18 可观测性（trace/指标/审计） | v0.5 必补 | 仅 `tracing` 结构化日志 | `[spec]` | 无 `opentelemetry*` 依赖 |
+| §17.4 schema 迁移链 / `harness-format` | v0→vN 纯函数重放 | `schema.rs` 现有 **8 步迁移链**（V8 = §18 的 `audit` 表 + 两个只追加触发器）+ `POST_MIGRATIONS`（DDL 提交后跑 Rust 回填）+ 存量库升级测试；**但 `harness-format` crate 仍未建，事件 payload 的 `@n → @(n+1)` 重放函数为 0**（PR-B 只加表/触发器） | `[code 一半]` | `schema.rs:130` `MIGRATIONS`、`:108` `V8_AUDIT`、`:158` `POST_MIGRATIONS`；测试 `harness-persist/tests/migration.rs`、`harness-persist/tests/audit.rs` |
+| §18 可观测性（trace/指标/审计） | v0.5 必补 | 三层均已落且各有真生产者与测试：`harness-telemetry`（第 13 个 crate）给出 pipeline + 7 个 span 名/属性词表 + 12 个集中定义的 instrument 名；`harness-persist::AuditLog` 给出 SHA-256 链式哈希 + schema 层只追加触发器 + 按 scope 分链；三个宿主（server/mcp/cli）全部接线。**仍 `[spec]` 三项**：`harness.update.*`（M7 状态机不存在）、gRPC/真 collector 的在线验收、审计的 wire 导出（§24.1 无 `audit/*` 方法） | `[code]`（除上述三项） | `crates/harness-telemetry/src/{lib,metrics,traces}.rs`、`harness-core/src/{audit,observability}.rs`、`harness-persist/src/audit.rs`、`schema.rs:108,122,124`；测试见 §18 的 M6 PR-B 对账注与 §36.4 的 PR-B 段（`pipeline.rs` 7 条 / `audit.rs` 8 条 / server `a_served_turn_traces_turn_step_and_tool` + `the_audit_chain_records_actions_and_cross_tenant_refusals` + `approval_gate_blocks_until_resolved` / mcp `tools_call_over_mcp_lands_in_the_audit_chain` / cli `cli_actions_land_in_the_audit_chain`） |
 | §24.1 RPC 方法（实称 34） | 七组已定 | **15 个已注册**（原 12 + `checkpoint/{set,clear,release}`），其余 19 个返回 -32601 | `[code 一半]` | `handlers/mod.rs::dispatch`、`handlers/checkpoint.rs`；测试 `checkpoint_methods_are_routed_not_method_not_found` |
 | §24.2 错误码 1001–1007 | — | 均有产生点 | `[code]` | `codes::` 引用计数≥ 1 |
 | §24.2 错误码 1008–1012 | v0.15 | **1011 已有产生点**（`session/send` 的 waiting 优先判定 + 挂起超时写进 `turn/end.error.code`）；**1008 / 1009 / 1010 / 1012 仍只定常量、无产生点**，它们前置的 intent/task RPC 组与 §33/§34 未开工 | 1011 `[code]`，其余 `[spec]` | `checkpoint.rs::ensure_accepting_input`、`loop_engine.rs:566,596`、`handlers/session.rs::core_err`；测试 `checkpoint_suspend_release_makes_1011_reachable` |
 | §15.3 `SnapshotStore`/`ReplaySnapshot` | 契约已定 | 类型 0 命中；`replay_snapshots` 建表不写 | `[spec]` | `schema.rs:13` 注释 |
-| §29 `Attribution/Gate/ReplayConfig` | v0.16 新增 | 三段未定义（`IntentConfig` 已定） | `[spec]` | `config.rs` 字段清单 |
+| §29 `Attribution/Gate/ReplayConfig` | v0.16 新增 | 三段未定义（`IntentConfig` 已定）；PR-B 新增的 `TelemetryConfig` 七字段全有消费者（含 `audit_enabled` / `audit_dir`） | `TelemetryConfig` `[code]`，其余三段 `[spec]` | `config.rs:596`（`pub telemetry`）、`:684`（默认值）；测试 `harness-telemetry/tests/pipeline.rs::disabled_telemetry_builds_no_exporter`、`harness-persist/tests/audit.rs` |
 | §21 配置层叠 / Profile | v0.5 补，§7 M6 列项 | **已落五层**：defaults → `profiles/<name>.toml` → 用户 patch（`config.toml`）→ `HARNESS_*` env → CLI `dotted.key=value`，后层覆盖前层，TOML 层对默认值递归 merge；`load_profile` / `load_layered` / `load_from` 为入口，server 与 CLI 都走它 | `[code]` | `config.rs:665-672`（`load_layered` / `load_from` 注释即层叠顺序）、`:659` `load_profile`；测试 `harness-core` 的 config 层叠用例 |
 | §26 SDK 扩方法（intent/task/attribution/gate/replay/checkpoint） | v0.15 同步 | **checkpoint 三方法已落，SDK 15 = 服务端注册 15**（不再须经公开的 `request()` 直发）：`checkpointSet/Clear/Release` + `CheckpointStatus` / `ReleaseNext`（请求）/ `ReleaseNextEcho`（回复）/ 三个 `*Result`；`Codes` 补满 §24.2 的 1006 与 1008–1012。其余五组仍 `[spec]`：它们依赖的 RPC 与 crate 未开工 | checkpoint `[code]`，其余 `[spec]`（有意） | `sdk/src/client.ts`、`sdk/src/types.ts`；测试 `sdk/test/client.test.ts` 的 `checkpointSet sends {session_id, at_event_id[, actor]} and returns the row state` / `checkpointClear sends {checkpoint_id}` / `checkpointRelease sends {checkpoint_id, next[, text]} and echoes the code-side next` / `classifies a 1011 reply as CHECKPOINT_WAITING, not an unknown error`；§36.4 的方法计数命令现为 15 |
 | §22.1 `checkpoint_wait` + `agent/pre-checkpoint` | v0.15 | 命中锚点后**原地挂起**（持 turn 槽），三路 `select!`（release / `session.checkpoint_timeout` / cancel），hook 在挂起前真实触发（`Modified` 改写 next、`Reject` 降级为 stop）；armed 检查点落 `checkpoints` 表并在 build 期重挂（§15.2 步 5） | `[code]` | `loop_engine.rs:457` `park_if_armed`、`checkpoint.rs`；测试 `loop_engine.rs` 六路 + `harness-server/tests/e2e.rs` |
@@ -1507,7 +1535,8 @@ pub struct ReplayResult {
 3. **协议兑现优先于新增协议**：上一步是 **M6 PR-3**（v0.23 已落地），把已有但不可用的协议面接活，而非再写新 crate 设计（“兑现”按 §36 逐条收）：
    - ✅ `loop_engine` 写事件时真值填 `parent_event_id` / `branch` / `task_id` / `intent_version`（重试指向原事件、并行子事件共享父节点），消除“DAG 死通道”——额外先补了 `event_id` 本身（无铸造者 ⇒ 三个锚点无法指向真实事件）；
    - ✅ 把 `checkpoint/hit@1` 接上 `checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook，让 1011 可达；
-   - 🔶 归因/门禁/重放：**先落 `harness-core`/`harness-persist` 模块，不新建 crate**（使用者 2026-12 裁定仍然有效，M6 清账沿用）——PR-3 未做（只供了它们依赖的信封真值），归本轮 **PR-D（§32 归因）/ PR-E（§33 门禁）/ PR-F（§34 重放 + §15.3 快照）**；唯一例外是 §18 的 `harness-telemetry`（使用者 2026-12 明确选择「完整 §18」）。
+   - ✅ §18 可观测性三层（**M6 PR-B 已交付**）：新建 `harness-telemetry`（本轮唯一新 crate，按使用者 “完整 §18” 的选择），trace / 指标 / 审计三层均有真生产者与测试；审计表落 `harness-persist`（迁移 V8）而非新 crate（见 §18 与 §36.2 的 PR-B 行）。
+   - 🔶 归因/门禁/重放：**先落 `harness-core`/`harness-persist` 模块，不新建 crate**（使用者 2026-12 裁定仍然有效，M6 清账沿用）——PR-3 未做（只供了它们依赖的信封真值），归本轮 **PR-D（§32 归因）/ PR-E（§33 门禁）/ PR-F（§34 重放 + §15.3 快照）**；唯一例外是 §18 的 `harness-telemetry`（使用者 2026-12 明确选择「完整 §18」，已随 PR-B 落地）。
    - 🔶 §26 SDK 方法：原「因第三项未完，本轮仍不扩 SDK」的因果已失效——`checkpoint/{set,clear,release}` 的服务端自 PR-3 起可用，故 **SDK 12 vs 服务端 15 的缺口由 PR-A 补 checkpoint 三方法**；`intent/*` `task/*` `attribution/*` `gate/*` `replay/*` 仍受「不得提前造不可用 API」约束，随 **PR-D/E/F/G** 逐组对齐（每组与其 RPC、事件 kind、文档同批落地）。
 4. **CI 盲区（已部分收口）**：`sdk/` + `ui/` 已由 `frontend` job 覆盖（sdk：`npm ci` + `typecheck` + `build` + `test`；ui：`npm ci` + `typecheck` + `test`）——**v0.23 之前本节称「CI 完全不碰前端」是账实不符，已在 §36.2 更正**。剩余一项：`desktop/src-tauri` 无提交的 `Cargo.lock`（`ls` 可验），先补 lockfile 再决定进不进门（原生依赖重），归 **PR-G**。
 
@@ -1556,6 +1585,23 @@ grep -n 'from_millis(200)\|parked_checkpoint\|CheckpointWaiting' crates/harness-
 CARGO_TARGET_DIR=~/.cargo-target-shared cargo test -p harness-cli --test e2e checkpoint
 CARGO_TARGET_DIR=~/.cargo-target-shared cargo test -p harness-cli --bin harness-cli
 (cd sdk && npm run test) && (cd ui && npm run test)   # sdk 13 / ui 32
+```
+
+M6 PR-B（§18 可观测性三层）专用复核命令：
+
+```bash
+ls crates | wc -l                                          # §3：12 → 13（harness-telemetry）
+grep -c 'harness\.' crates/harness-telemetry/src/metrics.rs # §18：12 个 instrument 名 + METER_NAME
+grep -rn 'opentelemetry' crates/harness-core/src | wc -l    # 必须为 0：依赖方向不变（core 不碰 OTel）
+grep -n 'audit_no_update\|audit_no_delete' crates/harness-persist/src/schema.rs   # 只追加在 schema 层
+ grep -n 'const V8_AUDIT' crates/harness-persist/src/schema.rs                     # 审计表为迁移 V8
+grep -c 'pub const SPAN_' crates/harness-telemetry/src/traces.rs                   # §18 span 词表 = 7
+grep -rn 'audit_cli\|state.audit\|\.audit(' crates/harness-{server,mcp,cli}/src --include=*.rs | wc -l   # 三个前门均有写入点
+CARGO_TARGET_DIR=~/.cargo-target-shared cargo test -p harness-telemetry                        # 8 条
+cargo test -p harness-persist --test audit                                                     # 8 条
+cargo test -p harness-server --test e2e -- a_served_turn_traces_turn_step_and_tool the_audit_chain_records_actions_and_cross_tenant_refusals approval_gate_blocks_until_resolved
+cargo test -p harness-mcp --test e2e -- tools_call_over_mcp_lands_in_the_audit_chain
+cargo test -p harness-cli --test e2e -- cli_actions_land_in_the_audit_chain
 ```
 
 ---

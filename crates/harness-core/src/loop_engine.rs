@@ -50,6 +50,7 @@ use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::chat::{context_hash, ChatMessage};
 use crate::checkpoint::{CheckpointWatch, ReleaseDirective};
@@ -259,6 +260,9 @@ pub struct AgentLoop {
     /// Named interception points observed by the loop (§22, §23). `None` runs
     /// the loop with no hook overhead.
     pub hooks: Option<Arc<HookRegistry>>,
+    /// Hands the turn's token accounting to the host's metrics (§18). `None` is a
+    /// loop that measures nothing, which is what a bare `AgentLoop` is.
+    pub usage_sink: Option<Arc<dyn crate::observability::UsageSink>>,
 }
 
 /// The event identities of the current turn that §17.1 parents are chosen from.
@@ -750,7 +754,15 @@ impl AgentLoop {
             estimator: Arc::new(CharRatioEstimator::new()),
             compaction: None,
             hooks: None,
+            usage_sink: None,
         }
+    }
+
+    /// Report this loop's token accounting to a §18 sink. Injected rather than
+    /// reached for, because `harness-core` must not depend on the telemetry crate.
+    pub fn with_usage_sink(mut self, sink: Arc<dyn crate::observability::UsageSink>) -> Self {
+        self.usage_sink = Some(sink);
+        self
     }
 
     /// Attach a [`HookRegistry`] so the loop fires the §22/§23 interception
@@ -829,19 +841,7 @@ impl AgentLoop {
         // Register the token before the first await so [`Session::cancel`]
         // reaches a turn that is already in flight.
         session.attach_cancel(&opts.cancel);
-        let updates = match opts.updates {
-            Some(tx) => TurnPublisher::live(tx),
-            None => TurnPublisher::silent(),
-        };
-        self.run_turn_inner(
-            session,
-            user_input,
-            updates,
-            &opts.cancel,
-            opts.checkpoints,
-            opts.checkpoint_timeout,
-        )
-        .await
+        self.run_turn_inner(session, user_input, &opts).await
     }
 
     /// Spawn the turn so the caller can consume updates as they arrive and
@@ -864,20 +864,28 @@ impl AgentLoop {
         let session = session.clone();
         let input = user_input.to_string();
         let token = cancel.clone();
-        let join = tokio::spawn(async move {
-            engine
-                .run_turn_with(
-                    &session,
-                    &input,
-                    TurnOptions {
-                        updates: Some(tx),
-                        cancel: token,
-                        checkpoints: base.checkpoints,
-                        checkpoint_timeout: base.checkpoint_timeout,
-                    },
-                )
-                .await
-        });
+        // §18: `tokio::spawn` does not carry the tracing context, so the request that
+        // started this turn would drop out of the tree. Instrumenting the task with
+        // the caller's span is what makes `rpc → turn → step → tool` a single trace;
+        // a caller with no current span (a bare CLI turn) still gets a root `turn`.
+        let caller = tracing::Span::current();
+        let join = tokio::spawn(
+            async move {
+                engine
+                    .run_turn_with(
+                        &session,
+                        &input,
+                        TurnOptions {
+                            updates: Some(tx),
+                            cancel: token,
+                            checkpoints: base.checkpoints,
+                            checkpoint_timeout: base.checkpoint_timeout,
+                        },
+                    )
+                    .await
+            }
+            .instrument(caller),
+        );
         TurnHandle {
             updates: rx,
             cancel,
@@ -885,20 +893,62 @@ impl AgentLoop {
         }
     }
 
+    /// §18: the root span of the observability tree. `step`, `tool`,
+    /// `llm.request` and `compaction` nest under it, and the §18 attribute set
+    /// (`session.id` / `scope` / `turn.id` / `task.id` / `intent.version`) is set
+    /// here once so no child has to repeat it.
+    fn turn_span(session: &Session, turn_id: TurnId) -> tracing::Span {
+        let attribution = session.attribution();
+        tracing::info_span!(
+            "turn",
+            session.id = %session.id(),
+            scope = %session.scope(),
+            turn.id = %turn_id,
+            task.id = attribution
+                .as_ref()
+                .and_then(|a| a.0.map(|t| t.to_string()))
+                .unwrap_or_else(|| "-".into()),
+            intent.version = attribution
+                .as_ref()
+                .and_then(|a| a.1.map(|v| v.1 .0 as i64))
+                .unwrap_or(-1),
+        )
+    }
+
     async fn run_turn_inner(
         &self,
         session: &Session,
         user_input: &str,
-        updates: TurnPublisher,
-        cancel: &CancellationToken,
-        checkpoints: Option<Arc<CheckpointWatch>>,
-        checkpoint_timeout: Option<Duration>,
+        opts: &TurnOptions,
     ) -> Result<TurnOutcome, LoopError> {
         let turn_id = TurnId::new();
+        // Instrumenting the future (rather than entering a guard) keeps the turn
+        // span current across every await, including the tool tasks this turn
+        // spawns, without leaking a thread-local enter/exit pair (§18).
+        let span = Self::turn_span(session, turn_id);
+        self.run_turn_recorded(session, user_input, opts, turn_id)
+            .instrument(span)
+            .await
+    }
+
+    async fn run_turn_recorded(
+        &self,
+        session: &Session,
+        user_input: &str,
+        opts: &TurnOptions,
+        turn_id: TurnId,
+    ) -> Result<TurnOutcome, LoopError> {
+        // The turn's machinery reads the options as separate values; binding them
+        // here keeps the body straight while the signature stays one struct.
+        let cancel = &opts.cancel;
+        let updates = match &opts.updates {
+            Some(tx) => TurnPublisher::live(tx.clone()),
+            None => TurnPublisher::silent(),
+        };
         let user_msg_id = MessageId::new();
         let mut rec = TurnRecorder::new(session, updates).with_checkpoint_context(
-            checkpoints,
-            checkpoint_timeout,
+            opts.checkpoints.clone(),
+            opts.checkpoint_timeout,
             self.hooks.clone(),
             cancel,
         );
@@ -950,7 +1000,17 @@ impl AgentLoop {
             }
 
             if !compacted {
-                let (fitted, applied) = self.fit_history(session, &mut rec, history).await?;
+                // §18: the compaction segment is its own span, so a fold that ate
+                // 8k tokens is visible next to the step it shortened.
+                let (fitted, applied) = self
+                    .fit_history(session, &mut rec, history)
+                    .instrument(tracing::info_span!(
+                        "compaction",
+                        session.id = %session.id(),
+                        turn.id = %turn_id,
+                        step.id = %step_count,
+                    ))
+                    .await?;
                 history = fitted;
                 compacted |= applied;
             }
@@ -971,6 +1031,14 @@ impl AgentLoop {
             }
 
             let step_id = StepId::new();
+            // §18: `step` sits between `turn` and everything the step pays for.
+            let step_span = tracing::info_span!(
+                "step",
+                session.id = %session.id(),
+                turn.id = %turn_id,
+                step.id = %step_id,
+                llm.model = %self.model,
+            );
             rec.emit(EventPayload::StepStart(StepStartPayload {
                 turn_id,
                 step_id,
@@ -1020,6 +1088,7 @@ impl AgentLoop {
 
             let (text, tool_refs, finish) = match self
                 .run_step(&req, step_id, &mut rec, cancel, &mut usage)
+                .instrument(step_span.clone())
                 .await?
             {
                 StepOutcome::Answer {
@@ -1138,25 +1207,39 @@ impl AgentLoop {
                 let tools = self.tools.clone();
                 let permits = permits.clone();
                 awaiting.push(id);
-                set.spawn(async move {
-                    if !tools.has_tool(&name) {
-                        return (
-                            id,
-                            InvokeOutcome {
-                                status: InvokeStatus::Error,
-                                content: format!("unknown tool: {name}"),
-                                truncated: false,
-                                duration_ms: 0,
-                                error: Some(format!("unknown tool: {name}")),
-                            },
-                        );
+                // The call runs on its own task, so the span travels with the
+                // future instead of inheriting the current one (§18 `tool`).
+                let tool_span = tracing::info_span!(
+                    parent: &step_span,
+                    "tool",
+                    session.id = %session.id(),
+                    turn.id = %turn_id,
+                    step.id = %step_id,
+                    tool.name = %name,
+                    tool.call_id = %id,
+                );
+                set.spawn(
+                    async move {
+                        if !tools.has_tool(&name) {
+                            return (
+                                id,
+                                InvokeOutcome {
+                                    status: InvokeStatus::Error,
+                                    content: format!("unknown tool: {name}"),
+                                    truncated: false,
+                                    duration_ms: 0,
+                                    error: Some(format!("unknown tool: {name}")),
+                                },
+                            );
+                        }
+                        // A closed semaphore (impossible here, but cheap to honour)
+                        // still runs the call rather than dropping it.
+                        let _permit = permits.acquire_owned().await.ok();
+                        let outcome = tools.invoke(&name, arguments).await;
+                        (id, outcome)
                     }
-                    // A closed semaphore (impossible here, but cheap to honour)
-                    // still runs the call rather than dropping it.
-                    let _permit = permits.acquire_owned().await.ok();
-                    let outcome = tools.invoke(&name, arguments).await;
-                    (id, outcome)
-                });
+                    .instrument(tool_span),
+                );
             }
             // Answer rejected calls immediately; their `tool/call@1` is already
             // on the log and must not dangle unanswered (§15).
@@ -1305,6 +1388,17 @@ impl AgentLoop {
         // the session meta so `session list` and budget decisions can read them
         // without replaying the log (§12).
         session.record_usage(&usage).await?;
+        // §18: the same numbers, out to the host's instruments. What the window
+        // still has left is measured the way §12 measures it before a request, so
+        // the gauge and the budget decisions cannot disagree.
+        if let Some(sink) = self.usage_sink.as_ref() {
+            let used = self.estimator.estimate_messages(&history);
+            sink.record_turn_usage(
+                usage.input_tokens,
+                usage.output_tokens,
+                Budget::new(&self.context, used).remaining() as i64,
+            );
+        }
 
         Ok(TurnOutcome {
             turn_id,
@@ -1426,7 +1520,19 @@ impl AgentLoop {
         let mut attempt_no: u32 = 0;
         loop {
             attempt_no += 1;
-            match self.try_attempt(req, step_id, rec, cancel, usage).await {
+            // §18: one `llm.request` per attempt, including its streamed
+            // segments, so a retry storm is visible rather than averaged away.
+            let request_span = tracing::info_span!(
+                "llm.request",
+                llm.model = %req.model,
+                llm.attempt = attempt_no as i64,
+                step.id = %step_id,
+            );
+            match self
+                .try_attempt(req, step_id, rec, cancel, usage)
+                .instrument(request_span)
+                .await
+            {
                 AttemptOutcome::Ok {
                     text,
                     tool_calls,
@@ -1783,6 +1889,47 @@ mod tests {
             })
             .collect();
         assert!(kinds.contains(&"turn/end@1"));
+    }
+
+    /// §18: a turn's token accounting leaves the loop through the sink the host
+    /// injected — the billed tokens the provider reported and the window still
+    /// available after the derived history, measured the same way §12 measures it.
+    #[tokio::test]
+    async fn the_turn_hands_its_usage_to_the_injected_sink() {
+        #[derive(Default)]
+        struct Recording(Mutex<Vec<(u64, u64, i64)>>);
+        impl crate::observability::UsageSink for Recording {
+            fn record_turn_usage(&self, input: u64, output: u64, remaining: i64) {
+                self.0.lock().unwrap().push((input, output, remaining));
+            }
+        }
+        let sink = Arc::new(Recording::default());
+        let session = session().await;
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![vec![
+                ChatChunk::Usage {
+                    input_tokens: 11,
+                    output_tokens: 4,
+                },
+                ChatChunk::TextDelta("ok".into()),
+                ChatChunk::Done,
+            ]]),
+        });
+        let loop_engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default())
+            .with_usage_sink(sink.clone());
+        loop_engine.run_turn(&session, "ping").await.unwrap();
+
+        let seen = sink.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one reading per completed turn");
+        assert_eq!(
+            (seen[0].0, seen[0].1),
+            (11, 4),
+            "billed tokens reach the sink"
+        );
+        assert!(
+            seen[0].2 > 0,
+            "the window left is a budget, not zero: {seen:?}"
+        );
     }
 
     #[tokio::test]

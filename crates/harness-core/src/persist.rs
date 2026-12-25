@@ -236,6 +236,13 @@ pub trait SessionPersistence: Send + Sync {
         None
     }
 
+    /// §18: the append-only audit channel sharing this backend. `None` = this
+    /// store keeps no audit table, and the server records nothing (rather than
+    /// failing the RPC), since a memory store is a test/embedder choice.
+    fn audit_sink(&self) -> Option<Arc<dyn crate::audit::AuditSink>> {
+        None
+    }
+
     /// Events with `seq > after_seq` in ascending order, capped at `limit`.
     async fn read(
         &self,

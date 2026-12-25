@@ -155,6 +155,13 @@ impl SessionManager {
         self.get_in(id, &self.default_scope.clone()).await
     }
 
+    /// How many session handles this process holds open right now — the number
+    /// behind §18's `harness.sessions.active`, which the host reads rather than
+    /// infers from the requests it happened to serve.
+    pub async fn cached(&self) -> usize {
+        self.open.lock().await.len()
+    }
+
     /// [`SessionManager::get`] scoped to one connection's tenant (§16). A session
     /// that exists under an unreachable tenant is an error rather than a miss, so
     /// the caller answers `SCOPE_DENIED` instead of pretending it is gone.

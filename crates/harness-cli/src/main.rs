@@ -20,6 +20,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use harness_context::ContextWiring;
+use harness_core::audit::{kinds, AuditEntry};
 use harness_core::checkpoint::{
     Checkpoint, CheckpointStatus, CheckpointStore, CheckpointWatch, ReleaseDirective,
 };
@@ -292,23 +293,31 @@ async fn build_sandbox(cfg: &HarnessConfig) -> Arc<dyn Sandbox> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Warnings and above go to stderr, so `--json` stdout stays a clean event
-    // stream. `RUST_LOG` overrides the default when a caller wants more.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
     let cli = Cli::parse();
-    let cfg = load_config(&cli);
+    let mut cfg = load_config(&cli);
+    // §18: the subscriber comes from harness-telemetry, writing to stderr so that
+    // `--json` stdout stays a clean event stream. A bare CLI run stays as quiet as
+    // it always was (`warn`) unless the operator raises it through `RUST_LOG` or
+    // `--set telemetry.filter=…`.
+    if std::env::var_os("RUST_LOG").is_none()
+        && cfg.telemetry.filter == harness_core::config::TelemetryConfig::default().filter
+    {
+        cfg.telemetry.filter = "warn".into();
+    }
+    let telemetry = match harness_telemetry::init_from_config_to_stderr(&cfg) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: telemetry init failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // The registry follows the configuration: `bash` is only registered when the
     // operator enabled it (§5.2, §29).
     let registry = Arc::new(registry_for(&cfg));
     let result = run(cli, cfg, registry).await;
+    // Flush whatever the run recorded before the process leaves (§18).
+    let _ = telemetry.flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -361,6 +370,7 @@ async fn run(
                     ProviderFlag::Openai => LlmProviderKind::OpenAi,
                 };
             }
+            let resumed = resume.is_some();
             let sid = match resume {
                 Some(s) => s
                     .parse::<SessionId>()
@@ -371,6 +381,9 @@ async fn run(
             // and the manager (spill resolver) so both read the same directory.
             let wiring = Arc::new(ContextWiring::for_config(&cfg));
             let store = build_store(&cfg).await?;
+            // §18: the audit sink lives on the same store the session log goes to, and
+            // the manager takes ownership of the handle, so keep one reference here.
+            let audit_store = store.clone();
             // §14.3: the checkpoint registry rides on the same backend, so the CLI
             // needs one database — and so an armed gate outlives the process that
             // armed it, which is what makes `checkpoint arm` mean anything here.
@@ -399,6 +412,17 @@ async fn run(
                 );
             }
             let session = mgr.open(sid).await?;
+            // §18: running a turn from a terminal is an action an operator asks about
+            // later, and this front door has no RPC layer to record it for us. Only the
+            // identity is kept — a prompt is content, and the event log already has it.
+            audit_cli(
+                &cfg,
+                &audit_store,
+                kinds::SESSION_START,
+                &sid.to_string(),
+                serde_json::json!({ "resumed": resumed }),
+            )
+            .await;
             let prompt = input.join(" ");
 
             // §22.1 / §15.2 step 5: re-arm the gates this session still has open, so a
@@ -496,7 +520,10 @@ async fn run(
             let loop_engine = wiring
                 .apply_to(AgentLoop::new(adapter, invoker, &cfg.llm))
                 .with_tool_concurrency(cfg.max_tool_concurrency())
-                .with_retry(cfg.retry.clone());
+                .with_retry(cfg.retry.clone())
+                // §18: token meters, bound to the pipeline this process installed
+                // (a no-op meter when `[telemetry]` is off).
+                .with_usage_sink(Arc::new(harness_telemetry::metrics::Metrics::global()));
             if cli.no_stream {
                 // One-shot path: nothing is printed until the turn is over.
                 let out = loop_engine
@@ -570,7 +597,8 @@ async fn run(
                 let sid = id
                     .parse::<SessionId>()
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
-                let mgr = SessionManager::new(build_store(&cfg).await?);
+                let store = build_store(&cfg).await?;
+                let mgr = SessionManager::new(store.clone());
                 if mgr.get(sid).await?.is_none() {
                     return Err(CoreError::SessionNotFound(sid.to_string()));
                 }
@@ -584,6 +612,16 @@ async fn run(
                         events.push(ev);
                     }
                 }
+                // §18: exporting hands the whole durable log to whoever runs the
+                // command, so the read itself is an auditable action.
+                audit_cli(
+                    &cfg,
+                    &store,
+                    kinds::SESSION_EXPORT,
+                    &sid.to_string(),
+                    serde_json::json!({ "frames": events.len(), "bytes": bytes.len() }),
+                )
+                .await;
                 match out {
                     // The archived file is the frame stream itself, so it can be
                     // imported or repaired later without touching the store.
@@ -610,8 +648,17 @@ async fn run(
                 let sid = id
                     .parse::<SessionId>()
                     .map_err(|e| CoreError::Config(format!("bad session id: {e}")))?;
-                let mgr = SessionManager::new(build_store(&cfg).await?);
+                let store = build_store(&cfg).await?;
+                let mgr = SessionManager::new(store.clone());
                 if mgr.cancel(sid).await? {
+                    audit_cli(
+                        &cfg,
+                        &store,
+                        kinds::SESSION_CANCEL,
+                        &sid.to_string(),
+                        serde_json::json!({ "cancelled": true }),
+                    )
+                    .await;
                     println!("cancelled the running turn of {sid}");
                     return Ok(());
                 }
@@ -690,7 +737,11 @@ async fn orchestration_stack(cfg: &HarnessConfig) -> Result<(Arc<AgentLoop>, Arc
     let registry = Arc::new(registry_for(cfg));
     let sandbox = build_sandbox(cfg).await;
     let invoker = Arc::new(RegistryInvoker::from_config(cfg, registry, Some(sandbox)));
-    let engine = Arc::new(wiring.apply_to(AgentLoop::new(adapter, invoker, &cfg.llm)));
+    let engine = Arc::new(
+        wiring
+            .apply_to(AgentLoop::new(adapter, invoker, &cfg.llm))
+            .with_usage_sink(Arc::new(harness_telemetry::metrics::Metrics::global())),
+    );
     Ok((engine, mgr))
 }
 
@@ -1024,7 +1075,7 @@ async fn checkpoint_cmd(sub: CheckpointCmd, cfg: &HarnessConfig) -> Result<()> {
     match sub {
         CheckpointCmd::Arm { session, at, actor } => {
             let (store, registry) = checkpoint_registry(cfg).await?;
-            let mgr = SessionManager::new(store);
+            let mgr = SessionManager::new(store.clone());
             let sid = parse_session_id(&session)?;
             let at = at
                 .parse::<EventId>()
@@ -1049,6 +1100,18 @@ async fn checkpoint_cmd(sub: CheckpointCmd, cfg: &HarnessConfig) -> Result<()> {
             };
             let cp = Checkpoint::armed(sid, at, created_by);
             registry.arm(&cp).await?;
+            audit_cli(
+                cfg,
+                &store,
+                kinds::CHECKPOINT_SET,
+                &sid.to_string(),
+                serde_json::json!({
+                    "checkpoint_id": cp.id.to_string(),
+                    "status": cp.status.as_str(),
+                    "at_event_id": cp.at_event_id.to_string(),
+                }),
+            )
+            .await;
             println!(
                 "armed {} on session {} after event {} (actor {})",
                 cp.id, sid, cp.at_event_id, cp.created_by
@@ -1084,16 +1147,24 @@ async fn checkpoint_cmd(sub: CheckpointCmd, cfg: &HarnessConfig) -> Result<()> {
             }
         }
         CheckpointCmd::Clear { id } => {
-            let (_store, registry) = checkpoint_registry(cfg).await?;
+            let (store, registry) = checkpoint_registry(cfg).await?;
             let cid = parse_checkpoint_id(&id)?;
             if registry.clear(cid).await? {
+                audit_cli(
+                    cfg,
+                    &store,
+                    kinds::CHECKPOINT_CLEAR,
+                    &cid.to_string(),
+                    serde_json::json!({ "checkpoint_id": cid.to_string() }),
+                )
+                .await;
                 println!("cleared {cid} — a run parked on it takes the abandon branch, not a resume (§22.1)");
             } else {
                 println!("no checkpoint {cid}");
             }
         }
         CheckpointCmd::Release { id, next, text } => {
-            let (_store, registry) = checkpoint_registry(cfg).await?;
+            let (store, registry) = checkpoint_registry(cfg).await?;
             let cid = parse_checkpoint_id(&id)?;
             let cp = registry
                 .get(cid)
@@ -1124,6 +1195,19 @@ async fn checkpoint_cmd(sub: CheckpointCmd, cfg: &HarnessConfig) -> Result<()> {
                 _ => CheckpointStatus::Released,
             };
             registry.set_checkpoint_status(cid, status).await?;
+            audit_cli(
+                cfg,
+                &store,
+                kinds::CHECKPOINT_RELEASE,
+                &cp.session_id.to_string(),
+                serde_json::json!({
+                    "checkpoint_id": cid.to_string(),
+                    "status": status.as_str(),
+                    "released": status == CheckpointStatus::Released,
+                    "next": next_label_of(&directive),
+                }),
+            )
+            .await;
             let next_label = match directive.as_next() {
                 harness_core::event::payload::CheckpointNext::Advance => "advance",
                 harness_core::event::payload::CheckpointNext::Hold => "hold",
@@ -1156,6 +1240,56 @@ fn yes(flag: bool) -> &'static str {
     } else {
         "no"
     }
+}
+
+/// The `next` vocabulary the §18 audit row carries, matching the RPC reply so one
+/// event reads the same whether it was answered over the wire or on a terminal.
+fn next_label_of(directive: &ReleaseDirective) -> &'static str {
+    match directive.as_next() {
+        harness_core::event::payload::CheckpointNext::Advance => "continue",
+        harness_core::event::payload::CheckpointNext::Hold => "stop",
+    }
+}
+
+/// §18: the CLI changes durable state too, so its gate and export actions land in
+/// the same append-only chain the RPC path writes — with the OS user as the actor,
+/// because a CLI run has no token to name anyone else.
+///
+/// Best effort on purpose: an unreachable audit store is reported on stderr and
+/// never turns a completed action into a failed command.
+async fn audit_cli(
+    cfg: &HarnessConfig,
+    store: &Arc<dyn SessionPersistence>,
+    kind: &'static str,
+    target: &str,
+    payload: serde_json::Value,
+) {
+    let Some(sink) = store.audit_sink() else {
+        tracing::debug!(kind, "storage backend has no audit channel; skipping");
+        return;
+    };
+    let scope = match cfg.auth.parsed_default_scope() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("warn: audit row skipped: {e}");
+            return;
+        }
+    };
+    let entry = AuditEntry::new(scope, cli_actor(), kind)
+        .target(target)
+        .payload(payload);
+    if let Err(e) = sink.record(&entry).await {
+        eprintln!("warn: audit record lost: {e}");
+    }
+}
+
+/// Who the CLI is, for the audit trail: `$USER`, falling back to a label that at
+/// least says "a terminal" rather than inventing a person.
+fn cli_actor() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|_| "cli".into())
 }
 
 fn emit_json<W: std::io::Write>(ev: &SessionEvent, w: &mut W) {

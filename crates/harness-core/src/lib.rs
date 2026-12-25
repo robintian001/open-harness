@@ -2,6 +2,7 @@
 //!
 //! See `docs/harness-rust-architecture.md` §3, §5.4, §15, §17, §22.
 
+pub mod audit;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
@@ -13,9 +14,11 @@ pub mod hooks;
 pub mod ids;
 pub mod llm;
 pub mod loop_engine;
+pub mod observability;
 pub mod persist;
 pub mod session;
 
+pub use audit::{AuditEntry, AuditSink, MemoryAuditSink, NullAuditSink};
 pub use chat::{ChatMessage, Role};
 pub use checkpoint::{
     Checkpoint, CheckpointStatus, CheckpointStore, CheckpointWatch, InMemoryCheckpointStore,
@@ -36,10 +39,11 @@ pub use event::{
 pub use event_bus::{EventBus, ScopeSubscriber};
 pub use hooks::{Hook, HookContext, HookOutcome, HookPoint, HookRegistry};
 pub use ids::{
-    ActorId, AgentId, ApprovalId, BranchId, CheckpointId, CompactionId, ContentRef, EventId,
-    GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ScopeId, SeedRef, SessionId,
-    StepId, TaskId, ToolCallId, TurnId, WorkflowId,
+    ActorId, AgentId, ApprovalId, AuditId, BranchId, CheckpointId, CompactionId, ContentRef,
+    EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ScopeId, SeedRef,
+    SessionId, StepId, TaskId, ToolCallId, TurnId, WorkflowId,
 };
+pub use observability::{NoUsageSink, UsageSink};
 pub use persist::{
     EventDraft, InMemoryPersistence, Projection, RecoveryReport, SessionMeta, SessionPersistence,
     SessionStatus,

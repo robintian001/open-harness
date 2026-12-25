@@ -14,11 +14,15 @@ foundation, `0.3.0`) and M4 (plugin host + multi-agent orchestration, `0.4.0`).
 PR-1 landed the §27 scope tree and the write side of tenancy, PR-2 wired scope
 validation into every trust boundary and pushed tenant visibility filtering into
 SQL, PR-3 delivered the event identity + DAG truth + the §22.1 `checkpoint_wait`
-suspension point (making error code 1011 reachable for the first time). For a
+suspension point (making error code 1011 reachable for the first time). The
+close-out round then follows: PR-A gave the three consumers (SDK / UI / CLI) the
+checkpoint surface and corrected the reconciliation ledger, PR-B landed §18
+observability — the new `harness-telemetry` crate plus a tamper-evident audit
+chain in `harness-persist`. For a
 code-as-truth list of what the protocol surface actually implements (15 of the
 §24 methods today), see **§36 (implementation-status reconciliation)**
 in `docs/harness-rust-architecture.md` — the design doc's "done" markers mean
-*specified*, not *implemented*. Current workspace (12 crates):
+*specified*, not *implemented*. Current workspace (13 crates):
 
 | crate                 | role                                                        |
 |-----------------------|-------------------------------------------------------------|
@@ -33,6 +37,7 @@ in `docs/harness-rust-architecture.md` — the design doc's "done" markers mean
 | `harness-mcp`         | HTTP/SSE Model Context Protocol server (§26, `initialize`/`tools/list`/`tools/call`) |
 | `harness-plugin`      | plugin host — static registry + capability checks; wasmtime component host behind `wasm` (§5.3, §30) |
 | `harness-orchestration` | sub-agents, agent teams, workflow DAG, goal state machine, Intent/Task (§14) |
+| `harness-telemetry`   | §18 OpenTelemetry pipeline — `tracing` layer + OTLP exporter, span/metric vocabulary, `Metrics` implementing core's `UsageSink` |
 | `harness-cli`         | `harness-cli chat / session / tools / plugin / agent / team / workflow / goal` entrypoint |
 
 Beyond the Rust workspace, M5 ships three front-end artifacts under the repo root:
@@ -233,6 +238,48 @@ starts *filling* them (still `0.5.0`, still no new event kind or error code):
   exists, the capability does not. §32 attribution, §33 gate and §34 replay
   remain PR-4/PR-5 work, so 1008 / 1009 / 1010 / 1012 stay unreachable and the
   `intent/*`, `task/*`, `update/*` method groups still answer `-32601`.
+
+The first close-out PR (PR-A) finished the *consumer* half of `checkpoint/*`,
+which existed only on the server side before (still `0.5.0`, still 15 methods):
+
+- **SDK** (§26): `checkpointSet` / `checkpointClear` / `checkpointRelease` plus
+  `CheckpointStatus`, `ReleaseNext` (request) and `ReleaseNextEcho` (reply, which
+  only ever says `advance|hold`); `Codes` now carries the whole §24.2 table, so
+  1006 and 1008–1012 are nameable from TypeScript.
+- **UI**: error **1011 is no longer shown as an unknown failure** — it drives a
+  suspension panel (continue / insert instruction / stop), and `checkpoint/hit@1`
+  notifications add a transition badge to the event timeline.
+- **CLI**: a `checkpoint {arm|list|clear|release}` subcommand; `chat` polls the
+  durable checkpoint state every 200 ms, so arming or releasing from *another*
+  process parks and resumes a running turn, and a second run against a session
+  held by an unanswered gate is refused instead of silently queueing.
+
+The second close-out PR (PR-B) is §18 observability, the one place this round
+adds a crate:
+
+- **Traces**: `harness-telemetry` builds the subscriber from `[telemetry]` and
+  exports over OTLP HTTP only when `otlp_endpoint` is set — the default exports
+  nothing, so enabling tracing never creates an outbound connection by accident.
+  The span vocabulary (`rpc` → `turn` → `step` → `tool`, plus `llm.request`,
+  `compaction`, `approval`, `subagent.spawn`) lives in one file and the core opens
+  the tree with plain `tracing` macros, so **`harness-core` still depends on no
+  OTel crate**; a grep for `opentelemetry` under `crates/harness-core/src` must
+  stay empty.
+- **Metrics**: the 12 §18 instrument names are declared once in
+  `harness-telemetry::metrics` and recorded by the hosts. `harness.token.*` cannot
+  come from the event log, so it arrives through
+  `harness_core::observability::UsageSink`, a trait the core owns and `Metrics`
+  implements; `harness.sessions.active` and `harness.token.budget_remaining` are
+  gauges because a turn *reports* a reading rather than spending a delta.
+- **Audit** (§18 tamper-evidence): migration **V8** adds `audit`, where every row
+  stores `hash = sha256(prev_hash || canonical_row)` per scope chain, and
+  `BEFORE UPDATE` / `BEFORE DELETE` triggers reject rewriting at the schema layer
+  — not merely in the Rust API. `session/start|cancel|export`, `tools/call`,
+  `approval/decision`, the three `checkpoint/*` transitions and cross-tenant
+  refusals (1003) are written, from all three front doors: server, MCP and CLI.
+- **Not claimed**: `harness.update.*` metrics (M7 has no update state machine),
+  online acceptance against a real collector, and audit export over the wire —
+  §24.1 has no `audit/*` method, so reading a chain is a host-side call today.
 
 ## Build & Run
 

@@ -40,6 +40,9 @@ harness-persist = { workspace = true }
 harness-sandbox = { workspace = true }
 harness-context = { workspace = true }
 harness-security = { workspace = true }
+# §18: per-request spans, the metric instruments the handlers record into, and the
+# audit sink the store hands out.
+harness-telemetry = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

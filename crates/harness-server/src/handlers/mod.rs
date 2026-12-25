@@ -12,14 +12,17 @@ pub mod event;
 pub mod session;
 pub mod tool;
 
-use serde_json::Value as Json;
+use serde_json::{json, Value as Json};
+use tracing::Instrument as _;
 
+use harness_core::audit::{kinds, AuditEntry};
 use harness_core::ids::ScopeId;
+use harness_telemetry::metrics::Metrics;
 
 use crate::rpc::{jsonrpc_codes, ErrorObject};
 use crate::state::ServerState;
 
-/// A cheap handle for pushing fire-and-forget notifications to one connection.
+/// A fire-and-forget handle for pushing notifications to one connection.
 /// Backed by the connection's writer channel; if the channel is closed or full
 /// the frame is dropped, mirroring the bus's best-effort semantics (§5.1).
 #[derive(Clone)]
@@ -39,16 +42,80 @@ impl Notifier {
     }
 }
 
-/// Route one decoded request to its handler. `scope` is the connection's tenant
-/// (§16): it decides which sessions the call may reach, and — for
-/// `session/start` — which tenant the new session is created under.
+/// Who is asking, as the handshake resolved it (§24.3, §18).
+///
+/// `scope` decides what the connection may reach; `actor` is who did it, and is
+/// the only identity the audit channel records besides the scope. A JWT
+/// connection carries its `sub` claim; a shared-token or tokenless connection
+/// says so plainly instead of pretending to be a person.
+#[derive(Debug, Clone)]
+pub struct Principal {
+    pub scope: ScopeId,
+    pub actor: String,
+}
+
+impl Principal {
+    pub fn new(scope: ScopeId) -> Self {
+        Self {
+            scope,
+            actor: "anonymous".into(),
+        }
+    }
+
+    pub fn with_actor(scope: ScopeId, actor: impl Into<String>) -> Self {
+        Self {
+            scope,
+            actor: actor.into(),
+        }
+    }
+}
+
+/// Route one decoded request to its handler. `principal` is the connection's
+/// tenant and identity (§16): it decides which sessions the call may reach, and —
+/// for `session/start` — which tenant the new session is created under.
+///
+/// This is the one place the §18 host-side observability lives: every request
+/// gets its own `rpc` span (§24), and every state-changing or trust-boundary
+/// method gets an audit row once the handler has answered. Doing it here rather
+/// than per handler is what keeps the audit vocabulary complete — a new method
+/// cannot be added without this table noticing.
 pub async fn dispatch(
     state: &ServerState,
     notifier: &Notifier,
-    scope: &ScopeId,
+    principal: &Principal,
     method: &str,
     params: Json,
 ) -> Result<Json, ErrorObject> {
+    let span = harness_telemetry::request_span(
+        method,
+        params.get("session_id").and_then(|v| v.as_str()),
+        principal.scope.as_str(),
+    );
+    let hint = request_target(&params);
+    let outcome = route(state, notifier, principal, method, params)
+        .instrument(span.clone())
+        .await;
+    // The span carries the verdict, so a trace shows a failed call as failed.
+    match &outcome {
+        Ok(_) => {
+            span.record("rpc.ok", true);
+        }
+        Err(e) => {
+            span.record("rpc.error_code", e.code);
+        }
+    }
+    observe(state, principal, method, &hint, None, &outcome).await;
+    outcome
+}
+
+async fn route(
+    state: &ServerState,
+    notifier: &Notifier,
+    principal: &Principal,
+    method: &str,
+    params: Json,
+) -> Result<Json, ErrorObject> {
+    let scope = &principal.scope;
     match method {
         "session/start" => session::start(state, scope, params).await,
         "session/get" => session::get(state, scope, params).await,
@@ -70,5 +137,147 @@ pub async fn dispatch(
             jsonrpc_codes::METHOD_NOT_FOUND,
             format!("unknown method: {method}"),
         )),
+    }
+}
+
+/// §18: the single observability funnel for a served request, shared by the
+/// WebSocket and the MCP transport so a tool call audited over one is recorded
+/// identically over the other. `hint` is whatever the request itself named (a
+/// session, tool or checkpoint id); the reply, when there is one, wins.
+///
+/// `tool_ms` lets a transport that had to time the call itself (MCP replies with
+/// no duration field) feed the latency histogram; the WebSocket side leaves it
+/// `None` and takes the `duration_ms` its handler already returns.
+pub async fn observe(
+    state: &ServerState,
+    principal: &Principal,
+    method: &str,
+    hint: &str,
+    tool_ms: Option<u64>,
+    outcome: &Result<Json, ErrorObject>,
+) {
+    audit(state, principal, method, hint, outcome).await;
+    metrics(state, method, hint, tool_ms, outcome);
+}
+
+/// The §18 audit table: which methods are worth a durable record. A cross-tenant
+/// refusal is recorded for *any* method, since the attempt is the point.
+fn audit_kind(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "session/start" => kinds::SESSION_START,
+        "session/cancel" => kinds::SESSION_CANCEL,
+        "session/export" => kinds::SESSION_EXPORT,
+        "tools/call" => kinds::TOOLS_CALL,
+        "approval/respond" => kinds::APPROVAL_DECISION,
+        "checkpoint/set" => kinds::CHECKPOINT_SET,
+        "checkpoint/clear" => kinds::CHECKPOINT_CLEAR,
+        "checkpoint/release" => kinds::CHECKPOINT_RELEASE,
+        _ => return None,
+    })
+}
+
+async fn audit(
+    state: &ServerState,
+    principal: &Principal,
+    method: &str,
+    hint: &str,
+    outcome: &Result<Json, ErrorObject>,
+) {
+    let denied = matches!(outcome, Err(e) if e.code == harness_core::codes::SCOPE_DENIED);
+    let kind = if denied {
+        kinds::SCOPE_DENIED
+    } else {
+        match audit_kind(method) {
+            // Reads, unknown methods and failures of a different kind are not
+            // actions taken; the trace and the log carry those.
+            Some(k) if outcome.is_ok() => k,
+            _ => return,
+        }
+    };
+    let result = outcome.as_ref().ok();
+    let target = result
+        .and_then(|j| string_field(j, "session_id").or_else(|| string_field(j, "checkpoint_id")))
+        .unwrap_or_else(|| hint.to_string());
+    let entry = AuditEntry::new(principal.scope.clone(), principal.actor.clone(), kind)
+        .target(target.clone())
+        .payload(audit_payload(method, target.as_str(), result));
+    // §18: the audit write is part of serving the request, not part of its
+    // answer. A sink that cannot write is loud in the log but never turns a
+    // completed action into an error the client retries blindly.
+    if let Err(e) = state.audit.record(&entry).await {
+        tracing::error!(error = %e, kind, "audit record lost");
+    }
+}
+
+fn audit_payload(method: &str, target: &str, result: Option<&Json>) -> Json {
+    let mut p = serde_json::Map::new();
+    p.insert("method".into(), json!(method));
+    if !target.is_empty() {
+        p.insert("target".into(), json!(target));
+    }
+    if let Some(r) = result {
+        for key in [
+            "checkpoint_id",
+            "status",
+            "released",
+            "next",
+            "tool",
+            "verdict",
+            "cancelled",
+            "format",
+        ] {
+            if let Some(v) = r.get(key) {
+                p.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Json::Object(p)
+}
+
+fn string_field(json: &Json, key: &str) -> Option<String> {
+    json.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// The object a request names for itself, used when the reply does not carry one
+/// (an MCP `tools/call` reply has neither a session nor a tool name in it).
+pub fn request_target(params: &Json) -> String {
+    ["session_id", "name", "checkpoint_id", "approval_id"]
+        .iter()
+        .find_map(|k| string_field(params, k))
+        .unwrap_or_default()
+}
+
+/// Metric side of the same funnel: only the counters an RPC handler can know.
+fn metrics(
+    state: &ServerState,
+    method: &str,
+    hint: &str,
+    tool_ms: Option<u64>,
+    outcome: &Result<Json, ErrorObject>,
+) {
+    let m: &Metrics = &state.metrics;
+    // `harness.sessions.active` is sampled from the session cache by the
+    // server's pump rather than counted here: a request counter cannot tell an
+    // idempotent `session/start` from a genuinely new session (§18).
+    if method == "tools/call" {
+        if let Ok(j) = outcome {
+            let failed = j.get("isError").and_then(|v| v.as_bool()).unwrap_or(false)
+                || j.get("status").and_then(|v| v.as_str()) == Some("error")
+                || j.get("error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty());
+            let ms = tool_ms.or_else(|| {
+                j.get("duration_ms").and_then(|v| v.as_u64()).or_else(|| {
+                    j.get("result")
+                        .and_then(|r| r.get("duration_ms"))
+                        .and_then(|v| v.as_u64())
+                })
+            });
+            m.record_tool_call(
+                string_field(j, "tool").as_deref().unwrap_or(hint),
+                ms.unwrap_or(0),
+                failed,
+            );
+        }
     }
 }

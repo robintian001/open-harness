@@ -118,6 +118,9 @@ newtype_uuid_id!(WorkflowId, "wf");
 newtype_uuid_id!(GoalId, "goal");
 newtype_uuid_id!(CheckpointId, "ckpt");
 newtype_uuid_id!(ActorId, "actor");
+// §18 audit row identity. Not part of any event: the audit chain is its own
+// append-only record, referenced by nothing the replay path reads.
+newtype_uuid_id!(AuditId, "aud");
 
 newtype_str_id!(ModelId);
 newtype_str_id!(BranchId);

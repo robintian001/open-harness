@@ -12,6 +12,7 @@
 .vscode/
 *.swp
 .DS_Store
+.qoder
 
 # M5 frontend toolchain outputs (sdk / ui / desktop)
 node_modules/

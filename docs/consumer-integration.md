@@ -42,6 +42,8 @@ harness-security = { version = "0.4" }
 # M4：插件宿主与多 agent 编排（均为可选依赖）
 harness-plugin = { version = "0.4" }                 # 默认 static；--features wasm 启用 wasmtime 组件宿主
 harness-orchestration = { version = "0.4" }          # 子 agent / 团队 / workflow / goal
+# M6 PR-B：§18 可观测性（可选；不依赖它也能跑，core 不含 OTel 类型）
+harness-telemetry = { version = "0.4" }               # OTel pipeline + Metrics（实现 core 的 UsageSink）
 ```
 
 或按 crate 引用：
@@ -57,11 +59,12 @@ harness-context = "0.4"
 harness-security = "0.4"
 harness-plugin = { version = "0.4" }                 # 如需组件插件：features = ["wasm"]
 harness-orchestration = "0.4"
+harness-telemetry = "0.4"                             # 可选：§18 trace/指标；审计链在 harness-persist 里
 ```
 
 L2 通道由 `harness-server`（`harness-core` / `harness-llm` / `harness-tools` / `harness-persist` / `harness-sandbox` / `harness-context` / `harness-security` 之上的薄层）提供，消费者通过 `harness-server` 二进制（`--host/--port/--profile/--token`，无 token 时需显式 `--insecure`）以进程外方式接入，无需把它当库依赖。
 
-实现 crate（`harness-tools` / `harness-persist` / `harness-sandbox` / `harness-context`）只依赖 `harness-core`，彼此之间没有依赖；`harness-core` 也不会反向依赖任何实现 crate。因此消费者可以只换持久化后端、只换沙箱后端，或自带 `SessionPersistence` / `Sandbox` / `Compaction` 实现。
+实现 crate（`harness-tools` / `harness-persist` / `harness-sandbox` / `harness-context`）只依赖 `harness-core`，彼此之间没有依赖；`harness-core` 也不会反向依赖任何实现 crate。因此消费者可以只换持久化后端、只换沙箱后端，或自带 `SessionPersistence` / `Sandbox` / `Compaction` 实现。`harness-telemetry`（§18）同样只依赖 `harness-core`，且方向只有一个：core 侧的观测出口是 trait `harness_core::observability::UsageSink`（由 `Metrics` 实现、由宿主注入 `AgentLoop::with_usage_sink`），所以不想要 OTel 依赖树的消费者可以完全不引它，只要自带的 `UsageSink` 实现即可；审计则不需新依赖——`AuditSink` trait 在 `harness-core::audit`，实现 `AuditLog` 在 `harness-persist` 内（迁移 V8）。
 
 **Feature 语义**
 
@@ -375,7 +378,7 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
 | 事件 `parent_event_id` | **M6 PR-3 已填真值**：loop 按 §17.1 规则表为每个 turn 事件写父，信封新增 `event_id`（后端铸造） | 轨迹 DAG 视图现在可直接消费 `parent_event_id` + `event_id`；仍只提供同会话内的父（跨会话子 agent 指向父会话事件 = §34，未开工） |
 | Scope 树（§16） | **M6 PR-1 + PR-2 已落地（版本仍 0.5.0）**：§27 API 落为 `ScopeId` 真实方法（含 `can_access(target, tree)` / `assert_access`）+ `[auth].scope_tree` 开关；scoped-create 使 manager 租户感知（`with_tenancy` / `create_in` / `open_in` / `get_in` / `list_in`），子 agent 会话继承父租户，MCP SSE 同步可见性规则；PR-2 后五个信任边界均经 `ScopeId::parse` 校验，且 SQLite 侧 `list_sessions_visible` 已下推 | 仍待后续 M6 PR：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、`SessionId` 带 scope 前缀的 wire 形态（现为运行时双校验）、scope 树的持久化索引；legacy 握手 `auth.params.scope` 已标 deprecated（M7 移除） |
-| 实现状态对账 | 架构稿 §36 是**唯一以代码为准**的清单（已更新至 v0.23 + M6 PR-A 复核）：§24 已注册 **15/34** 个 RPC；1001–1007 与 **1011** 可达，1008 / 1009 / 1010 / 1012 仍不可达；§32/§33/§34 仅设计定稿 | 对接前先看 §36，不要按架构稿的“✅ 已完成”估工作量（它指设计定稿）。M6 清账进度：**PR-A 已交付**（SDK/UI/CLI 的 checkpoint 消费面 + 账本修正，1011 在三个消费方均可触发与解除），**PR-B** §18 OTel 指标 + 审计，**PR-D/E/F** 归因/门禁/重放（含 1012/1009/1010），**PR-G** `intent/*` `task/*` + `0.6.0` 收口；`update/*` 属 M7，本轮不补 |
+| 实现状态对账 | 架构稿 §36 是**唯一以代码为准**的清单（已更新至 v0.23 + M6 PR-A / PR-B 复核）：§24 已注册 **15/34** 个 RPC（PR-B **未新增方法**）；1001–1007 与 **1011** 可达，1008 / 1009 / 1010 / 1012 仍不可达；§32/§33/§34 仅设计定稿 | 对接前先看 §36，不要按架构稿的“✅ 已完成”估工作量（它指设计定稿）。M6 清账进度：**PR-A 已交付**（SDK/UI/CLI 的 checkpoint 消费面 + 账本修正，1011 在三个消费方均可触发与解除），**PR-B 已交付**（§18 三层：`harness-telemetry` crate + `harness-persist::AuditLog` 链式哈希；workspace 12 → **13 crates**，审计仍**无 wire 导出**——§24.1 无 `audit/*`，读链只有宿主内调用），**PR-D/E/F** 归因/门禁/重放（含 1012/1009/1010），**PR-G** `intent/*` `task/*` + `0.6.0` 收口；`update/*` 属 M7，本轮不补 |
 | 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留后续 |
 | 压缩策略 | 只有 `BasicCompaction`（无 LLM、确定性折叠早期消息） | 需要语义摘要的消费者自带 `impl Compaction`；`ToolResultPrune` / `ImageOffload` 仅占枚举位 |
 | TS SDK（§26） | **M5 已发布**：`@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`）；**M6 PR-A** 补 `checkpointSet` / `checkpointClear` / `checkpointRelease`，包装方法与服务端已注册方法 15 : 15 对齐 | 浏览器 / Node / Tauri 均可直接依赖；`ui/` + `desktop/` 即用它。注意 `ReleaseNext`（请求三态）与 `ReleaseNextEcho`（回复只回显 `advance|hold`）故意不同型 |
@@ -428,3 +431,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | M6 PR-2 | 0.5.0（未 bump） | **租户边界校验 + 可见性下推**：`AuthConfig::parsed_default_scope()` 新增，`ScopeId::parse` 首次接上五个信任边界（config `default_scope`，含 `harness-server` build 期校验 / 已验签 claim / legacy 自报 scope / wasm 插件 guest 传入（`CapabilityGrant::allows_scope` 本就是精确集合匹配，故此层是纵深防御；manifest 自己声明的 scope 仍未校验）/ MCP default），非法值由静默接受改为拒绝（启动期 `CoreError::Config`，运行期 `UNAUTHORIZED` 1002）；`scope_from_claims` 改返 `Result`；`ServerState` 新增 `pub default_scope`；`SqlitePersistence::list_sessions_visible` 用 `substr`/`length` 覆盖默认内存过滤（不用 `LIKE`/`GLOB`，避开大小写折叠与通配扩权）；新增 `harness-persist/tests/tenancy.rs`（含 SQL 与默认实现等价测试）与 `harness-server` e2e 非法 scope 用例；**无协议变更**（kind / 错误码集合 / wire 形式 / 持久化 schema 均未动）、版本未 bump、`#[deprecated] SessionLog` 有意保留至 0.6.0；§8/§9 同步，架构稿新增 §36 实现状态对账（v0.22） |
 | M6 PR-3 | 0.5.0（未 bump） | **协议兑现：事件身份 + DAG 真值 + `checkpoint_wait`**：信封新增 `event_id`（后端铸造）并由 loop 按 §17.1 规则表填 `parent_event_id`；`EventDraft` 取代 append 的 `parent` 形参（**破坏性**），`Session::append_with_parent` 移除；`branch` 读回修复；`Session` 归因槽 + orchestration 使 `task_id` / `intent_version` 有真值；JSONL 导入保留身份；迁移 V2/V3（`SCHEMA_VERSION` 5 → 7）+ `POST_MIGRATIONS` 回填；新 `harness-core::checkpoint` 与 `checkpoint/{set,clear,release}` 三个 RPC（12 → 15）；`agent/pre-checkpoint` 首次真实触发；**1011 首次可达**。本轮未新增 kind / 错误码，但含两处 Rust API 破坏（与 `SessionLog` 移除一并在 0.6.0 结算）；§5/§6/§8/§9/§10 同步，架构稿 v0.23 |
 | M6 PR-A | 0.5.0（未 bump） | **checkpoint 消费方最后一公里 + 账实修正**：SDK 新增 `checkpointSet` / `checkpointClear` / `checkpointRelease` 与 `CheckpointStatus` / `ReleaseNext` / `ReleaseNextEcho` 类型，`ApiErrorCode` 落为全表枚举（含 **1011**）；`ui/` 新增 `checkpoint` 状态切片——`session/send` 的 1011 与 `checkpoint/hit@1` 通知共同驱动挂起面板（继续 / 插入指令 / 停止），事件时间线新增 transition 徽标；CLI 新增 `checkpoint {arm,list,clear,release}` 子命令与挂起面板打印（以**事件日志为权威**判定“哪个会话停在哪个门”，故 `--next insert --text` 跳进程时降级为不带文本的推进）；账本修正：§36.2 的 CI 行 / `lib.rs` 行号 / 新增 §21 层叠行 / 表头基线，§36.3 第 3/4 项的失效因果，§36.4 新增可重跑复核命令，本档 §6/§7/§9 同步；**无服务端协议变更**（RPC 仍 15 个、kind 仍 22 个、schema 仍 7），仅消费面与文档；版本未 bump |
+| M6 PR-B | 0.5.0（未 bump） | **§18 可观测性三层**：新增第 13 个 crate `harness-telemetry`（`TelemetryPipeline::from_config` + `[telemetry]` 七字段（见架构稿 §29）；**默认 exporter 为 `none`**，只有 `otlp_endpoint` 存在才起 OTLP HTTP）；span 词表 `rpc → turn → step → tool` + `llm.request` / `compaction` / `approval` / `subagent.spawn` 与 12 个集中定义的 instrument 名；12 个指标均有真生产者（`record_event` 折叠 + 三个宿主）并被测试覆盖；core 侧只靠 `observability::UsageSink` trait 导出 token 数（`harness-core` 仍**零 OTel 依赖**）；审计落 `harness-persist`（迁移 **V8** `audit` 表 + `audit_no_update` / `audit_no_delete` 触发器 + 按 scope 分链的 SHA-256 链式哈希 + `verify_chain`），三个前门（server / MCP / CLI）均写；**无新增 RPC 方法（仍 15）与事件 kind（仍 22）**，`SCHEMA_VERSION` 7 → **8**（旧库原地升级、链从 genesis 重建）；审计**仍无 wire 导出**（§24.1 无 `audit/*`），消费者读链只能走宿主内调用；版本未 bump |

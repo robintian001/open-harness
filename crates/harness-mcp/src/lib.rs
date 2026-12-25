@@ -32,8 +32,8 @@ use axum::{Json, Router};
 use serde_json::Value as JsonValue;
 use tokio::task::JoinHandle;
 
-use harness_core::ids::ScopeId;
 use harness_server::auth;
+use harness_server::handlers::Principal;
 use harness_server::rpc::{self, ErrorObject};
 use harness_server::ServerState;
 
@@ -46,8 +46,8 @@ async fn handle_mcp(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    let scope = match authenticate(&headers, &state) {
-        Ok(scope) => scope,
+    let principal = match authenticate(&headers, &state) {
+        Ok(p) => p,
         Err(resp) => return resp,
     };
     let req = match rpc::parse(&body) {
@@ -57,24 +57,31 @@ async fn handle_mcp(
             return (StatusCode::OK, Json(frame)).into_response();
         }
     };
-    match protocol::dispatch(&state, &scope, req).await {
+    match protocol::dispatch(&state, &principal, req).await {
         Some(frame) => (StatusCode::OK, Json(frame)).into_response(),
         // A notification carries no id and therefore no reply body (§24.1).
         None => StatusCode::ACCEPTED.into_response(),
     }
 }
 
-/// Resolve the connection's tenant scope from the `[auth]` configuration.
+/// Resolve the connection's principal (tenant scope plus the §18 audit actor)
+/// from the `[auth]` configuration.
 ///
 /// With enforcement off (single-tenant dev) the connection is admitted into the
 /// default local scope, mirroring the WebSocket server's legacy path. With it on,
 /// a valid bearer is required and the scope comes only from the signed claims —
 /// never from anything the client asserts (§16).
-pub(crate) fn authenticate(headers: &HeaderMap, state: &ServerState) -> Result<ScopeId, Response> {
+pub(crate) fn authenticate(
+    headers: &HeaderMap,
+    state: &ServerState,
+) -> Result<Principal, Response> {
     let cfg = &state.config.auth;
     if !cfg.enforce {
         // Already validated by `ServerBuilder::build` (§27).
-        return Ok(state.default_scope.clone());
+        return Ok(Principal::with_actor(
+            state.default_scope.clone(),
+            "mcp:insecure",
+        ));
     }
     let deny = || {
         let err = ErrorObject::new(
@@ -90,7 +97,9 @@ pub(crate) fn authenticate(headers: &HeaderMap, state: &ServerState) -> Result<S
     let token = bearer(headers).ok_or_else(deny)?;
     let claims = auth::verify_jwt(token, cfg).map_err(|_| deny())?;
     // A verified signature still has to name a usable partition (§27).
-    auth::scope_from_claims(&claims, cfg).map_err(|_| deny())
+    auth::scope_from_claims(&claims, cfg)
+        .map(|scope| Principal::with_actor(scope, claims.sub))
+        .map_err(|_| deny())
 }
 
 /// Pull a `Bearer <token>` value out of the `Authorization` header.

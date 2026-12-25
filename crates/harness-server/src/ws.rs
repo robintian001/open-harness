@@ -16,7 +16,7 @@ use harness_core::ids::ScopeId;
 use serde_json::{json, Value as Json};
 
 use crate::auth::{authorize, scope_from_claims, token_from_params, verify_jwt};
-use crate::handlers::{dispatch, Notifier};
+use crate::handlers::{dispatch, Notifier, Principal};
 use crate::rpc::{self, ErrorObject};
 use crate::state::ServerState;
 
@@ -52,8 +52,8 @@ async fn connection(socket: WebSocket, state: Arc<ServerState>, header_token: Op
         }
     });
 
-    let scope = match handshake(&state, &tx, &mut stream, header_token).await {
-        Some(scope) => scope,
+    let principal = match handshake(&state, &tx, &mut stream, header_token).await {
+        Some(p) => p,
         None => {
             drop(tx);
             let _ = writer.await;
@@ -77,7 +77,8 @@ async fn connection(socket: WebSocket, state: Arc<ServerState>, header_token: Op
                     push(&tx, rpc::reply(req.id, Ok(json!({"auth": "ok"})))).await;
                     continue;
                 }
-                let outcome = dispatch(&state, &notifier, &scope, &req.method, req.params).await;
+                let outcome =
+                    dispatch(&state, &notifier, &principal, &req.method, req.params).await;
                 push(&tx, rpc::reply(req.id, outcome)).await;
             }
             Ok(Message::Close(_)) | Err(_) => break,
@@ -96,7 +97,8 @@ async fn push(tx: &tokio::sync::mpsc::Sender<Json>, frame: Option<Json>) {
     }
 }
 
-/// Perform the auth handshake, returning the connection's scope on success.
+/// Perform the auth handshake, returning the connection's principal (tenant scope
+/// plus the identity §18 records as the audit actor) on success.
 /// A `None` return means the caller should tear the connection down (a reply
 /// has already been pushed when one was warranted).
 async fn handshake(
@@ -104,7 +106,7 @@ async fn handshake(
     tx: &tokio::sync::mpsc::Sender<Json>,
     stream: &mut (impl StreamExt<Item = Result<Message, axum::Error>> + Unpin),
     header_token: Option<String>,
-) -> Option<ScopeId> {
+) -> Option<Principal> {
     if state.config.auth.enforce {
         return jwt_handshake(state, tx, stream, header_token).await;
     }
@@ -119,14 +121,14 @@ async fn jwt_handshake(
     tx: &tokio::sync::mpsc::Sender<Json>,
     stream: &mut (impl StreamExt<Item = Result<Message, axum::Error>> + Unpin),
     header_token: Option<String>,
-) -> Option<ScopeId> {
+) -> Option<Principal> {
     let cfg = &state.config.auth;
 
     // A valid Authorization header authenticates without a first frame.
     if let Some(tok) = &header_token {
         if let Ok(claims) = verify_jwt(tok, cfg) {
             if let Ok(scope) = scope_from_claims(&claims, cfg) {
-                return Some(scope);
+                return Some(Principal::with_actor(scope, claims.sub));
             }
             // An unusable tenant claim authenticates nobody: like a bad signature,
             // the connection is dropped without serving a request (§16).
@@ -171,7 +173,7 @@ async fn jwt_handshake(
                     ),
                 )
                 .await;
-                Some(scope)
+                Some(Principal::with_actor(scope, claims.sub))
             }
             Err(err) => {
                 push(tx, rpc::reply(req.id, Err(err))).await;
@@ -193,17 +195,17 @@ async fn legacy_handshake(
     tx: &tokio::sync::mpsc::Sender<Json>,
     stream: &mut (impl StreamExt<Item = Result<Message, axum::Error>> + Unpin),
     header_token: Option<String>,
-) -> Option<ScopeId> {
+) -> Option<Principal> {
     let expected = match &state.token {
         // No token configured: single-tenant dev mode, skip the handshake.
-        None => return Some(scope_default(state)),
+        None => return Some(Principal::new(scope_default(state))),
         Some(t) => t.clone(),
     };
 
     // A valid Authorization header authenticates without a first frame.
     if let Some(tok) = &header_token {
         if authorize(Some(tok.as_str()), &expected).is_ok() {
-            return Some(scope_default(state));
+            return Some(Principal::with_actor(scope_default(state), "shared-token"));
         }
     }
 
@@ -270,7 +272,7 @@ async fn legacy_handshake(
                 None => scope_default(state),
             };
             push(tx, rpc::reply(req.id, Ok(json!({"auth": "ok"})))).await;
-            Some(scope)
+            Some(Principal::with_actor(scope, "shared-token"))
         }
         Err(err) => {
             push(tx, rpc::reply(req.id, Err(err))).await;

@@ -19,6 +19,9 @@ serde_json   = { workspace = true }
 thiserror    = { workspace = true }
 tracing      = { workspace = true }
 crc32fast    = { workspace = true }
+# §18 audit chain: SHA-256 over `prev_hash || canonical row`. `ring` is already in
+# the tree (harness-security), so the chain adds no new dependency.
+ring         = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

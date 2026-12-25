@@ -24,6 +24,7 @@ use harness_core::session::manager::SessionManager;
 use harness_core::session::Session;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::error::{OrchestrationError, Result};
 
@@ -143,6 +144,28 @@ impl SubAgentCoordinator {
     }
 
     async fn run_sub(
+        &self,
+        mode: SubagentMode,
+        parent_session: Option<&Session>,
+        parent: AgentId,
+        task: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SubAgentResult> {
+        // §18: one `subagent.spawn` segment per child — the child's own turn tree
+        // hangs off it, so a nested fan-out is readable without the log.
+        let span = tracing::info_span!(
+            "subagent.spawn",
+            subagent.mode = mode_label(mode),
+            subagent.parent = %parent,
+            scope = %self.scope(),
+            subagent.depth = self.depth as i64,
+        );
+        self.run_sub_inner(mode, parent_session, parent, task, cancel)
+            .instrument(span)
+            .await
+    }
+
+    async fn run_sub_inner(
         &self,
         mode: SubagentMode,
         parent_session: Option<&Session>,
@@ -280,5 +303,13 @@ impl SubAgentCoordinator {
             child.append(payload).await?;
         }
         Ok(())
+    }
+}
+
+/// §18 span attribute: the two creation modes, spelled as in `subagent/spawn@1`.
+fn mode_label(mode: SubagentMode) -> &'static str {
+    match mode {
+        SubagentMode::Fork => "fork",
+        SubagentMode::Spawn => "spawn",
     }
 }
