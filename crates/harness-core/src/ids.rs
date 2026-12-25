@@ -154,6 +154,21 @@ impl BranchId {
     }
 }
 
+impl EventId {
+    /// Deterministic identity for a row written before §17.1 assigned one, used
+    /// by the schema backfill: uuid v5 over the event's storage address, so
+    /// re-running the migration on the same database yields the same id.
+    ///
+    /// Live appends mint a random v4 id instead. A `(session, seq)`-derived
+    /// identity would break the DAG wherever seq is reassigned — the JSONL
+    /// import path renumbers a non-dense source log (§17.1) — and every
+    /// `parent_event_id` pointing at such an id would dangle.
+    pub fn derive_for(session: SessionId, seq: u64) -> Self {
+        let name = format!("open-harness://event/{session}/{seq}");
+        Self(Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()))
+    }
+}
+
 impl ScopeId {
     /// M1 default single-tenant scope (see plan §六).
     pub fn default_local() -> Self {
@@ -282,6 +297,20 @@ impl ModelId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derived_event_id_is_stable_and_scoped_to_the_row() {
+        let session = SessionId::from_uuid(Uuid::from_u128(7));
+        let a = EventId::derive_for(session, 3);
+        assert_eq!(a, EventId::derive_for(session, 3), "backfill is repeatable");
+        assert_ne!(a, EventId::derive_for(session, 4));
+        assert_ne!(
+            a,
+            EventId::derive_for(SessionId::from_uuid(Uuid::from_u128(8)), 3)
+        );
+        // Round-trips through the prefixed wire form the events table stores.
+        assert_eq!(a.to_string().parse::<EventId>().unwrap(), a);
+    }
 
     #[test]
     fn session_id_display_prefixes_uuid() {

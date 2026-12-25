@@ -24,7 +24,7 @@ pub use jsonl::{
 };
 pub use memory::InMemoryPersistence;
 pub use schema::{migrate, MIGRATIONS, SCHEMA_VERSION};
-pub use sqlite::{SqliteOptions, SqlitePersistence};
+pub use sqlite::{SqliteCheckpointStore, SqliteOptions, SqlitePersistence};
 
 /// Open the default store for a session directory: SQLite at
 /// `<dir>/sessions.db` (§5.4).
@@ -46,7 +46,7 @@ mod tests {
     };
     use harness_core::llm::{ChatChunk, ChatRequest, ChunkStream, LlmAdapter, LlmError, ToolSpec};
     use harness_core::loop_engine::{AgentLoop, InvokeOutcome, InvokeStatus, ToolInvoker};
-    use harness_core::persist::{Projection, SessionPersistence, SessionStatus};
+    use harness_core::persist::{EventDraft, Projection, SessionPersistence, SessionStatus};
     use harness_core::session::Session;
     use serde_json::{Map as JsonMap, Value as JsonValue};
     use std::sync::Arc;
@@ -91,7 +91,12 @@ mod tests {
         let scope = ScopeId::default_local();
         let parent = EventId::new();
         let first = s
-            .append(sid, &scope, turn_start(TurnId::new()), Some(parent))
+            .append(
+                sid,
+                &scope,
+                turn_start(TurnId::new()),
+                &EventDraft::with_parent(parent),
+            )
             .await
             .unwrap();
         assert_eq!(first.seq, 1);
@@ -105,7 +110,7 @@ mod tests {
                     finish_reason: FinishReason::Stop,
                     tool_calls: Vec::new(),
                 }),
-                None,
+                &EventDraft::default(),
             )
             .await
             .unwrap();
@@ -134,9 +139,14 @@ mod tests {
         let sid = SessionId::new();
         let scope = ScopeId::default_local();
         for _ in 0..5 {
-            s.append(sid, &scope, turn_start(TurnId::new()), None)
-                .await
-                .unwrap();
+            s.append(
+                sid,
+                &scope,
+                turn_start(TurnId::new()),
+                &EventDraft::default(),
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(s.read(sid, 3, None).await.unwrap().len(), 2);
         assert_eq!(s.read(sid, 0, Some(2)).await.unwrap().len(), 2);
@@ -190,7 +200,7 @@ mod tests {
                             sid,
                             &ScopeId::default_local(),
                             turn_start(TurnId::new()),
-                            None,
+                            &EventDraft::default(),
                         )
                         .await
                         .unwrap();
@@ -216,7 +226,7 @@ mod tests {
         let sid = SessionId::new();
         let scope = ScopeId::default_local();
         let turn_id = TurnId::new();
-        s.append(sid, &scope, turn_start(turn_id), None)
+        s.append(sid, &scope, turn_start(turn_id), &EventDraft::default())
             .await
             .unwrap();
         s.append(
@@ -227,7 +237,7 @@ mod tests {
                 step_id: StepId::new(),
                 model: ModelId::new("m"),
             }),
-            None,
+            &EventDraft::default(),
         )
         .await
         .unwrap();
@@ -269,7 +279,7 @@ mod tests {
         let scope = ScopeId::default_local();
         s.ensure_session(sid, scope.clone()).await.unwrap();
         let turn_id = TurnId::new();
-        s.append(sid, &scope, turn_start(turn_id), None)
+        s.append(sid, &scope, turn_start(turn_id), &EventDraft::default())
             .await
             .unwrap();
         s.append(
@@ -281,7 +291,7 @@ mod tests {
                 steps: 1,
                 error: None,
             }),
-            None,
+            &EventDraft::default(),
         )
         .await
         .unwrap();
@@ -320,7 +330,7 @@ mod tests {
                 sid,
                 &ScopeId::default_local(),
                 turn_start(TurnId::new()),
-                None,
+                &EventDraft::default(),
             )
             .await
             .unwrap();
@@ -346,7 +356,7 @@ mod tests {
                 sid,
                 &ScopeId::default_local(),
                 turn_start(TurnId::new()),
-                None,
+                &EventDraft::default(),
             )
             .await
             .unwrap();

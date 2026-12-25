@@ -14,18 +14,76 @@
 //! concurrent writers cannot race an application-level counter.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use crate::chat::ChatMessage;
+use crate::checkpoint::CheckpointStore;
 use crate::error::{CoreError, ErrorInfo, Result};
 use crate::event::frame;
 use crate::event::payload::{
-    AssistantAttemptPayload, AttemptStatus, Content, EventPayload, TurnEndPayload, TurnStatus,
+    AssistantAttemptPayload, AttemptStatus, Content, EventPayload, IntentVersionRef,
+    TurnEndPayload, TurnStatus,
 };
 use crate::event::{EventBuilder, SessionEvent};
-use crate::ids::{EventId, MessageId, ScopeId, SessionId};
+use crate::ids::{BranchId, EventId, MessageId, ScopeId, SessionId, TaskId};
+
+/// Envelope fields a caller asks the backend to attach to one event (§17.1).
+///
+/// The backend owns `seq` / `ts` and mints the `event_id` when the draft does not
+/// name one, so the DAG / attribution fields are the only part a caller can
+/// state. An all-`None` draft is what every plain `append` used to mean, so the
+/// default keeps the old behaviour exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventDraft {
+    /// Use this identity rather than minting a new one. Only the JSONL import
+    /// path needs it: renumbering `seq` there must not orphan the children that
+    /// already point at a source `parent_event_id`.
+    pub event_id: Option<EventId>,
+    /// DAG parent (§17.1): retries and parallel sub-events share one parent.
+    pub parent: Option<EventId>,
+    /// Branch to file the event under; `None` means `main`.
+    pub branch: Option<BranchId>,
+    /// Owning task (§14.2), required by orchestration / gate / replay events.
+    pub task_id: Option<TaskId>,
+    /// Owning intent version (§14.1), read directly by attribution lookups.
+    pub intent: Option<IntentVersionRef>,
+}
+
+impl EventDraft {
+    /// The §17.1 parent link only.
+    pub fn with_parent(parent: EventId) -> Self {
+        Self {
+            parent: Some(parent),
+            ..Default::default()
+        }
+    }
+
+    /// A draft that keeps a decoded event's own envelope fields (§17.1 export /
+    /// import round trip).
+    pub fn from_event(ev: &SessionEvent) -> Self {
+        Self {
+            event_id: ev.event_id,
+            parent: ev.parent_event_id,
+            branch: (ev.branch != BranchId::main()).then(|| ev.branch.clone()),
+            task_id: ev.task_id,
+            intent: ev.intent_version,
+        }
+    }
+
+    /// Fill the fields `self` leaves unset from `fallback` (§14.2 session-level
+    /// attribution context). Named values always win.
+    pub fn or(&self, fallback: &EventDraft) -> Self {
+        Self {
+            event_id: self.event_id.or(fallback.event_id),
+            parent: self.parent.or(fallback.parent),
+            branch: self.branch.clone().or_else(|| fallback.branch.clone()),
+            task_id: self.task_id.or(fallback.task_id),
+            intent: self.intent.or(fallback.intent),
+        }
+    }
+}
 
 /// Milliseconds since the UNIX epoch. Backends call this when they assign the
 /// envelope timestamp.
@@ -155,8 +213,28 @@ pub trait SessionPersistence: Send + Sync {
         session: SessionId,
         scope: &ScopeId,
         payload: EventPayload,
-        parent: Option<EventId>,
+        draft: &EventDraft,
     ) -> Result<SessionEvent>;
+
+    /// Which `seq` an event identity was stored at (§14.3 `at_event_id`, §32
+    /// attribution, §34 replay all anchor by id). The default scans the log —
+    /// correct on any backend; a store with an index over `event_id` should
+    /// override it.
+    async fn resolve_event(&self, session: SessionId, event: EventId) -> Result<Option<u64>> {
+        Ok(self
+            .read(session, 0, None)
+            .await?
+            .iter()
+            .find(|ev| ev.event_id == Some(event))
+            .map(|ev| ev.seq))
+    }
+
+    /// The §14.3 checkpoint registry sharing this backend, so a server needs one
+    /// store rather than two databases. `None` = this backend keeps no checkpoint
+    /// table, and the caller falls back to a process-local registry (§22.1).
+    fn checkpoint_store(&self) -> Option<Arc<dyn CheckpointStore>> {
+        None
+    }
 
     /// Events with `seq > after_seq` in ascending order, capped at `limit`.
     async fn read(
@@ -269,7 +347,7 @@ impl SessionPersistence for InMemoryPersistence {
         session: SessionId,
         scope: &ScopeId,
         payload: EventPayload,
-        parent: Option<EventId>,
+        draft: &EventDraft,
     ) -> Result<SessionEvent> {
         self.with_inner(|inner| {
             if !inner.sessions.iter().any(|m| m.session_id == session) {
@@ -284,8 +362,21 @@ impl SessionPersistence for InMemoryPersistence {
                 .map(|e| e.seq + 1)
                 .unwrap_or(1);
             let mut builder = EventBuilder::new(seq, now_ms(), session).scope(scope.clone());
-            if let Some(p) = parent {
+            // Same rule as the SQLite backend: the draft names an identity only
+            // when it is carrying a decoded event through; otherwise the store
+            // mints one, because an id-less event cannot be a DAG parent (§17.1).
+            builder = builder.event_id(draft.event_id.unwrap_or_default());
+            if let Some(p) = draft.parent {
                 builder = builder.parent(p);
+            }
+            if let Some(b) = &draft.branch {
+                builder = builder.branch(b.clone());
+            }
+            if let Some(t) = draft.task_id {
+                builder = builder.task(t);
+            }
+            if let Some((id, v)) = draft.intent {
+                builder = builder.intent(id, v);
             }
             let ev = builder.build(payload);
             inner.events.entry(session).or_default().push(ev.clone());
@@ -429,31 +520,44 @@ pub fn interrupt_events(
     };
     let turn_id = p.turn_id;
     let ts = now_ms();
-    let attempt = EventBuilder::new(next_seq, ts, turn_start.session_id)
-        .scope(turn_start.scope.clone())
-        .build(EventPayload::AssistantAttempt(AssistantAttemptPayload {
-            message_id: MessageId::new(),
-            attempt_no: 1,
-            status: AttemptStatus::Cancelled,
-            partial: Some(Content::Empty),
-            error: None,
-        }));
+    // The repair hangs off the turn it is closing, so the DAG stays connected
+    // even for a turn a crash left open (§17.1). A hand-built event with no
+    // identity yet simply starts a new root.
+    let parent = turn_start.event_id;
+    let mut attempt_builder =
+        EventBuilder::new(next_seq, ts, turn_start.session_id).scope(turn_start.scope.clone());
+    if let Some(p) = parent {
+        attempt_builder = attempt_builder.parent(p);
+    }
+    let attempt = attempt_builder.build(EventPayload::AssistantAttempt(AssistantAttemptPayload {
+        message_id: MessageId::new(),
+        attempt_no: 1,
+        status: AttemptStatus::Cancelled,
+        partial: Some(Content::Empty),
+        error: None,
+    }));
     let steps_after_start = all
         .iter()
         .filter(|e| e.seq > turn_start.seq && matches!(e.payload, EventPayload::StepStart(_)))
         .count() as u32;
-    let end = EventBuilder::new(next_seq + 1, ts, turn_start.session_id)
-        .scope(turn_start.scope.clone())
-        .build(EventPayload::TurnEnd(TurnEndPayload {
-            turn_id,
-            status: TurnStatus::Interrupted,
-            steps: steps_after_start,
-            error: Some(ErrorInfo::new(
-                crate::error::codes::PERSISTENCE_INTERRUPTED,
-                "turn interrupted by process exit",
-                false,
-            )),
-        }));
+    let mut end_builder =
+        EventBuilder::new(next_seq + 1, ts, turn_start.session_id).scope(turn_start.scope.clone());
+    if let Some(p) = parent {
+        end_builder = end_builder.parent(p);
+    }
+    // §17.1 keeps both repairs under the turn they close; the repair events are
+    // built here rather than appended, so they carry no identity of their own
+    // and nothing downstream can point at them.
+    let end = end_builder.build(EventPayload::TurnEnd(TurnEndPayload {
+        turn_id,
+        status: TurnStatus::Interrupted,
+        steps: steps_after_start,
+        error: Some(ErrorInfo::new(
+            crate::error::codes::PERSISTENCE_INTERRUPTED,
+            "turn interrupted by process exit",
+            false,
+        )),
+    }));
     vec![attempt, end]
 }
 
@@ -478,6 +582,11 @@ mod tests {
         })
     }
 
+    /// The draft every caller used before §17.1 had envelope fields to state.
+    fn plain() -> EventDraft {
+        EventDraft::default()
+    }
+
     #[tokio::test]
     async fn append_assigns_dense_seq_and_watermark() {
         let s = store();
@@ -491,7 +600,7 @@ mod tests {
                     sid,
                     &ScopeId::default_local(),
                     turn_start(TurnId::new()),
-                    None,
+                    &plain(),
                 )
                 .await
                 .unwrap();
@@ -511,7 +620,7 @@ mod tests {
                 sid,
                 &ScopeId::default_local(),
                 turn_start(TurnId::new()),
-                None,
+                &plain(),
             )
             .await
             .unwrap();
@@ -532,7 +641,7 @@ mod tests {
             let s = s.clone();
             let scope = scope.clone();
             handles.push(tokio::spawn(async move {
-                s.append(sid, &scope, turn_start(TurnId::new()), None)
+                s.append(sid, &scope, turn_start(TurnId::new()), &plain())
                     .await
                     .unwrap()
             }));
@@ -579,7 +688,7 @@ mod tests {
                     sid,
                     &ScopeId::default_local(),
                     turn_start(TurnId::new()),
-                    None,
+                    &plain(),
                 )
                 .await
                 .unwrap(),
@@ -633,5 +742,86 @@ mod tests {
                 error: None,
             }));
         assert!(find_dangling_turns(&[start, end]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn backend_mints_event_id_and_draft_fields_land_in_the_envelope() {
+        let s = store();
+        let sid = SessionId::new();
+        let root = s
+            .append(
+                sid,
+                &ScopeId::default_local(),
+                turn_start(TurnId::new()),
+                &plain(),
+            )
+            .await
+            .unwrap();
+        let root_id = root.event_id.expect("appended events carry an identity");
+        let task = TaskId::new();
+        let intent = (
+            crate::ids::IntentId::new(),
+            crate::ids::IntentVersion::new(3),
+        );
+        let child = s
+            .append(
+                sid,
+                &ScopeId::default_local(),
+                turn_start(TurnId::new()),
+                &EventDraft {
+                    parent: Some(root_id),
+                    branch: Some(BranchId::new("experiment")),
+                    task_id: Some(task),
+                    intent: Some(intent),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(child.parent_event_id, Some(root_id));
+        assert_eq!(child.branch, BranchId::new("experiment"));
+        assert_eq!(child.task_id, Some(task));
+        assert_eq!(child.intent_version, Some(intent));
+        assert_ne!(child.event_id, Some(root_id), "ids are unique");
+        assert_eq!(
+            s.resolve_event(sid, child.event_id.unwrap()).await.unwrap(),
+            Some(child.seq)
+        );
+        assert_eq!(
+            s.resolve_event(sid, EventId::new()).await.unwrap(),
+            None,
+            "an unknown id resolves to nothing"
+        );
+    }
+
+    #[test]
+    fn from_event_and_or_keep_the_envelope_across_a_replay() {
+        let sid = SessionId::new();
+        let id = EventId::new();
+        let ev = EventBuilder::new(4, 10, sid)
+            .scope(ScopeId::default_local())
+            .event_id(id)
+            .parent(EventId::new())
+            .branch(BranchId::new("tip"))
+            .build(turn_start(TurnId::new()));
+        let draft = EventDraft::from_event(&ev);
+        assert_eq!(draft.event_id, Some(id));
+        assert_eq!(draft.parent, ev.parent_event_id);
+        assert_eq!(draft.branch, Some(BranchId::new("tip")));
+        // A session-level attribution slot fills only what the event left open.
+        let slot = EventDraft {
+            task_id: Some(TaskId::new()),
+            branch: Some(BranchId::new("ignored")),
+            ..Default::default()
+        };
+        let merged = draft.or(&slot);
+        assert_eq!(merged.branch, Some(BranchId::new("tip")));
+        assert_eq!(merged.task_id, slot.task_id);
+        // A main-branch event round-trips as no branch, so the default draft
+        // stays byte-compatible with the pre-§17.1 writer.
+        let plain_ev = EventBuilder::new(1, 10, sid)
+            .scope(ScopeId::default_local())
+            .build(turn_start(TurnId::new()));
+        assert_eq!(EventDraft::from_event(&plain_ev), EventDraft::default());
     }
 }

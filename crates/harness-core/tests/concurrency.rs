@@ -526,7 +526,7 @@ mod prop {
                                 finish_reason: FinishReason::Stop,
                                 tool_calls: Vec::new(),
                             }),
-                            None,
+                            &harness_core::persist::EventDraft::default(),
                         )
                         .await
                         .unwrap();

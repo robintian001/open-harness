@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod approval;
+pub mod checkpoint;
 pub mod event;
 pub mod session;
 pub mod tool;
@@ -59,6 +60,10 @@ pub async fn dispatch(
         "tools/list" => tool::list(state).await,
         "tools/call" => tool::call(state, params).await,
         "approval/respond" => approval::respond(state, params).await,
+        // §24.1 checkpoint group: arm / disarm / answer a suspension point (§22.1).
+        "checkpoint/set" => checkpoint::set(state, scope, params).await,
+        "checkpoint/clear" => checkpoint::clear(state, scope, params).await,
+        "checkpoint/release" => checkpoint::release(state, scope, params).await,
         "health/ping" => admin::ping().await,
         "config/get" => admin::config(state).await,
         _ => Err(ErrorObject::new(

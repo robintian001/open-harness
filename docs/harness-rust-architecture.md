@@ -1,6 +1,6 @@
 # Rust Agent Harness 架构设计
 
-> 版本：v0.22（设计稿，产品中立 + 代码库边界 + 实现状态对账版）
+> 版本：v0.23（设计稿，产品中立 + 代码库边界 + 实现状态对账版）
 > 变更：v0.5 依据一轮架构评审补齐 5 个系统缺口（上下文管理、凭据/审批/认证、多 Agent 编排、会话恢复、多租户隔离）
 > 与 7 项薄弱点（事件清单、schema 演进、可观测性、测试策略、性能目标、配置/密钥细节、插件能力边界）；
 > v0.6 将事件模型细化到信封与 payload 字段级定义（17.1–17.3）；
@@ -19,6 +19,7 @@
 > v0.20 **实现进度注记（不改协议）**：§7 里程碑 **M5（v0.5.0）已交付**——仅拓展接入认证与传输层，**协议 kind / 错误码集合不变**。落地：harness-core 新增 `[auth]` 配置段（`AuthConfig` / `JwtAlg`{Hmac/Ed25519/Rs256}，密钥只存 env 变量名，§21/§13）；`harness-server` 迁 JWT——`POST /auth/token` 自签发 + 握手验签（`sign_token` / `verify_jwt` / `scope_from_claims`，§24），**连接租户 scope 仅从验签后 claim 派生**（`scope`→`sub`→`default_scope`）而非采信客户端自报（§16 租户识别起步），`session/list` 按 scope 过滤，`enforce=false` 保留 `--token`/`--insecure` 单租路径；新 crate `harness-mcp`（§26 HTTP/SSE MCP server，手写 JSON-RPC 子集 `initialize`/`tools/list`/`tools/call`，同受 `[auth]` 约束）；发布 `@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`，§26）；`ui/` React Web SPA（Vite，消费 SDK）与 `desktop/` Tauri v2 壳（独立 cargo 工程、根 workspace `exclude`，隔离原生重依赖）。完整 scope 树 + scoped-create + 多级鉴权仍归 M6。
 > v0.21 **实现进度注记（不改协议）**：§7 里程碑 **M6 PR-1 已落地（版本仍 0.5.0，未 bump）**——§27 的 scope 树从设计稿变成真实 API：`ScopeId` 获得 `parse`/`segments`/`tenant`/`product`/`leaf`/`depth`/`child`/`parent`/`is_ancestor_of`/`is_descendant_of`/`can_access(target, tree)` 与自由函数 `assert_access(owner, target, tree)`，`Scope` 作为 `ScopeId` 别名（不引入并行类型），新增 `ScopeError{Invalid,Denied}` 与 `CoreError::ScopeDenied`（**wire 仍复用 §24.2 `SCOPE_DENIED` 1003，无新 kind / 新错误码，序列化形式不变**）；`[auth].scope_tree`（缺省 `false`＝M3/M5 严格相等语义）开关层级可见；**scoped-create** 落地——`session/start` 按连接租户建会话，`SessionManager::{with_tenancy, create_in, open_in, get_in, list_in}` 让磁盘 `session_meta.scope` 成为权威（消除幂等 `ensure_session` 下的“句柄 scope 与磁盘 scope 不一致”绕过），`SessionPersistence::list_sessions_visible` 带默认实现（后端可用 `WHERE` 覆盖），`EventBus::subscribe_scoped(scope, tree)` 支持层级订阅（MCP SSE 同步接入），`harness-orchestration` 子会话继承父租户（fork 跨租户默认拒绝）。§16 的**写隔离**自此闭环。**仍未做**：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、scope 树的持久化索引/SQL 优化、`SessionId` 带 scope 前缀的 wire 形态（现以运行时双校验实现）、M3 legacy 握手 `auth.params.scope`（已标 deprecated，M7 移除）。
 > v0.22 **实现状态对账（不改协议）**：新增 **§36 实现状态对账**，逐条标注 §3/§17.2/§17.3/§18/§19/§24.1/§24.2/§29/§31.3/§32–§34/§35 的 `[code]`（已实现@0.5.0）与 `[spec]`（仅设计定稿）两态，并据此修正 v0.10–v0.16 里易误读的“✅ 已完成”措辞——那些标记指的是**本稿章节定稿**，不是代码落地（例：§31.3 ②③④ 所述 `harness-attribution` / `harness-gate` / `harness-replay` 三 crate 至今仍不存在）。同时落地 **M6 PR-2**（版本仍 0.5.0，未 bump）：§27 的 `ScopeId::parse` 首次接上信任边界——`AuthConfig::parsed_default_scope()`（config 入口）+ `harness-server` build 期校验 + 已验签 claim / M3 legacy 自报 scope / `harness-plugin` guest 传入 scope / `harness-mcp` default scope 全部走 parse（非法 → `UNAUTHORIZED` 1002 或 `Config` 错误，不再静默接受）；`SqlitePersistence::list_sessions_visible` 用 `substr`/`length` 覆盖默认内存过滤（不用 `LIKE`：ASCII 大小写折叠会让 `org` 命中 `Org/Team-A`；不用 `GLOB`：无转义字符，legacy 行里的 `*` 会扩权），并由等价测试锁死“SQL 路径 == §27 规则”。§16 的**租户识别**至此闭环。
+> v0.23 **实现进度注记（不改协议 kind / 不新增错误码）**：§7 里程碑 **M6 PR-3 已落地（版本仍 0.5.0，未 bump）**——把 §17.1 的四个信封字段从死通道变成有生产者且可读回，并首次实现 §22.1 挂起点。**事件身份**：`SessionEvent` 新增 `event_id: Option<EventId>`（紧随 `seq`，`skip_serializing_if`），由后端在 append 事务内铸造随机 uuid（与 `seq`/`ts` 同为后端权威），故纯内存构造的事件无 id——`§14.3 at_event_id` / `§15.3 ReplaySnapshot.event_id` / `§17.1 parent_event_id` 三个锚点自此可指向真实事件；新增 `SessionPersistence::resolve_event(id) -> Option<seq>`（trait 默认全量线性查，SQLite 覆盖为索引单查）与 `Session::resolve_event`。**写入通道**：`EventDraft{event_id, parent, branch, task_id, intent}` 取代 append 的 `parent` 形参（**破坏性签名变更**），`Session::append` 退化为 `append_draft(&EventDraft::default())` 的薄壳，删除 `Session::append_with_parent`；jsonl 导入按源日志原样保留 `event_id/parent/branch/task_id/intent_version`（顺带修掉导入丢 branch / 丢 intent 的既有缺陷）。**DAG 真值**：`TurnRecorder` 持 `TurnAnchors`，按 §17.1 规则表给每个事件填父节点，重试是 `request/header@1` 下的兄弟而非链；只在同会话内建父。**归因真值**：`Session` 增粘着归因槽（`set_attribution`），`harness-orchestration` 的 `create_intent`/`revise_intent`/`transit_task`/`assign` 成为 `task_id`/`intent_version` 的真实生产者，`create_intent` 不再吞掉写日志错误。**落盘**：迁移 V2（`events.event_id/intent_id/intent_version` + `(session_id,event_id)` 唯一部分索引）/ V3（`checkpoints` 表），`SCHEMA_VERSION` 5→7，并新增 `POST_MIGRATIONS` 机制在 DDL 提交后用 Rust 回填存量行（uuid v5 派生，幂等）；`branch` 读回修复（旧库非 main 分支不再被读成 main，但**仍无任何运行时分支生产者**）。**挂起点**：新 `harness-core::checkpoint`（`Checkpoint`/`CheckpointStatus`/`CheckpointStore`/`InMemoryCheckpointStore`/`ReleaseDirective`/`CheckpointWatch`）+ `SessionPersistence::checkpoint_store()`；loop 命中锚点后**原地挂起**（持 turn 槽与 cancel token），`agent/pre-checkpoint` 首次真实触发（可改写 next、Reject 降级为 stop），`session/checkpoint_timeout` 到期走保守分支（`hit@1(cleared)` + `turn/end@1(interrupted, 1011)`），§15.2 步 5 的检查点重挂在 `ServerBuilder::build` 期预热。**协议**：`checkpoint/{set,clear,release}` 注册，§24.1 已注册方法 12→15；`session/send` 的 waiting 判定优先于 busy，**1011 `CHECKPOINT_WAITING` 首次可达**（e2e 锁死）。新增 `CoreError::{CheckpointWaiting,CheckpointNotFound,EventNotFound}`，映射到既有 1011 / -32602，无新码。**仍未做**：§32 归因 / §33 门禁 / §34 重放（→ PR-4/PR-5），1008/1009/1010/1012 仍不可达，§26 SDK 客户端方法未扩（`sdk/src/types.ts` 只补 `event_id?` 与收窄 `intent_version`），非 `main` 分支无生产者，`update/*@1` 与 `file/change@1`/`gate/result@1`/`session/branch_promoted@1` 四类 kind 本轮不加。
 > v0.9 细化工具 schema 与注册表（28）、配置 schema（29）、插件 WIT 接口（30）。
 > 参考：DeepSeek Harness 的架构（会话事件溯源、一切皆插件、能力 Seam、Profile/组合包分层），
 > 出处：知识库 → deepseek-harness-原理与架构.md（基于 DSH v0.3.0-rc.4 文档与源码整理）
@@ -473,6 +474,8 @@ pub struct Checkpoint {
 }
 ```
 
+> **对账（v0.23）**：本节的 `Checkpoints` 表已落——`harness-core/src/checkpoint.rs` 的类型逐字对齐上述五个字段（无多余字段），`harness-persist/src/schema.rs` 的 V3 建表 `checkpoints(id PRIMARY KEY, session_id, at_event_id, created_by, status, created_at)` + `idx_checkpoints_session`，`SqliteCheckpointStore` 实现 `CheckpointStore`（`arm` / `get` / `set_checkpoint_status` / `list_armed` / `clear`），并由 `SessionPersistence::checkpoint_store()` 暴露给 `harness-server`（默认复用事件日志同一 pool，故不存在“事件已落但检查点丢”的双库分叉）。无 `checkpoint/get` / `checkpoint/list` RPC（§24.1 只定三方法），读回目前靠 `checkpoint/hit@1` 事件流。
+
 ## 15. 会话恢复与崩溃一致性（v0.5 必补）
 
 > 缺口的理由：有 append-only 日志但没有 checkpoint/恢复协议；OTA 重启期间进行中的 turn 无人接管。DSH 标配 `dsh-session-auto-resume`、`dsh-session-checkpoint-policy`。
@@ -500,7 +503,7 @@ pub struct Checkpoint {
 2. **重放快照验证**：加载 `(session_id, branch=main)` 最新一条快照，比对 `state_blob.context_hash`（§17.2 `request/context`）与截断后事件重放的哈希；不一致 → 丢弃快照并回退全量重放。
 3. **归因索引重建**：加载 `attribution_checkpoint` 水位 → 重放 `file/change@1` 事件到 `last_flush_seq` → 恢复内存 `AttributionIndex`；索引与事件不一致 → 全量重建（更新 `rebuilt_at`）。
 4. **进行中 turn 恢复**：有 `turn/start` 未 `turn/end` → 标 `interrupted`，按 §15 auto-resume 策略重派或等用户。
-5. **检查点重挂**：从 §14.3 `Checkpoints` 表加载 `status=armed` 项，重新挂到 Loop 的 `agent/pre-checkpoint` hook（见 §22.1）。
+5. **检查点重挂**：从 §14.3 `Checkpoints` 表加载 `status=armed` 项，重新挂到 Loop 的 `agent/pre-checkpoint` hook（见 §22.1）。**`[code]`（v0.23）**：`harness-server` 的 `warm_pending_checkpoints` 在 build 期 `list_armed(None)` 入 `ServerState` 的 per-session `CheckpointWatch`；`at_event_id` 解析不到的（其事件已被步 1 截断）置 `cleared` 并 `tracing::warn!`，不重新挂一个永不命中的闸门。步 2 / 步 3 仍 `[spec]`（§15.3 快照与 §32 索引未开工）。
 6. **OTA 场景**：若 §11.6 状态机停在 `activating / active(观察期)`，按 §11.7 判定是否触发 `update/rollback`。
 
 ### 15.3 SnapshotStore 契约（v0.16）
@@ -557,6 +560,7 @@ pub trait SnapshotStore: Send + Sync {
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `seq` | `u64` | 单调递增序号，与 `session_id` 构成主键 `(session_id, seq)` |
+| `event_id` | `Option<EventId>` | 自身身份（v0.23）：后端在 append 事务内铸造随机 uuid，与 `seq`/`ts` 同为后端权威。**经 store 写入的事件必为 `Some`；纯内存构造（测试 fixture、投影修复）为 `None`**——它是 `parent_event_id` / §14.3 `at_event_id` / §15.3 `event_id` 三个锚点的指向对象。线上序列化是**裸 uuid**（newtype `serde(transparent)`），`ses_`/`ev_` 类前缀只在 `Display` 形式里 |
 | `ts` | `i64`（毫秒 UTC） | 事件写入时间 |
 | `kind` | `&str` | 类型 + 版本号，如 `turn/start@1` |
 | `payload` | 判别联合 | 按 kind 判别的强类型 payload（见 17.2 / 17.3） |
@@ -568,6 +572,25 @@ pub trait SnapshotStore: Send + Sync {
 | `intent_version` | `Option<(IntentId, IntentVersion)>` | 关联意图版本（见 14.1），供归因跳转直读，缺省时经 §32 join（v0.15） |
 
 信封校验：长度前缀 + 校验和（配合 15 的崩溃恢复与半写截断）。**DAG 语义**：`seq` 仍全局单调（线性写序），`parent_event_id` 表达图结构——并行子事件共享同一父节点、重试指向原事件、分支重放从父节点起分裂（外部消费者轨迹映射例见 §31）。
+
+**父节点规则表（v0.23 · 唯一权威，与 `harness-core/src/loop_engine.rs` 模块头逐字对齐）**：`TurnRecorder` 持 `TurnAnchors` 记录本轮已落库事件的 `event_id`，每个事件按本表取父；表外 kind（如编排侧自行 append 的事件）回落为“上一个事件”。
+
+| 事件 | parent |
+|---|---|
+| `user/message@1` | —（turn 根） |
+| `turn/start@1` | 本轮 `user/message@1` |
+| `step/start@1` | 上一步 `step/end@1`，首步为 `turn/start@1` |
+| `request/context@1` / `request/header@1` | 本步 `step/start@1` |
+| `assistant/attempt@1`（同步内全部尝试） | 本步 `request/header@1` |
+| `assistant/message@1` | 本步 `step/start@1` |
+| `tool/call@1` | 本步 `assistant/message@1` |
+| `tool/result@1` | 对应的 `tool/call@1` |
+| `step/end@1` | 本步 `step/start@1` |
+| `compaction/apply@1` | `turn/start@1` |
+| `checkpoint/hit@1` | 触发挂起的锚点事件 |
+| `turn/end@1` | `turn/start@1` |
+
+两条裁定：（1）**重试是兄弟不是链**——同一 `request/header@1` 下的多次尝试共享父节点，按本表“并行子事件共享同一父节点”实现；链式会把重试降级成串行历史。（2）**仅同会话内建父**——事件按 session 分片存储，跨会话的 id 无法解析（§34 子 agent 指向父会话事件未开工）。写入侧统一走 `EventDraft`（`harness-core/src/persist.rs`）：`Session::append_draft(payload, &EventDraft{event_id, parent, branch, task_id, intent})`，`task_id`/`intent` 缺省从 `Session` 的归因槽补齐（draft 显式值优先）。
 
 ### 17.2 会话事件 payload（字段级定义）
 
@@ -610,6 +633,8 @@ pub trait SnapshotStore: Send + Sync {
 | `task/state@1` | `task_id: TaskId`、`from: TaskStatus`、`to: TaskStatus`、`reason: Option<String>`、`actor: ActorId`（见 14.2，v0.15） |
 
 > **对账（v0.22）**：本节 kind 的实现状态分裂——**表内 13 行中 9 行 `[code]`**（`compaction/apply@1`、`approval/request@1`、`approval/decision@1`、`subagent/spawn@1`、`subagent/result@1`、`workflow/phase@1`、`checkpoint/hit@1`、`intent/version@1`、`task/state@1`），另有 **2 个 kind 存在于代码但本表缺行**（`team/assign@1`、`goal/state@1`，仅在 §14 列出）——共 11 类 payload 可写入；**`update/*@1`、`file/change@1`、`gate/result@1`、`session/branch_promoted@1` 为 `[spec]`**（无 payload 变体、无生产者，分别依 §11/§32/§33/§34，均未开工）。尤其注意：v0.15 声称的“6 类新事件”里只有 3 类（`checkpoint/hit@1` / `intent/version@1` / `task/state@1`）真正落了码。
+>
+> **对账补充（v0.23 · M6 PR-3）**：本轮**未新增任何 kind**，但 `checkpoint/hit@1` 从“变体存在、仅测试与编排侧手写”变成有**运行时生产者**：loop 命中 armed 锚点、放行、超时、取消四类迁移均写该事件（`transition` = `hit` / `released` / `cleared`），故它是 §22.1 挂起语义的事件侧真值。`intent/version@1` / `task/state@1` 的生产者不变（编排层），但其信封字段自此与事件同步为真值（见 §17.1 / §36.2）。
 
 ### 17.4 schema 演进机制
 
@@ -647,6 +672,8 @@ pub trait SnapshotStore: Send + Sync {
 - **归因索引重建测试**（v0.16）：从 `attribution_checkpoint` 水位重放 `file/change@1` → lookup 结果与全量重建一致；索引损坏 → 全量重建路径（§15.2 步 3）。
 
 > **对账（v0.22）**：前 7 条中，**属性测试 / 沙箱逃逸 / 插件资源滥用 / 性能门 `[code]`**（分别对应 `harness-core/tests/frame_proptest.rs`、`harness-sandbox/tests/escape.rs`、`harness-plugin` 的 `wasm` 测试、CI `perf` job），**回放测试仅部分**（`harness-persist/tests/projection.rs` 做“事件→投影”重建，不是真实日志录制回放），**升级/迁移测试 `[spec]`**（无迁移链）。后 6 条 v0.16 新增契约测试（归因跳转 / 门禁裁决 / 分支对照 / 检查点挂起 / 快照一致性 / 索引重建）**全部 `[spec]`**：它们的前置组件（§32/§33/§34/§15.3）尚未实现。已落地的安全侧契约测试补位在 `harness-server/tests/e2e.rs`（跨租户 1003、非法 scope 各边界 1002）与 `harness-persist/tests/tenancy.rs`（§16 可见性）。
+
+> **对账（v0.23 · M6 PR-3）**：上注两处已过时。**（一）后 6 条契约测试从“全部 `[spec]`”改为「1 条 `[code]`，5 条 `[spec]`」**——「检查点挂起测试」已落地：`harness-server/tests/e2e.rs` 的 `checkpoint_suspend_release_makes_1011_reachable`（armed → `hit@1(hit)` → 挂起期间 `session/send` 得 **1011** → `release(next=insert)` → `hit@1(released)` + 插入的 `user/message@1` + turn 正常收尾）、`an_unanswered_checkpoint_times_out_with_1011`、`cancelling_a_parked_turn_over_the_wire_closes_it`、`checkpoint_methods_are_routed_not_method_not_found`、`checkpoint_methods_refuse_foreign_tenants_and_unknown_ids`；loop 侧六路（release+insert / stop / 超时 / cancel / hook Reject / hook Modified / 无 watch 不受影响）在 `harness-core/src/loop_engine.rs` 同名用例。其余 5 条仍 `[spec]`（前置 §32/§33/§34/§15.3 未开工）。**（二）升级/迁移测试从 `[spec]` 转为部分 `[code]`**：`harness-persist` 已有 7 步迁移链 + `POST_MIGRATIONS` 回填 hook，`tests/migration.rs` 四个用例覆盖“PR-3 之前的存量库升级后可读 / 重跑不变 / 回填只碰无身份行 / 身份冲突报错不吞”。§17.4 设想的“旧 kind 事件 → 新 kind 纯函数重放”仍 `[spec]`（本轮只加列/建表，未做 payload 版本升级）。DAG 真值的规则表逐行断言在 `loop_engine.rs::dag_parents_follow_the_rule_table`，信封真值在 `harness-orchestration/tests/team.rs::task_and_intent_land_in_the_envelope`，身份往返在 `harness-persist/tests/dag.rs`。
 
 ## 20. 性能与容量目标（v0.5 补，初版基准）
 
@@ -734,6 +761,17 @@ stateDiagram-v2
 - **事件**：命中发 `checkpoint/hit@1(transition=hit)`，放行发 `checkpoint/hit@1(transition=released)`。
 - **超时**：默认无超时（等人）；配置项 `session.checkpoint_timeout` 支持到期自动放行或转 `interrupted`。
 
+**实现细化（v0.23 · `[code]`）**：
+
+- **命中判据（唯一自洽读法）**：`TurnRecorder` 在**写下一个事件之前**拿“已落库的最后一个事件”的 `event_id` 去比对 armed 集合；命中 → 先写 `checkpoint/hit@1(hit)`（parent = 锚点事件），再挂起。因此**锚点必须是一个已经存在的事件**：id 是随机 uuid，无法预先指认将来才产生的事件（与调试器在某一行下断点同理），而“在下一个边界才挂起”正是客户端能在锚点落库后、下一个事件写入前完成 arm 的物理前提。
+- **挂起 = 持有 turn 槽的原地挂起**，不是收尾重启：`TurnGuard` 仍持有、`CancellationToken` 仍挂着 → 放行后走的仍是原路径（同一个 turn，只有一个 `turn/start@1`）。副作用：此际 `session/send` 本会返回 `BUSY` 1007，所以 server 端**先查 waiting 再查 busy**，否则 1011 不可观测（本节末是 §19 第 7 条契约测试的内容）。
+- **挂起点三路**（`tokio::select! { biased; }`）：`release` 通知 / `session.checkpoint_timeout` 到期 / `cancel`。
+- **`agent/pre-checkpoint` 在挂起之前触发**：入参 `{checkpoint_id, at_event_id, next}`；`Modified` 可改写 `next`，`Reject` 把挂起降级为 stop。该 hook 自此才有真实触发点（§22 表）。hook 直接给出裁决时**不再阻塞**等人。
+- **放行三态**（`checkpoint/release` 的 `next`）：`continue`/`advance` → `hit@1(released, next=advance)` 后原路径继续；`insert` → 同上但先把插入指令落为一条 `user/message@1`（parent = 锚点事件，本轮 `turn/start` 的父节点不因它改写）；`stop` → `hit@1(released, next=hold)` + `turn/end@1(stopped)`。被 `agent/pre-checkpoint` 否决的 stop 记 `transition=cleared` 而非 `released`——根没有人被问过。
+- **超时裁定（取保守分支）**：追加 `hit@1(transition=cleared)` + `turn/end@1(interrupted, error.code=1011, retryable=true)`，检查点置 `cleared`。理由：自动放行等于悄悄绕过人工闸门，是策略漏洞；本节原文只给了两个候选，v0.23 在此定下取后者。`cancel` 走同一收尾但 code 为 `TURN_CANCELLED` 3002，与超时区分。
+- **持久状态跟事件走**：`harness-server` 在转发 `checkpoint/hit@1` 时把 `transition` 映回 `Checkpoints.status`（hit→hit / released→released / cleared→cleared），避免“日志说放行、表说仍 armed”两套真值分叉（重启后 §15.2 步 5 依赖的正是表）。
+- **`[spec]` 仍留下的部分**：§20 的“checkpoint 挂起 5 ms”目标无基准（未进 `perf` 门）；`checkpoint_wait` 在状态机图上仍不是一个独立持久态（实现为 `emit` 前的阻塞点）；跨会话/子 agent 的挂起未定义。
+
 ## 23. 工具执行流水线（v0.7 细化）
 
 > 阶段 = 每步有输入/输出/可插拔点/失败语义；事件与 17.2 `tool/call` `tool/result` 对应。
@@ -776,6 +814,8 @@ stateDiagram-v2
 
 > **对账（v0.22）**：`harness-server/src/handlers/mod.rs` 的 `dispatch` 当前只注册 **12 个方法**：`session/{start,get,list,send,cancel,export}`、`event/subscribe`、`tools/{list,call}`、`approval/respond`、`health/ping`、`config/get`（均 `[code]`）。**Update / Intent / Task / Attribution / Gate / Replay / Checkpoint 七组共 22 个方法全部 `[spec]`**，调用会返回 JSON-RPC 标准 `-32601 METHOD_NOT_FOUND`；其中 `update/*` 的前置是 M7 与 `harness-update`（未建），其余六组的前置是 §32/§33/§34。
 
+> **对账（v0.23 · M6 PR-3）**：`dispatch` 现在注册 **15 个方法**——上列 12 个 + `checkpoint/{set,clear,release}`（§24.1 的 Checkpoint 组不再 `[spec]`）。三个方法均先过连接租户（`SessionManager::get_in` + `require_scope`，跨租 → 1003），`set` 额外要求 `at_event_id` 能 `resolve_event` 命中本会话（否则 -32602，不新增码），`release` 的 `next` ∈ `continue|advance|insert|stop`（非法值 -32602）。**其余六组 19 个方法仍返回 -32601**（`update/*` 需 M7，`intent/*` `task/*` `attribution/*` `gate/*` `replay/*` 需 §32/§33/§34：本轮只给了它们依赖的信封真值，没开 RPC 面）。
+
 ### 24.2 错误码
 
 | 码 | 含义 |
@@ -797,6 +837,8 @@ stateDiagram-v2
 协议版本化：方法名不带版本，payload 带版本（复用 17 的 `@n` 约定）；schema 快照进契约测试（见 19）。
 
 > **对账（v0.22）**：1001–1007 `[code]`（均已在 `harness-server` 错误映射中使用）；**1008–1012 仅 `harness-core/src/error.rs` 定义了常量，无任何产生点（不可达代码）**，属 `[spec]`——它们依赖的 RPC 组尚未实现。本轮 PR-2 新启用的路径：非法 scope 统一走 1002（claim / legacy 自报 / 插件 guest）而非静默回落，1003 覆盖跨租户读写与订阅。
+
+> **对账（v0.23 · M6 PR-3）**：**1011 `CHECKPOINT_WAITING` 首次可达**，不再只是常量：产生点两处——`session/send` 在占用 turn 槽之前问 `CheckpointWatch::ensure_accepting_input()`（`harness-core`，得 `CoreError::CheckpointWaiting` → `core_err` → 1011，所以 waiting 永远优先于 busy 1007），以及挂起因超时自行收尾时写进 `turn/end@1.error.code`（`loop_engine.rs`）。因此 **1008 / 1009 / 1010 / 1012 仍为 `[spec]`**（只定常量、无产生点）：它们前置的 `intent/*` / `task/*` RPC 组与 §33/§34 本轮未开工。本轮**未新增任何错误码**：新 `CoreError::{CheckpointWaiting,CheckpointNotFound,EventNotFound}` 分别映到 1011 与 JSON-RPC 标准 -32602（见上方 §24.1 对账）。
 
 ## 25. harness-update 状态机的 Rust 形态（v0.8 细化）
 
@@ -930,7 +972,7 @@ class HarnessError extends Error {
 
 约定：SDK 版本声明兼容的服务端协议范围（对标 DSH `engines.dsh`）；新增方法只追加、不改既有签名（10.3）。
 
-> **对账（v0.22）**：`sdk/src/client.ts` 只实现了 **与服务端已注册 12 个方法一一对应的那部分**（`sessionStart/Get/List/Send/Cancel/Export`、`eventSubscribe`、`toolsList/Call`、`approvalRespond`、`healthPing` 等）。本节上方的 `intent*` / `task*` / `attribution*` / `gate*` / `replay*` / `checkpoint*` 签名均为 `[spec]`（grep 命中 0），且**不应提前补**：它们依赖的 RPC 与 crate 不存在（见 §24.1 / §36），先写 SDK 只会制造不可用的公共 API。
+> **对账（v0.23 复核）**：v0.22 版本的本节对账已过时（当时服务端与 SDK 都是 12）——`client.ts` 包装的是 `sessionStart/Get/List/Send/Cancel/Export`、`eventSubscribe`、`toolsList/Call`、`approvalRespond`、`healthPing`、`configGet` 那 **12** 个，而服务端 `dispatch` 自 M6 PR-3 起注册 **15** 个（新增 `checkpoint/{set,clear,release}`），两者不再一一对应：三个 `checkpoint/*` 须经公开的 `request()` 直发。类型层同步了两件事：`types.ts` 的 `SessionEvent` 加 `event_id?: string`、`intent_version` 从 `unknown` 收窄为 `[string, number]`（对齐 Rust 侧 `(IntentId, IntentVersion)` 的 `serde(transparent)` 元组线上形态）。本节上方的 `intent*` / `task*` / `attribution*` / `gate*` / `replay*` / `checkpoint*` 签名均为 `[spec]`（grep 命中 0），且**不应提前补**：它们依赖的 RPC 与 crate 不存在（见 §24.1 / §36），先写 SDK 只会制造不可用的公共 API。
 
 ## 27. 多租户 scope 树的数据结构（v0.8 细化）
 
@@ -1195,12 +1237,12 @@ Rust Harness（运行时层：事件溯源 + Agent Loop + 工具/审批/沙箱/�
 
 > **措辞纠偏（v0.22）**：以下 ①–⑥ 的“✅ 已完成”一律指 **本设计稿对应章节已定稿**（v0.11–v0.16 的文档工作），**不代表代码落地**。实际实现状态以每条目末尾的 `[code]` / `[spec]` 标记与 §36 的对账表为准。之前这种写法导致计划阶段把设计稿当实现读，产生了“差距已闭”的误判，因此本节措辞必须区分三层：定稿 / 类型存在 / 有生产者且可达。
 
-① **TraceEvent 加 DAG 语义**：✅ 章节定稿（v0.11）——§17.1 信封已加 `parent_event_id` + `branch`（对标 ADE 2.3 TraceEvent），`seq` 全局单调 + `parent_event_id` 表达图结构。**实现 `[code 一半]`**：字段 + 列 + 序列化/往返已落（`harness-core/src/event/mod.rs`、`harness-persist/src/{schema,sqlite,jsonl}.rs`），但 `Session::append_with_parent` **无外部调用者**（均走 `append()` → `parent = None`），`branch/task_id/intent_version` 亦无运行时写入者——即 **DAG 通道就绪、生产者未接**，“并行/重试/分支重放均可用”得等 §34 与写入口改造。
+① **TraceEvent 加 DAG 语义**：✅ 章节定稿（v0.11）——§17.1 信封已加 `parent_event_id` + `branch`（对标 ADE 2.3 TraceEvent），`seq` 全局单调 + `parent_event_id` 表达图结构。**实现 `[code]`（v0.23 复核）**：字段 + 列 + 序列化/往返在 `harness-core/src/event/mod.rs`、`harness-persist/src/{schema,sqlite,jsonl}.rs`；M6 PR-3 补上缺失的一半——信封新增 `event_id`（后端在 append 事务内铸造）使父链接可指认，`TurnRecorder` 按 §17.1 规则表为每个 loop 事件填 `parent_event_id`（旧 `append_with_parent` 已删），`task_id` / `intent_version` 由 `Session` 归因槽 + orchestration 写入，JSONL 导入原样保留身份。**仍 `[spec]` 的部分**：`branch` 只有通道、无运行时生产者（非 `main` 要等 §34）；跨会话父节点（子 agent 指向父会话事件）未做——事件按 session 分片，跨片 id 解析不到。所以“并行/重试可表达”成立，“分支重放可用”不成立。
 ② **归因索引组件**：✅ 章节定稿（v0.12，`[spec]`）——新增 §32：`(file, line) → change_id → event_id → task_id → intent_version` 倒排表，§23 `post_process` 采集 diff 增量维护，行号漂移用变更块链（supersedes）缓解。**代码未开工**：`crates/harness-attribution` 不存在，无 `ChangeBlock` 类型、无 `file/change@1` 事件、无 `attribution_checkpoint` 表；§24 的 `attribution/lookup` / `attribution/history` 未注册。
 ③ **门禁运行器 + 依赖裁决**：✅ 章节定稿（v0.13，`[spec]`）——新增 §33：L0–L3 门禁挂任务 DAG 边（对齐 ADE 6.2），依赖裁决 + 回归喂回，验证复用同一测试入口（门禁 = CI 微化）。**代码未开工**：`crates/harness-gate` 不存在，无 `VerificationRun` / `GateLevel` 类型、无 `gate/result@1` 事件；§22 的任务 DAG 边门禁判定与 `TASK_GATE_UNMET` 1009 产生点均缺失。
 ④ **分支重放引擎**：✅ 章节定稿（v0.14，`[spec]`）——新增 §34：快照 + 分支事件重放（对齐 ADE 4.4），`branch_1` 只读、可"提升"为主分支（对齐 ADE 风险 R6 合并语义）。**代码未开工**：`crates/harness-replay` 不存在；`SnapshotStore` / `ReplaySnapshot` 类型 0 命中；`replay_snapshots` 表在 `harness-persist/src/schema.rs` 建了但**从不写入**（已注释声明是故意的预留）；`session/branch_promoted@1` 与 `replay/*` RPC 缺失。
-⑤ **协议面收口**：✅ 章节定稿（v0.15）——§14 新增 Intent / Task / Checkpoint 数据结构；§17.1 信封加 `task_id` + `intent_version`；§17.3 加 6 类事件；§22 加 `checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook；§24 加 6 组 RPC 方法与错误码 1008–1012；§26 SDK 同步扩方法。**实现 `[code 一半]`**：数据结构与 ids 在 `harness-core/src/llm.rs`/`loop_engine.rs` 邻近的编排层已落（M4），6 类事件只有 3 类落了码（见 §17.3 对账），**6 组 RPC 一个都没注册**（见 §24.1 对账），1008–1012 不可达（见 §24.2 对账）；§22 的 `checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook 未入 `loop_engine.rs`。因此“ADE 前端可经协议完整对接”不成立：**前端当前能用的只有 session/tools/approval/event 四类共 12 个方法**。
-⑥ **运行时细节收口**：✅ 章节定稿（v0.16，`[spec]` 为主）——§15 分三节固化 checkpoint 分层（§15.1）· 崩溃恢复顺序（§15.2）· `SnapshotStore` 契约（§15.3）；§32 补归因索引落盘表与恢复路径；§19 加 6 条契约测试；§20 加 8 项量化目标；§29 新增配置段。**实现对照**：§15.2 的崩溃恢复与半写截断 `[code]`（`harness-persist` 的 repair 路径 + `frame_proptest`）；§15.1 checkpoint 分层与 §15.3 `SnapshotStore` `[spec]`；§19 后 6 条契约测试 `[spec]`；§20 的 8 项 v0.16 新增目标（归因 5 ms / 重建 3 s / 重放 2 s / 快照 200 ms …）**无可测对象**，只有 M2 已有的会话/工具基线进 CI `perf`；§29 的 `IntentConfig` `[code]`，`AttributionConfig / GateConfig / ReplayConfig` `[spec]`（见 §29 对账）。**“harness 侧至此对 ADE 完全闭合”修正为：设计侧完全闭合，实现侧仅接入/运行时骨架闭合。**
+⑤ **协议面收口**：✅ 章节定稿（v0.15）——§14 新增 Intent / Task / Checkpoint 数据结构；§17.1 信封加 `task_id` + `intent_version`；§17.3 加 6 类事件；§22 加 `checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook；§24 加 6 组 RPC 方法与错误码 1008–1012；§26 SDK 同步扩方法。**实现 `[code 一半]`（v0.23 复核）**：数据结构与 ids 在编排层已落（M4）；M6 PR-3 使 **Checkpoint 一组三个方法已注册**（`dispatch` 共 15 个）、`checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook 已入 `loop_engine.rs`、**1011 首次可达**（见 §24.1 / §24.2 对账）。**仍 `[spec]`**：`update/*` `intent/*` `task/*` `attribution/*` `gate/*` `replay/*` 六组共 19 个方法仍 `-32601`，1008 / 1009 / 1010 / 1012 无产生点，§26 SDK 未扩（`client.ts` 仍只包 12 个方法，三个 `checkpoint/*` 须经 `request()` 直发）。因此“ADE 前端可经协议完整对接”仍不成立：前端可用的是 session / event / tools / approval / checkpoint / admin 六组共 **15** 个方法，且归因/门禁/重放三组依赖的 §32/§33/§34 未开工。
+⑥ **运行时细节收口**：✅ 章节定稿（v0.16，`[spec]` 为主）——§15 分三节固化 checkpoint 分层（§15.1）· 崩溃恢复顺序（§15.2）· `SnapshotStore` 契约（§15.3）；§32 补归因索引落盘表与恢复路径；§19 加 6 条契约测试；§20 加 8 项量化目标；§29 新增配置段。**实现对照**：§15.2 的崩溃恢复与半写截断 `[code]`（`harness-persist` 的 repair 路径 + `frame_proptest`）；§15.1 checkpoint 分层与 §15.3 `SnapshotStore` `[spec]`；§19 后 6 条契约测试：1 条 `[code]`（检查点挂起，M6 PR-3），5 条 `[spec]`（见 §19 对账注）；§20 的 8 项 v0.16 新增目标（归因 5 ms / 重建 3 s / 重放 2 s / 快照 200 ms …）**无可测对象**，只有 M2 已有的会话/工具基线进 CI `perf`；§29 的 `IntentConfig` `[code]`，`AttributionConfig / GateConfig / ReplayConfig` `[spec]`（见 §29 对账）。**“harness 侧至此对 ADE 完全闭合”修正为：设计侧完全闭合，实现侧仅接入/运行时骨架闭合。**
 
 ### 31.4 与 ADE 落地路线的对齐
 
@@ -1421,24 +1463,27 @@ pub struct ReplayResult {
 | `[code 一半]` | 字段/表/API 存在，但**无运行时写入者或调用者**（死通道） | grep 调用点 = 0 或非测试 |
 | `[spec]` | 仅本稿章节定稿，代码中无对应对象 | grep 类型名 / `ls crates/` |
 
-### 36.2 逐项对账（版本基准 0.5.0 · commit 3b895c6 后）
+### 36.2 逐项对账（版本基准 0.5.0 · commit 3b895c6 后建立，v0.23 / M6 PR-3 复核更新）
 
 | 设计稿条目 | 稿内宣称 | 实际 | 标记 | 证据 |
 |---|---|---|---|---|
 | §3 crate 划分（17 个） | 目标准备 | 12 个；缺 `harness-format/telemetry/attribution/gate/replay/api/web`；协议层在 `harness-server`，MCP 在 `harness-mcp` | `[spec 部分]` | `ls crates/`、`Cargo.toml` members |
-| §17.1 信封 DAG 字段 | 可用 | 字段/列/序列化齐，`parent_event_id` 写入者 0 | `[code 一半]` | `session/mod.rs:139` `append()` → `None`；`append_with_parent` 无外部调用者 |
+| §17.1 信封 DAG 字段 | 可用 | `parent_event_id` 有真实生产者：`TurnRecorder` 按 §17.1 规则表逐项填，导入路径原样保留，`resolve_event` 能把 id 换回 `seq` | `[code]` | `loop_engine.rs:268` `TurnAnchors` / `parent_for:284`；测试 `dag_parents_follow_the_rule_table`、`harness-persist/tests/dag.rs` |
+| §17.1 `event_id`（v0.23 新增） | §14.3/§15.3/§17.1 的锚点均靠它 | 后端在 append 事务内铸造随机 uuid；`EventDraft.event_id` 让导入路径保留源身份；存量行由迁移按 uuid v5 回填（幂等） | `[code]` | `event/mod.rs:34`、`persist.rs:39` `EventDraft`、`schema.rs:80` V2 + `backfill_event_ids:213`；测试 `harness-persist/tests/migration.rs` |
 | §17.2 13 类会话事件 | 全部 | 11 类 | `[code 一半]` | 缺 `system/message@1`、`session/end-seed@1` |
 | §17.3 13 行编排/治理事件 | 全部 | 9 行有 payload（另 2 个 kind 存在于代码但表内缺行；`update/*@1` 整体缺失） | `[code 一半]` | `payload.rs` kind 共 22 |
 | §17.3 表格完整性 | — | 代码有 `team/assign@1` / `goal/state@1`，表格缺行（前者只在 §14 列出） | 文档欠记 | `payload.rs:522,532` |
-| §17.4 schema 迁移链 / `harness-format` | v0→vN 纯函数重放 | 只有 `@n` 后缀 + `schema.rs` 版本列，无迁移函数/旧日志兼容测试 | `[spec]` | `grep migration crates/harness-persist` |
+| §17.1 `branch` 读回（v0.23 修） | 写而不读 | `event_from_row` 现在读回 `branch` 列 → 非 main 分支不再被读成 main。**仍是 `[code 一半]`**：通道双向可用（`EventDraft.branch` 可写），但运行时无任何分支生产者（§34 未开工）——不得写成“分支已支持” | `[code 一半]` | `sqlite.rs:205`；测试 `harness-persist/tests/dag.rs` 的 branch 往返 |
+| §17.1 `intent_version` / `task_id` 落盘（v0.23 修） | 信封字段 | 旧 `V1_EVENTS` 无 `intent_version` 列 → 进 SQLite 即静默丢失；现 V2 加 `intent_id`/`intent_version` 两列，生产者 = `Session` 粘着归因槽 + orchestration 四个写入方（create/revise intent、transit/assign task） | `[code]` | `schema.rs:80`、`session/mod.rs:176` `set_attribution`；测试 `harness-orchestration/tests/team.rs::task_and_intent_land_in_the_envelope` |
+| §17.4 schema 迁移链 / `harness-format` | v0→vN 纯函数重放 | `schema.rs` 现有 **7 步迁移链** + `POST_MIGRATIONS`（DDL 提交后跑 Rust 回填）+ 存量库升级测试；**但 `harness-format` crate 仍未建，事 件 payload 的 `@n → @(n+1)` 重放函数为 0**（本轮只加列/建表） | `[code 一半]` | `schema.rs:104` `MIGRATIONS`、`:130` `POST_MIGRATIONS`；测试 `harness-persist/tests/migration.rs` |
 | §18 可观测性（trace/指标/审计） | v0.5 必补 | 仅 `tracing` 结构化日志 | `[spec]` | 无 `opentelemetry*` 依赖 |
-| §24.1 RPC 方法（实称 34） | 七组已定 | **12 个已注册**，22 个返回 -32601 | `[code 一半]` | `handlers/mod.rs::dispatch` |
+| §24.1 RPC 方法（实称 34） | 七组已定 | **15 个已注册**（原 12 + `checkpoint/{set,clear,release}`），其余 19 个返回 -32601 | `[code 一半]` | `handlers/mod.rs::dispatch`、`handlers/checkpoint.rs`；测试 `checkpoint_methods_are_routed_not_method_not_found` |
 | §24.2 错误码 1001–1007 | — | 均有产生点 | `[code]` | `codes::` 引用计数≥ 1 |
-| §24.2 错误码 1008–1012 | v0.15 | 只定常量，无使用点 | `[spec]` | `error.rs:39-43`，其余 grep 0 |
+| §24.2 错误码 1008–1012 | v0.15 | **1011 已有产生点**（`session/send` 的 waiting 优先判定 + 挂起超时写进 `turn/end.error.code`）；**1008 / 1009 / 1010 / 1012 仍只定常量、无产生点**，它们前置的 intent/task RPC 组与 §33/§34 未开工 | 1011 `[code]`，其余 `[spec]` | `checkpoint.rs::ensure_accepting_input`、`loop_engine.rs:566,596`、`handlers/session.rs::core_err`；测试 `checkpoint_suspend_release_makes_1011_reachable` |
 | §15.3 `SnapshotStore`/`ReplaySnapshot` | 契约已定 | 类型 0 命中；`replay_snapshots` 建表不写 | `[spec]` | `schema.rs:13` 注释 |
 | §29 `Attribution/Gate/ReplayConfig` | v0.16 新增 | 三段未定义（`IntentConfig` 已定） | `[spec]` | `config.rs` 字段清单 |
-| §26 SDK 扩方法（intent/task/attribution/gate/replay/checkpoint） | v0.15 同步 | 未写，SDK 与已注册 12 方法对齐 | `[spec]`（有意） | `sdk/src/client.ts` |
-| §22.1 `checkpoint_wait` + `agent/pre-checkpoint` | v0.15 | hook 枚举变体存在但从不触发；loop 注释明写 skip | `[code 一半]` | `hooks.rs:25`（唯一命中）、`loop_engine.rs:7` |
+| §26 SDK 扩方法（intent/task/attribution/gate/replay/checkpoint） | v0.15 同步 | 未写：`client.ts` 仍只包装 **12 个方法**，所以与服务端已注册的 15 个**不对齐**（三个 `checkpoint/*` 无 SDK 入口，只能过公开的 `request()` 直发）；本轮只改了类型层（`types.ts` 加 `event_id?`、`intent_version` 从 `unknown` 收窄为 `[string, number]`） | `[spec]`（有意） | `sdk/src/client.ts` grep `checkpoint` = 0、`sdk/src/types.ts:52` |
+| §22.1 `checkpoint_wait` + `agent/pre-checkpoint` | v0.15 | 命中锚点后**原地挂起**（持 turn 槽），三路 `select!`（release / `session.checkpoint_timeout` / cancel），hook 在挂起前真实触发（`Modified` 改写 next、`Reject` 降级为 stop）；armed 检查点落 `checkpoints` 表并在 build 期重挂（§15.2 步 5） | `[code]` | `loop_engine.rs:457` `park_if_armed`、`checkpoint.rs`；测试 `loop_engine.rs` 六路 + `harness-server/tests/e2e.rs` |
 | §16/§27 租户隔离 | M6 | PR-1：scope 树 API + scoped-create + 层级订阅 + 编排继承；PR-2：五个信任边界走 `parse` + SQL 侧可见性过滤 | `[code]` | `harness-server/tests/e2e.rs`、`harness-persist/tests/tenancy.rs` |
 | §30 插件 guest 传入 scope | 插件不可越租 | `read_credential` 现在过 `ScopeId::parse`，但注意 `CapabilityGrant::allows_scope` 是**精确集合匹配**（无通配），guest 本来就只能用 manifest 声明过的 scope——此检查是第二层（纵深防御）。**未做**：manifest 自身声明的 `credential_scopes` 仍不经 §27 校验，所以下述边界只在“声明已合法”前提下成立 | `[code 一半]` | `capability.rs:41`（`credential_scopes.contains(scope)`）、`wasm.rs:109`；补完项：在 `validate()` / manifest 解析处校 `credential_scopes` |
 | §27 M3 legacy 自报 scope | 已标 deprecated | 保留 + 告警，PR-2 后非法值拒绝（1002） | `[code]` | `ws.rs:252` |
@@ -1446,7 +1491,7 @@ pub struct ReplayResult {
 | §5.2 沙箱后端 | 本地/bwrap/远程 exec host | `local` + `bwrap`（Linux），无远程 host | `[code 一半]` | `ls crates/harness-sandbox/src` |
 | §28 内置工具 | bash/fs/web/… | `bash`、`fs_read`、`fs_write`、`fs_list`（无 web） | `[code 一半]` | `ls crates/harness-tools/src/builtin` |
 | §25/§11 OTA 与 `update/*@1` | M7 | 完全未开工 | `[spec]` | 无 `harness-update` |
-| §19 后 6 条契约测试 | v0.16 | 未写 | `[spec]` | 见 §19 对账注 |
+| §19 后 6 条契约测试 | v0.16 | 1 条已写（检查点挂起），5 条仍缺（归因跳转 / 门禁裁决 / 分支对照 / 快照一致性 / 索引重建） | `[code]` × 1，`[spec]` × 5 | 见 §19 v0.23 对账注 |
 | §20 8 项 v0.16 性能目标 | v0.16 | 无可测对象 | `[spec]` | CI `perf` 只跑 M2 基线 |
 | `sdk/` `ui/` `desktop/` 的 CI 覆盖 | §10/§26 | **CI 完全不碰**（无 node/npm 步骤）；`desktop/src-tauri` 无 `Cargo.lock` | 未落地 | `.github/workflows/ci.yml` job 列表 |
 
@@ -1454,11 +1499,11 @@ pub struct ReplayResult {
 
 1. **文档不再领先实现**：本轮（v0.22）已把易误读处标两态。约定：**以后每个里程碑收口必须同步更新 §36**，否则不得声称“已完成”。
 2. **tenancy 已收（M6 PR-1 + PR-2）**：不再扩 tenancy 功面，余下三项收益低，挂到后续：scope 前缀的 wire 形态、持久化索引，以及上表新增的 **manifest `credential_scopes` 的 §27 校验**（把插件边界从“第二层”推到“源头”）。
-3. **协议兑现优先于新增协议**：下一步是 **M6 PR-3**，把已有但不可用的协议面接活，而非再写新 crate 设计（“兑现”按 §36 逐条收）：
-   - `loop_engine` 写事件时真值填 `parent_event_id` / `branch` / `task_id` / `intent_version`（重试指向原事件、子 agent 共享父节点），消除“DAG 死通道”；
-   - 把 `checkpoint/hit@1` 接上 `checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook，让 1011 可达；
-   - 归因/门禁/重放：**先落 `harness-core`/`harness-persist` 模块，不新建 crate**（使用者 2026-12 裁定），验证抽象成立后再拆 crate；
-   - 只有上述三项完成后才补 §26 SDK 方法，避免不可用 API。
+3. **协议兑现优先于新增协议**：上一步是 **M6 PR-3**（v0.23 已落地），把已有但不可用的协议面接活，而非再写新 crate 设计（“兑现”按 §36 逐条收）：
+   - ✅ `loop_engine` 写事件时真值填 `parent_event_id` / `branch` / `task_id` / `intent_version`（重试指向原事件、并行子事件共享父节点），消除“DAG 死通道”——额外先补了 `event_id` 本身（无铸造者 ⇒ 三个锚点无法指向真实事件）；
+   - ✅ 把 `checkpoint/hit@1` 接上 `checkpoint_wait` 挂起点与 `agent/pre-checkpoint` hook，让 1011 可达；
+   - ❌ 归因/门禁/重放：**先落 `harness-core`/`harness-persist` 模块，不新建 crate**（使用者 2026-12 裁定），验证抽象成立后再拆 crate——PR-3 未做（只供了它们依赖的信封真值），归 PR-4/PR-5；
+   - ❌ 只有上述三项完成后才补 §26 SDK 方法，避免不可用 API——因第三项未完，本轮仍不扩 SDK 客户端方法。
 4. **CI 盲区**：`sdk/` + `ui/` 进 `tsc --noEmit` + `vitest run`；`desktop/src-tauri` 先补 `Cargo.lock` 再决定进不进门（原生依赖重）。
 
 ### 36.4 复核方法
@@ -1470,7 +1515,20 @@ ls crates/                                                    # §3
 grep -c 'kind' crates/harness-core/src/event/payload.rs       # §17.2/17.3
 grep -n '"[a-z]*/[a-z]*" =>' crates/harness-server/src/handlers/mod.rs   # §24.1
 grep -rn 'codes::' crates --include=*.rs | grep -v error.rs    # §24.2 可达性
-grep -rn 'append_with_parent' crates --include=*.rs           # DAG 生产者
+grep -rn 'append_with_parent' crates --include=*.rs           # 必须为空：v0.23 已删该 API
+```
+
+v0.23（M6 PR-3）专用复核命令：
+
+```bash
+grep -n '"[a-z]*/[a-z]*" =>' crates/harness-server/src/handlers/mod.rs | wc -l   # §24.1 = 15
+grep -rn 'draft.event_id.unwrap_or_default()' crates --include=*.rs   # event_id 铸造点 = 2（两后端各一处）
+grep -rn 'append_draft\|EventDraft' crates --include=*.rs | wc -l   # 写入通道已接（非死 API）
+grep -rn 'AgentPreCheckpoint' crates --include=*.rs     # §22 hook 真触发（不止 hooks.rs）
+grep -rn 'CHECKPOINT_WAITING' crates --include=*.rs      # 1011 产生点 + 测试
+CARGO_TARGET_DIR=~/.cargo-target-shared cargo test -p harness-persist --test dag --test migration
+CARGO_TARGET_DIR=~/.cargo-target-shared cargo test -p harness-server checkpoint   # 四个 e2e
+git log -1 --format='%s%n%b' | head -3                    # 确认未 bump / 未 tag
 ```
 
 ---
@@ -1478,3 +1536,5 @@ grep -rn 'append_with_parent' crates --include=*.rs           # DAG 生产者
 *文档配套：知识库《deepseek-harness-原理与架构.md》为本设计的事实依据；核心结论——Rust 版 harness 用"强类型事件溯源内核 + trait 化能力边界 + wasm 插件"三者组合，是性能/安全/可扩展的最佳平衡；"同核不同壳 + 三层次接入"使其天然可为其他产品提供底层支持，wasm 插件机制让核心与插件都能 OTA 远程升级；v0.5 评审版补齐上下文管理、凭据/审批/认证、多 Agent 编排、会话恢复、多租户隔离五个系统缺口，并固化事件清单、schema 迁移、可观测性、测试策略与性能目标；v0.7–v0.9 细化 Agent Loop 状态机、工具流水线、RPC 协议、更新状态机、SDK 签名、scope 树、工具 schema、配置 schema 与插件 WIT 接口；v0.10 将 ADE 定为首个平台化落地产品（§31），v0.11–v0.14 完成差距①②③④（事件 DAG 字段、归因索引、门禁运行器、分支重放），v0.15 完成差距⑤（协议面收口：Intent/Task/Checkpoint 类型 + 6 类新事件 + 6 组 RPC + SDK 扩方法），v0.16 完成差距⑥（运行时细节收口：§15 checkpoint 分层与 SnapshotStore 契约 · §32 落盘与恢复 · §19 6 条契约测试 · §20 8 项量化目标 · §29 4 段新配置），v0.17 代码库边界收口（§35 独立仓库 + SDK 双通道 + 正文产品中立化），**ADE Phase 0–2 的 harness 侧全部就绪，协议 · 运行时 · 代码库边界三层闭合，可分别启动两侧实现。***
 
 > **v0.22 尾注修正**：上句“v0.11–v0.14 完成差距①②③④”、“ADE Phase 0–2 全部就绪”指**设计稿定稿**，实现层并不成立：②③④ 对应的 `harness-attribution/gate/replay` 三 crate 与 §15.3 `SnapshotStore` 至今 `[spec]`，§24 只注册了 12/34 个方法，1008–1012 不可达。v0.18–v0.21 的实现进度（M1–M4 与 M5 0.5.0、M6 PR-1）已分别记在头部注记；v0.22 落地 M6 PR-2（`ScopeId::parse` 接信任边界 + SQLite 可见性下推）并新增 §36 作为唯一以代码为准的对账清单——**任何“已就绪”结论以 §36 为准，不以本尾注为准。**
+
+> **v0.23 尾注修正**：上句的两处数字已过时——§24.1 已注册 **15/34**，错误码中 **1011 已可达**（1008 / 1009 / 1010 / 1012 仍不可达）。但“②③④ 三 crate 与 §15.3 `SnapshotStore` 仍 `[spec]`”继续成立：M6 PR-3 只做“兑现”（事件身份 + DAG 真值 + `checkpoint_wait`），未开工归因/门禁/重放。结论仍**以 §36 为准**。

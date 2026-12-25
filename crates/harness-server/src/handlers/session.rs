@@ -7,8 +7,9 @@
 use std::sync::Arc;
 
 use harness_core::error::{codes, CoreError};
+use harness_core::event::payload::EventPayload;
 use harness_core::ids::{ScopeId, SessionId};
-use harness_core::loop_engine::TurnUpdate;
+use harness_core::loop_engine::{TurnOptions, TurnUpdate};
 use harness_core::persist::SessionMeta;
 use serde_json::{json, Value as Json};
 
@@ -89,19 +90,58 @@ pub async fn send(
         .map_err(core_err)?
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
 
+    // §22.1: a turn parked on an armed checkpoint still holds the session slot, but
+    // the caller's next move is `checkpoint/release` rather than a retry — so the
+    // watch is asked before anything that could answer 1007, which is what makes
+    // 1011 observable at all (§19 contract test, §24.2). The refusal is the core's
+    // decision, so no handler can get the waiting-before-busy ordering wrong
+    // independently of the others.
+    let watch = state.watch(id);
+    watch.ensure_accepting_input().map_err(core_err)?;
+
     let engine = state.engine.clone();
-    let mut handle = engine.start_turn(&session, &text);
+    let mut handle = engine.start_turn_opts(
+        &session,
+        &text,
+        TurnOptions {
+            checkpoints: Some(watch),
+            checkpoint_timeout: state.config.session.checkpoint_timeout,
+            ..Default::default()
+        },
+    );
     let note = notifier.clone();
+    let registry = state.checkpoints.clone();
     let session_id = id.to_string();
     // Run the turn off the request path; deltas stream until the channel closes,
     // then the turn is joined so its outcome (and cancellation) is reaped.
     tokio::spawn(async move {
         while let Some(update) = handle.updates.recv().await {
-            if let TurnUpdate::TextDelta { delta, .. } = update {
-                note.notify(
-                    "session/delta",
-                    json!({"session_id": session_id, "delta": delta}),
-                );
+            match update {
+                TurnUpdate::TextDelta { delta, .. } => {
+                    note.notify(
+                        "session/delta",
+                        json!({"session_id": session_id, "delta": delta}),
+                    );
+                }
+                // §14.3: the log is the authority on a hit, so the registry follows
+                // it. Without this a restart could re-arm a gate that was already
+                // answered (§15.2 step 5).
+                TurnUpdate::Event(ev) => {
+                    if let EventPayload::CheckpointHit(hit) = &ev.payload {
+                        let status =
+                            crate::handlers::checkpoint::status_for_transition(hit.transition);
+                        if let Err(e) = registry
+                            .set_checkpoint_status(hit.checkpoint_id, status)
+                            .await
+                        {
+                            tracing::warn!(
+                                error = %e,
+                                "checkpoint registry did not follow the event log"
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let _ = handle.join().await;
@@ -194,6 +234,17 @@ pub(crate) fn core_err(e: CoreError) -> ErrorObject {
         CoreError::Busy => ErrorObject::new(codes::BUSY, "a turn is already running"),
         CoreError::UnknownTool(t) => ErrorObject::new(codes::TOOL_NOT_FOUND, t),
         CoreError::ScopeDenied(s) => ErrorObject::new(codes::SCOPE_DENIED, s),
+        // §22.1: the session is reachable but parked, which is not the same as busy
+        // — the caller has something to release (§24.2).
+        CoreError::CheckpointWaiting(s) => ErrorObject::new(codes::CHECKPOINT_WAITING, s),
+        // Neither has a code of its own in §24.2; both are the caller's bad anchor.
+        CoreError::CheckpointNotFound(s) => ErrorObject::new(
+            jsonrpc_codes::INVALID_PARAMS,
+            format!("no such checkpoint: {s}"),
+        ),
+        CoreError::EventNotFound(s) => {
+            ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, format!("no such event: {s}"))
+        }
         other => ErrorObject::new(jsonrpc_codes::INTERNAL_ERROR, other.to_string()),
     }
 }

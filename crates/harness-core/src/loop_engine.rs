@@ -4,16 +4,45 @@
 //!   Idle → TurnStarted → StepStarted → Requesting → Streaming
 //!        → Evaluating → ToolExec | StepEnded → TurnEnded → Idle
 //!
-//! Skipped: `approval_wait`, `checkpoint_wait` — they land with later
-//! milestones (§13, §22.1). `deriving` / `compacting` are realised by the
-//! §12 budget check in [`AgentLoop::fit_history`].
+//! Still skipped: `approval_wait` — §13 approval is answered on the RPC result
+//! branch (`APPROVAL_REQUIRED` 1004), not by parking a turn. `checkpoint_wait`
+//! (§22.1) has landed: an armed checkpoint parks the turn in place, and
+//! `agent/pre-checkpoint` fires before it suspends. `deriving` / `compacting` are
+//! realised by the §12 budget check in [`AgentLoop::fit_history`].
 //!
 //! The loop owns event emission; it does NOT own HTTP / tool execution —
 //! those are abstracted behind `LlmAdapter` (from `crate::llm`) and
 //! `ToolInvoker` (defined here and implemented in `harness-tools`).
+//!
+//! ## §17.1 DAG parent rule table
+//!
+//! `TurnRecorder` owns the anchors and files every event under exactly one
+//! parent; this table is the authority (§17.1 mirrors it):
+//!
+//! | event | parent |
+//! |---|---|
+//! | `user/message@1` | — (turn root) |
+//! | `turn/start@1` | this turn's `user/message@1` |
+//! | `step/start@1` | previous `step/end@1`, first step: `turn/start@1` |
+//! | `request/context@1` / `request/header@1` | this step's `step/start@1` |
+//! | `assistant/attempt@1` (every attempt of the sync step) | `request/header@1` |
+//! | `assistant/message@1` | this step's `step/start@1` |
+//! | `tool/call@1` | this step's `assistant/message@1` |
+//! | `tool/result@1` | its own `tool/call@1` |
+//! | `step/end@1` | this step's `step/start@1` |
+//! | `compaction/apply@1` | `turn/start@1` |
+//! | `checkpoint/hit@1` | the anchor event that fired it |
+//! | `turn/end@1` | `turn/start@1` |
+//!
+//! Retries are siblings under `request/header@1` rather than a chain: §17.1 calls
+//! them parallel sub-events sharing one parent, and chaining would rewrite a
+//! retried attempt into serial history. Parents are only ever resolved inside one
+//! session — events are sharded by session, so a cross-session id (§34 sub-agent
+//! forks) could not be resolved here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -23,19 +52,22 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{context_hash, ChatMessage};
+use crate::checkpoint::{CheckpointWatch, ReleaseDirective};
 use crate::config::{ContextConfig, LlmConfig, RetryConfig};
 use crate::context::{Budget, CharRatioEstimator, Compaction, TokenEstimator, UsageTracker};
 use crate::error::ErrorInfo;
 use crate::event::payload::{
-    AssistantAttemptPayload, AssistantMessagePayload, AttemptStatus, CompactionApplyPayload,
-    Content, EventPayload, FinishReason, StepStatus, ToolCallPayload, ToolCallRef,
-    ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus,
-    UserMessagePayload,
+    AssistantAttemptPayload, AssistantMessagePayload, AttemptStatus, CheckpointHitPayload,
+    CheckpointNext, CheckpointTransition, CompactionApplyPayload, Content, EventPayload,
+    FinishReason, RequestContextPayload, RequestHeaderPayload, StepStartPayload, StepStatus,
+    ToolCallPayload, ToolCallRef, ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload,
+    TurnStartPayload, TurnStatus, UserMessagePayload,
 };
 use crate::event::SessionEvent;
 use crate::hooks::{HookOutcome, HookPoint, HookRegistry};
-use crate::ids::{AgentId, CompactionId, MessageId, StepId, ToolCallId, TurnId};
+use crate::ids::{AgentId, CompactionId, EventId, MessageId, StepId, ToolCallId, TurnId};
 use crate::llm::{ChatChunk, ChatRequest, LlmAdapter, LlmError, ToolSpec};
+use crate::persist::EventDraft;
 use crate::session::Session;
 
 /// Loop-facing abstraction over the tool registry so `harness-core` does not
@@ -106,14 +138,21 @@ const UPDATE_BUFFER: usize = 256;
 
 /// How [`AgentLoop::run_turn_with`] should drive one turn.
 ///
-/// Both fields are optional: the default is a silent, uncancellable turn, which
-/// is exactly what [`AgentLoop::run_turn`] does.
+/// Every field is optional: the default is a silent, uncancellable turn with no
+/// checkpoints, which is exactly what [`AgentLoop::run_turn`] does.
 #[derive(Default)]
 pub struct TurnOptions {
     /// Live feed of [`TurnUpdate`]; dropped when the turn ends.
     pub updates: Option<mpsc::Sender<TurnUpdate>>,
     /// Observed at every await point inside the turn (§7-2 cancellation).
     pub cancel: CancellationToken,
+    /// Armed anchors for this session (§22.1). `None` means the turn cannot park,
+    /// which is what a plain `run_turn` pays nothing for.
+    pub checkpoints: Option<Arc<CheckpointWatch>>,
+    /// How long a parked turn waits for `checkpoint/release` (§14.3
+    /// `[session].checkpoint_timeout`). `None` parks until a release or a cancel,
+    /// since the turn slot is held either way and only the caller can free it.
+    pub checkpoint_timeout: Option<Duration>,
 }
 
 impl TurnOptions {
@@ -122,6 +161,8 @@ impl TurnOptions {
         Self {
             updates: Some(tx),
             cancel: CancellationToken::new(),
+            checkpoints: None,
+            checkpoint_timeout: None,
         }
     }
 
@@ -130,7 +171,20 @@ impl TurnOptions {
         Self {
             updates: None,
             cancel,
+            checkpoints: None,
+            checkpoint_timeout: None,
         }
+    }
+
+    /// Attach the §22.1 suspension machinery.
+    pub fn with_checkpoints(
+        mut self,
+        watch: Arc<CheckpointWatch>,
+        timeout: Option<Duration>,
+    ) -> Self {
+        self.checkpoints = Some(watch);
+        self.checkpoint_timeout = timeout;
+        self
     }
 }
 
@@ -207,6 +261,92 @@ pub struct AgentLoop {
     pub hooks: Option<Arc<HookRegistry>>,
 }
 
+/// The event identities of the current turn that §17.1 parents are chosen from.
+/// Kept beside the recorder rather than on `AgentLoop`, which is `&self` and
+/// shared by concurrent sessions.
+#[derive(Debug, Default)]
+struct TurnAnchors {
+    user_msg: Option<EventId>,
+    turn_start: Option<EventId>,
+    step_start: Option<EventId>,
+    request_header: Option<EventId>,
+    assistant_msg: Option<EventId>,
+    step_end: Option<EventId>,
+    /// Which `tool/call@1` a `tool/result@1` answers, by call id (§17.1).
+    tool_calls: HashMap<ToolCallId, EventId>,
+    /// Fallback for an event the rule table has no anchor for yet: keeping the
+    /// log connected beats leaving an orphan.
+    last: Option<EventId>,
+}
+
+impl TurnAnchors {
+    /// The §17.1 parent for one payload — the module-header table, in code.
+    fn parent_for(&self, payload: &EventPayload) -> Option<EventId> {
+        match payload {
+            // The turn root has no parent by definition.
+            EventPayload::UserMessage(_) => None,
+            EventPayload::TurnStart(_) => self.user_msg,
+            EventPayload::StepStart(_) => self.step_end.or(self.turn_start),
+            EventPayload::RequestContext(_) | EventPayload::RequestHeader(_) => self.step_start,
+            // All attempts of one synchronous request are siblings (§17.1).
+            EventPayload::AssistantAttempt(_) => self.request_header.or(self.step_start),
+            EventPayload::AssistantMessage(_) => self.step_start,
+            EventPayload::ToolCall(_) => self.assistant_msg.or(self.step_start),
+            EventPayload::ToolResult(p) => self.parent_for_tool_result(p.tool_call_id),
+            EventPayload::StepEnd(_) => self.step_start,
+            EventPayload::CompactionApply(_) | EventPayload::TurnEnd(_) => self.turn_start,
+            _ => self.last,
+        }
+    }
+
+    /// Remember what the event just written is, so later rules can point at it.
+    fn record(&mut self, payload: &EventPayload, id: Option<EventId>) {
+        self.last = id.or(self.last);
+        let Some(id) = id else { return };
+        match payload {
+            EventPayload::UserMessage(_) => self.user_msg = Some(id),
+            EventPayload::TurnStart(_) => self.turn_start = Some(id),
+            EventPayload::StepStart(_) => {
+                self.step_start = Some(id);
+                // Per-step anchors must not leak into the next step, or a
+                // `tool/call@1` would point at the previous message.
+                self.request_header = None;
+                self.assistant_msg = None;
+                self.tool_calls.clear();
+            }
+            EventPayload::RequestHeader(_) => self.request_header = Some(id),
+            EventPayload::AssistantMessage(_) => self.assistant_msg = Some(id),
+            EventPayload::ToolCall(p) => {
+                self.tool_calls.insert(p.tool_call_id, id);
+            }
+            EventPayload::StepEnd(_) => self.step_end = Some(id),
+            _ => {}
+        }
+    }
+
+    /// A `tool/result@1` hangs off the `tool/call@1` it answers.
+    fn parent_for_tool_result(&self, id: ToolCallId) -> Option<EventId> {
+        self.tool_calls
+            .get(&id)
+            .copied()
+            .or(self.assistant_msg)
+            .or(self.step_start)
+    }
+}
+
+/// What a parked checkpoint decided about the turn that was suspended (§22.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointHalt {
+    /// `next = stop`: the turn ends as `stopped`.
+    Stopped,
+    /// Timeout, or the checkpoint was cleared underneath the turn: ends
+    /// `interrupted` with 1011, the conservative branch — letting the run proceed
+    /// on its own would quietly bypass the human gate.
+    Expired,
+    /// The caller cancelled while the turn was parked.
+    Cancelled,
+}
+
 /// Per-turn event collector.
 ///
 /// The loop must stay free of shared mutable state: an `AgentLoop` is `&self`
@@ -216,6 +356,18 @@ struct TurnRecorder<'a> {
     session: &'a Session,
     events: Vec<SessionEvent>,
     updates: TurnPublisher,
+    anchors: TurnAnchors,
+    /// §22.1 machinery, `None` for a turn that cannot park.
+    checkpoints: Option<Arc<CheckpointWatch>>,
+    checkpoint_timeout: Option<Duration>,
+    hooks: Option<Arc<HookRegistry>>,
+    cancel: CancellationToken,
+    /// Set when a parked turn must not continue; `run_turn_inner` drains it at
+    /// the next phase boundary and closes the turn accordingly.
+    halt: Option<CheckpointHalt>,
+    /// The §24.2 code that goes with `halt`, since 1011 (expired) and 3002
+    /// (cancelled) mean different things to the caller.
+    halt_code: Option<i64>,
 }
 
 impl<'a> TurnRecorder<'a> {
@@ -224,16 +376,227 @@ impl<'a> TurnRecorder<'a> {
             session,
             events: Vec::new(),
             updates,
+            anchors: TurnAnchors::default(),
+            checkpoints: None,
+            checkpoint_timeout: None,
+            hooks: None,
+            cancel: CancellationToken::new(),
+            halt: None,
+            halt_code: None,
         }
     }
 
-    /// Append one event to the durable log, remember it for this turn and
-    /// mirror it to any live watcher.
-    async fn emit(&mut self, payload: EventPayload) -> Result<SessionEvent, LoopError> {
-        let ev = self.session.append(payload).await?;
+    /// Wire the §22.1 suspension into the recorder (called by `run_turn_inner`
+    /// only when the turn was given a watch).
+    fn with_checkpoint_context(
+        mut self,
+        checkpoints: Option<Arc<CheckpointWatch>>,
+        timeout: Option<Duration>,
+        hooks: Option<Arc<HookRegistry>>,
+        cancel: &CancellationToken,
+    ) -> Self {
+        self.checkpoints = checkpoints;
+        self.checkpoint_timeout = timeout;
+        self.hooks = hooks;
+        self.cancel = cancel.clone();
+        self
+    }
+
+    /// Append one event to the durable log under the §17.1 parent the rule table
+    /// picks, remember it for this turn and mirror it to any live watcher.
+    ///
+    /// The §22.1 checkpoint test runs *before* the write and is made against the
+    /// event that is already last in the log: `checkpoint/set` can only name an id
+    /// the caller read back, so arming always races the turn. Testing the pending
+    /// anchor at the next write is what keeps a checkpoint armed a moment after its
+    /// anchor landed able to hold the run (§22.1 / D6).
+    async fn emit(&mut self, payload: EventPayload) -> Result<(), LoopError> {
+        self.park_if_armed().await?;
+        // A checkpoint that resolved to stop / cleared while we were parked owns the
+        // rest of the turn: the loop drains the halt at its next boundary and closes
+        // the turn, so nothing further belongs on the log (§22.1).
+        if self.halt.is_some() {
+            return Ok(());
+        }
+        let parent = self.anchors.parent_for(&payload);
+        self.emit_raw(payload, parent).await?;
+        Ok(())
+    }
+
+    /// Write the event without consulting the checkpoints, so the
+    /// `checkpoint/hit@1` records cannot each trigger another suspension.
+    async fn emit_raw(
+        &mut self,
+        payload: EventPayload,
+        parent: Option<EventId>,
+    ) -> Result<SessionEvent, LoopError> {
+        let ev = self
+            .session
+            .append_draft(
+                payload.clone(),
+                &EventDraft {
+                    parent,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.anchors.record(&payload, ev.event_id);
         self.events.push(ev.clone());
         self.updates.publish(TurnUpdate::Event(ev.clone())).await;
         Ok(ev)
+    }
+
+    /// §22.1 / D6: an armed checkpoint naming the last event in the log suspends
+    /// the turn before the next event is written. The turn slot and the cancel
+    /// token stay held, which is what makes releasing it continue the original
+    /// path instead of restarting one (§22.1).
+    ///
+    /// A release carrying an instruction is filed as one `user/message@1` under the
+    /// anchor; a stop, an expiry or a cancel records the cleared checkpoint and sets
+    /// the halt [`AgentLoop::run_turn_inner`] drains at its next boundary.
+    async fn park_if_armed(&mut self) -> Result<(), LoopError> {
+        let Some(watch) = self.checkpoints.clone() else {
+            return Ok(());
+        };
+        let Some(at) = self.anchors.last else {
+            return Ok(());
+        };
+        let Some(cp) = watch.take_hit(at) else {
+            return Ok(());
+        };
+        // §22 `agent/pre-checkpoint` runs before suspending, so a policy can
+        // answer the checkpoint (`Modified` rewrites `next`) or veto the run
+        // (`Reject` downgrades the park to a stop).
+        let decided = match &self.hooks {
+            Some(reg) => match reg
+                .run(
+                    HookPoint::AgentPreCheckpoint,
+                    json!({
+                        "checkpoint_id": cp.id.to_string(),
+                        "at_event_id": at.to_string(),
+                        "next": "hold",
+                    }),
+                )
+                .await
+            {
+                HookOutcome::Reject(_) => Some(ParkOutcome::Stop),
+                HookOutcome::Modified(d) => directive_from_json(&d),
+                HookOutcome::Proceed => None,
+            },
+            None => None,
+        };
+        let hook_decided = decided.is_some();
+        self.emit_raw(
+            EventPayload::CheckpointHit(CheckpointHitPayload {
+                checkpoint_id: cp.id,
+                at_event_id: at,
+                transition: CheckpointTransition::Hit,
+                actor: cp.created_by,
+                next: Some(CheckpointNext::Hold),
+            }),
+            Some(at),
+        )
+        .await?;
+        let outcome = match decided {
+            Some(d) => d,
+            None => await_release(&watch, cp.id, self.checkpoint_timeout, &self.cancel).await,
+        };
+        match outcome {
+            ParkOutcome::Advance { text } => {
+                // The release itself belongs on the log: a replay has to show that
+                // a human let this run through, not that it never stopped (§5.1).
+                self.emit_raw(
+                    EventPayload::CheckpointHit(CheckpointHitPayload {
+                        checkpoint_id: cp.id,
+                        at_event_id: at,
+                        transition: CheckpointTransition::Released,
+                        actor: cp.created_by,
+                        next: Some(CheckpointNext::Advance),
+                    }),
+                    Some(at),
+                )
+                .await?;
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    let root = self.anchors.user_msg;
+                    self.emit_raw(
+                        EventPayload::UserMessage(UserMessagePayload {
+                            message_id: MessageId::new(),
+                            content: Content::text(text),
+                            attachments: Vec::new(),
+                        }),
+                        Some(at),
+                    )
+                    .await?;
+                    // The turn keeps the root that opened it, or a later
+                    // `turn/start@1` would be re-parented onto an inserted
+                    // instruction (§17.1).
+                    self.anchors.user_msg = root;
+                }
+            }
+            ParkOutcome::Stop => {
+                // The suspension is resolved without letting the run continue. A
+                // human said `next = stop`, so the log says the checkpoint was
+                // released; a `agent/pre-checkpoint` veto cleared it instead, because
+                // nobody was ever asked (§22.1, §22).
+                let transition = if hook_decided {
+                    CheckpointTransition::Cleared
+                } else {
+                    CheckpointTransition::Released
+                };
+                self.emit_raw(
+                    EventPayload::CheckpointHit(CheckpointHitPayload {
+                        checkpoint_id: cp.id,
+                        at_event_id: at,
+                        transition,
+                        actor: cp.created_by,
+                        next: Some(CheckpointNext::Hold),
+                    }),
+                    Some(at),
+                )
+                .await?;
+                // Nothing will release this checkpoint any more.
+                watch.clear(cp.id);
+                self.halt = Some(CheckpointHalt::Stopped);
+                self.halt_code = Some(crate::error::codes::TURN_CANCELLED);
+            }
+            ParkOutcome::Expired | ParkOutcome::Cancelled => {
+                let code = if outcome == ParkOutcome::Cancelled {
+                    crate::error::codes::TURN_CANCELLED
+                } else {
+                    crate::error::codes::CHECKPOINT_WAITING
+                };
+                self.emit_raw(
+                    EventPayload::CheckpointHit(CheckpointHitPayload {
+                        checkpoint_id: cp.id,
+                        at_event_id: at,
+                        transition: CheckpointTransition::Cleared,
+                        actor: cp.created_by,
+                        // Nothing is going to release it now (§14.3).
+                        next: Some(CheckpointNext::Hold),
+                    }),
+                    Some(at),
+                )
+                .await?;
+                watch.clear(cp.id);
+                self.halt = Some(match outcome {
+                    ParkOutcome::Cancelled => CheckpointHalt::Cancelled,
+                    _ => CheckpointHalt::Expired,
+                });
+                self.halt_code = Some(code);
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the terminal state a parked turn decided on, if any.
+    fn take_halt(&mut self) -> Option<(CheckpointHalt, i64)> {
+        let halt = self.halt.take()?;
+        let code = self.halt_code.take().unwrap_or(match halt {
+            CheckpointHalt::Stopped => crate::error::codes::TURN_CANCELLED,
+            CheckpointHalt::Expired => crate::error::codes::CHECKPOINT_WAITING,
+            CheckpointHalt::Cancelled => crate::error::codes::TURN_CANCELLED,
+        });
+        Some((halt, code))
     }
 
     async fn publish(&self, update: TurnUpdate) {
@@ -243,6 +606,105 @@ impl<'a> TurnRecorder<'a> {
     fn into_events(self) -> Vec<SessionEvent> {
         self.events
     }
+}
+
+/// What waiting for a decision produced (§22.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParkOutcome {
+    Advance { text: Option<String> },
+    Stop,
+    Expired,
+    Cancelled,
+}
+
+/// Read a hook's answer out of its (arbitrary) JSON payload: `next` is
+/// `advance` / `stop` / `hold`, with `text` carried along for the insert.
+fn directive_from_json(v: &JsonValue) -> Option<ParkOutcome> {
+    match v.get("next").and_then(|n| n.as_str()) {
+        Some("advance") => Some(ParkOutcome::Advance {
+            text: v.get("text").and_then(|t| t.as_str()).map(str::to_string),
+        }),
+        Some("stop") => Some(ParkOutcome::Stop),
+        // Anything else — including `hold` and a payload that says nothing —
+        // leaves the checkpoint to a human (§22.1).
+        _ => None,
+    }
+}
+
+/// Three-way wait (§22.1 / D7): a release, the configured timeout, or a cancel.
+/// `biased` so neither a pending release nor a cancel loses to the timer by
+/// accident when several resolve together.
+async fn await_release(
+    watch: &Arc<CheckpointWatch>,
+    id: crate::ids::CheckpointId,
+    timeout: Option<Duration>,
+    cancel: &CancellationToken,
+) -> ParkOutcome {
+    let decided = watch.await_decision(id);
+    let mapped = async {
+        decided
+            .await
+            .map(to_park_outcome)
+            .unwrap_or(ParkOutcome::Expired)
+    };
+    match timeout {
+        Some(d) => tokio::select! {
+            biased;
+            out = mapped => out,
+            _ = cancel.cancelled() => ParkOutcome::Cancelled,
+            _ = tokio::time::sleep(d) => ParkOutcome::Expired,
+        },
+        None => tokio::select! {
+            biased;
+            out = mapped => out,
+            _ = cancel.cancelled() => ParkOutcome::Cancelled,
+        },
+    }
+}
+
+fn to_park_outcome(d: ReleaseDirective) -> ParkOutcome {
+    match d {
+        ReleaseDirective::Advance { text } => ParkOutcome::Advance { text },
+        ReleaseDirective::Stop => ParkOutcome::Stop,
+        // Cleared underneath the turn: the conservative branch, never an
+        // automatic proceed.
+        ReleaseDirective::Abandon => ParkOutcome::Expired,
+    }
+}
+
+/// §22.1: turn the halt a parked checkpoint produced into the terminal state the
+/// loop must write, closing an in-flight step first so the log stays well-formed
+/// (§15.2 "no dangling turn", and the same rule for its steps).
+async fn drain_halt(
+    rec: &mut TurnRecorder<'_>,
+    open_step: Option<StepId>,
+) -> Result<Option<(TurnStatus, ErrorInfo)>, LoopError> {
+    let Some((halt, code)) = rec.take_halt() else {
+        return Ok(None);
+    };
+    let (status, message, retryable) = match halt {
+        CheckpointHalt::Stopped => (
+            TurnStatus::Stopped,
+            "turn stopped at a checkpoint (§22.1 next=stop)",
+            false,
+        ),
+        CheckpointHalt::Expired => (
+            TurnStatus::Interrupted,
+            "checkpoint wait timed out (§14.3 checkpoint_timeout)",
+            true,
+        ),
+        CheckpointHalt::Cancelled => (
+            TurnStatus::Interrupted,
+            "turn cancelled while parked on a checkpoint",
+            true,
+        ),
+    };
+    if let Some(step_id) = open_step {
+        let parent = rec.anchors.step_start;
+        rec.emit_raw(step_end(step_id, 0, StepStatus::Cancelled), parent)
+            .await?;
+    }
+    Ok(Some((status, ErrorInfo::new(code, message, retryable))))
 }
 
 /// Optional live sink for one turn.
@@ -371,13 +833,31 @@ impl AgentLoop {
             Some(tx) => TurnPublisher::live(tx),
             None => TurnPublisher::silent(),
         };
-        self.run_turn_inner(session, user_input, updates, &opts.cancel)
-            .await
+        self.run_turn_inner(
+            session,
+            user_input,
+            updates,
+            &opts.cancel,
+            opts.checkpoints,
+            opts.checkpoint_timeout,
+        )
+        .await
     }
 
     /// Spawn the turn so the caller can consume updates as they arrive and
     /// cancel while it runs (§7-2 streaming + cancellation).
     pub fn start_turn(&self, session: &Arc<Session>, user_input: &str) -> TurnHandle {
+        self.start_turn_opts(session, user_input, TurnOptions::default())
+    }
+
+    /// [`AgentLoop::start_turn`] with the §22.1 checkpoint context attached.
+    /// The caller's `updates` / `cancel` are replaced by the handle's own.
+    pub fn start_turn_opts(
+        &self,
+        session: &Arc<Session>,
+        user_input: &str,
+        base: TurnOptions,
+    ) -> TurnHandle {
         let (tx, rx) = mpsc::channel(UPDATE_BUFFER);
         let cancel = CancellationToken::new();
         let engine = self.clone();
@@ -392,6 +872,8 @@ impl AgentLoop {
                     TurnOptions {
                         updates: Some(tx),
                         cancel: token,
+                        checkpoints: base.checkpoints,
+                        checkpoint_timeout: base.checkpoint_timeout,
                     },
                 )
                 .await
@@ -409,10 +891,17 @@ impl AgentLoop {
         user_input: &str,
         updates: TurnPublisher,
         cancel: &CancellationToken,
+        checkpoints: Option<Arc<CheckpointWatch>>,
+        checkpoint_timeout: Option<Duration>,
     ) -> Result<TurnOutcome, LoopError> {
         let turn_id = TurnId::new();
         let user_msg_id = MessageId::new();
-        let mut rec = TurnRecorder::new(session, updates);
+        let mut rec = TurnRecorder::new(session, updates).with_checkpoint_context(
+            checkpoints,
+            checkpoint_timeout,
+            self.hooks.clone(),
+            cancel,
+        );
 
         // 1. append user/message@1
         rec.emit(EventPayload::UserMessage(UserMessagePayload {
@@ -442,6 +931,13 @@ impl AgentLoop {
         let mut compacted = false;
 
         loop {
+            // §22.1: a checkpoint that parked on `user/message@1`, `turn/start@1`
+            // or the previous step's `step/end@1` ends the turn here.
+            if let Some((halt_status, halt_err)) = drain_halt(&mut rec, None).await? {
+                status = halt_status;
+                err_info = Some(halt_err);
+                break;
+            }
             step_count += 1;
             if step_count > self.max_steps_per_turn {
                 status = TurnStatus::Error;
@@ -475,13 +971,11 @@ impl AgentLoop {
             }
 
             let step_id = StepId::new();
-            rec.emit(EventPayload::StepStart(
-                crate::event::payload::StepStartPayload {
-                    turn_id,
-                    step_id,
-                    model: self.model.clone(),
-                },
-            ))
+            rec.emit(EventPayload::StepStart(StepStartPayload {
+                turn_id,
+                step_id,
+                model: self.model.clone(),
+            }))
             .await?;
 
             // 3. request/context@1 (context_hash = stable hash of history len + last seq)
@@ -490,25 +984,30 @@ impl AgentLoop {
             let ctx_msg_ids: Vec<MessageId> = (0..history.len())
                 .map(|i| MessageId::from_uuid(uuid::Uuid::from_u128(i as u128)))
                 .collect();
-            rec.emit(EventPayload::RequestContext(
-                crate::event::payload::RequestContextPayload {
-                    step_id,
-                    context_hash: ctx_hash,
-                    messages: ctx_msg_ids,
-                    tokens,
-                },
-            ))
+            rec.emit(EventPayload::RequestContext(RequestContextPayload {
+                step_id,
+                context_hash: ctx_hash,
+                messages: ctx_msg_ids,
+                tokens,
+            }))
             .await?;
-            rec.emit(EventPayload::RequestHeader(
-                crate::event::payload::RequestHeaderPayload {
-                    step_id,
-                    model: self.model.clone(),
-                    provider: self.llm.name().to_string(),
-                    max_tokens: self.max_tokens,
-                    budget_before: tokens,
-                },
-            ))
+            rec.emit(EventPayload::RequestHeader(RequestHeaderPayload {
+                step_id,
+                model: self.model.clone(),
+                provider: self.llm.name().to_string(),
+                max_tokens: self.max_tokens,
+                budget_before: tokens,
+            }))
             .await?;
+
+            // §22.1: a checkpoint that parked on `step/start@1` or on the request
+            // records is answered before the request is paid for, and the open step
+            // is closed so nothing dangles (§15.2).
+            if let Some((halt_status, halt_err)) = drain_halt(&mut rec, Some(step_id)).await? {
+                status = halt_status;
+                err_info = Some(halt_err);
+                break;
+            }
 
             // 4. call the LLM, retrying transient failures and stopping on a
             // cancellation request (§7-2). Every attempt that did not yield the
@@ -559,6 +1058,14 @@ impl AgentLoop {
                 tool_calls: tool_refs.clone(),
             }))
             .await?;
+
+            // §22.1: a checkpoint may have parked on the step's own events; the
+            // in-flight step is closed so nothing dangles (§15.2).
+            if let Some((halt_status, halt_err)) = drain_halt(&mut rec, Some(step_id)).await? {
+                status = halt_status;
+                err_info = Some(halt_err);
+                break;
+            }
 
             // 6. no tool calls → step/end + turn/end
             if tool_refs.is_empty() {
@@ -769,6 +1276,13 @@ impl AgentLoop {
                 compacted |= applied;
             } else {
                 history = session.derive_history().await?;
+            }
+
+            // §22.1: a checkpoint parked on a `tool/call@1` / `tool/result@1`.
+            if let Some((halt_status, halt_err)) = drain_halt(&mut rec, Some(step_id)).await? {
+                status = halt_status;
+                err_info = Some(halt_err);
+                break;
             }
 
             rec.emit(step_end(
@@ -1179,8 +1693,9 @@ fn tool_result_event(tool_call_id: ToolCallId, outcome: &InvokeOutcome) -> Event
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::Checkpoint;
     use crate::config::RetryConfig;
-    use crate::ids::SessionId;
+    use crate::ids::{ContentRef, SessionId};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -1308,6 +1823,191 @@ mod tests {
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_results.len(), 1);
         assert_eq!(out.steps, 2);
+    }
+
+    fn kinds(ev: &[SessionEvent]) -> Vec<&'static str> {
+        ev.iter().map(|e| e.payload.kind()).collect()
+    }
+
+    /// The nth event of one kind, by wire name (§17.2).
+    fn event_at<'a>(ev: &'a [SessionEvent], kind: &str, n: usize) -> &'a SessionEvent {
+        ev.iter()
+            .filter(|e| e.payload.kind() == kind)
+            .nth(n)
+            .unwrap_or_else(|| panic!("no {kind} #{n} in {:?}", kinds(ev)))
+    }
+
+    /// §17.1: the loop is the only producer of DAG parents, so a real tool turn has
+    /// to land every row of the rule table — including the second step hanging off
+    /// the first `step/end@1` and a `tool/result@1` answering its own call.
+    #[tokio::test]
+    async fn dag_parents_follow_the_rule_table() {
+        let session = session().await;
+        let tcid = ToolCallId::new();
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![
+                vec![
+                    ChatChunk::ToolCallStart {
+                        tool_call_id: tcid,
+                        name: "fs.read".into(),
+                    },
+                    ChatChunk::ToolCallArgsDelta {
+                        tool_call_id: tcid,
+                        delta: "{\"path\":\"x.txt\"}".into(),
+                    },
+                    ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                    ChatChunk::Done,
+                ],
+                vec![ChatChunk::TextDelta("done".into()), ChatChunk::Done],
+            ]),
+        });
+        let engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default());
+        let out = engine.run_turn(&session, "read x.txt").await.unwrap();
+        let ev = out.events.as_slice();
+
+        // Parenting needs an identity on every row, and it must not have cost the
+        // dense seq space anything (§17.1).
+        assert!(
+            ev.iter().all(|e| e.event_id.is_some()),
+            "a backend-appended event always carries an id"
+        );
+        assert_eq!(
+            ev.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+            (1..=ev.len() as u64).collect::<Vec<u64>>()
+        );
+        let id = |kind: &str, n: usize| event_at(ev, kind, n).event_id.expect("id checked above");
+        let parent = |kind: &str, n: usize| event_at(ev, kind, n).parent_event_id;
+
+        assert_eq!(parent("user/message@1", 0), None, "the turn root");
+        assert_eq!(parent("turn/start@1", 0), Some(id("user/message@1", 0)));
+        assert_eq!(
+            parent("step/start@1", 0),
+            Some(id("turn/start@1", 0)),
+            "the first step hangs off turn/start"
+        );
+        assert_eq!(
+            parent("step/start@1", 1),
+            Some(id("step/end@1", 0)),
+            "a later step hangs off the previous step/end"
+        );
+        assert_eq!(parent("request/context@1", 0), Some(id("step/start@1", 0)));
+        assert_eq!(parent("request/header@1", 0), Some(id("step/start@1", 0)));
+        assert_eq!(
+            parent("assistant/message@1", 0),
+            Some(id("step/start@1", 0))
+        );
+        assert_eq!(parent("tool/call@1", 0), Some(id("assistant/message@1", 0)));
+        assert_eq!(parent("tool/result@1", 0), Some(id("tool/call@1", 0)));
+        assert_eq!(parent("step/end@1", 0), Some(id("step/start@1", 0)));
+        assert_eq!(parent("step/end@1", 1), Some(id("step/start@1", 1)));
+        assert_eq!(parent("turn/end@1", 0), Some(id("turn/start@1", 0)));
+
+        // Every parent is an event of the same session written earlier, so the log
+        // is a history rather than a forecast (§17.1) and nothing dangles.
+        for e in ev {
+            let Some(p) = e.parent_event_id else { continue };
+            let pe = ev
+                .iter()
+                .find(|c| c.event_id == Some(p))
+                .unwrap_or_else(|| panic!("parent {p} of seq {} is not in the turn", e.seq));
+            assert_eq!(pe.session_id, e.session_id);
+            assert!(pe.seq < e.seq, "parent of seq {} sits at {}", e.seq, pe.seq);
+        }
+        // The recorder reported exactly what the log holds.
+        assert_eq!(session.read_all().await.unwrap().len(), ev.len());
+    }
+
+    /// §17.1: retries are parallel sub-events sharing one parent, so every
+    /// `assistant/attempt@1` of a step is a sibling under that step's
+    /// `request/header@1` — chaining them would rewrite a retry into serial history.
+    #[tokio::test]
+    async fn retried_attempts_are_siblings_under_the_request_header() {
+        let s = session().await;
+        let errs = (0..3)
+            .map(|_| LlmError::Provider("HTTP 503: unavailable".into()))
+            .collect();
+        let llm = Arc::new(FailingLlm::many(errs, "never"));
+        let engine = AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default())
+            .with_retry(fast_retry());
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+        let ev = out.events.as_slice();
+
+        let header = event_at(ev, "request/header@1", 0)
+            .event_id
+            .expect("appended through a backend");
+        let tried: Vec<_> = ev
+            .iter()
+            .filter(|e| e.payload.kind() == "assistant/attempt@1")
+            .collect();
+        assert_eq!(tried.len(), 3);
+        assert!(
+            tried.iter().all(|e| e.parent_event_id == Some(header)),
+            "every attempt shares the one request header parent"
+        );
+        assert_eq!(
+            event_at(ev, "step/end@1", 0).parent_event_id,
+            event_at(ev, "step/start@1", 0).event_id,
+            "the step still closes under its own start"
+        );
+    }
+
+    /// The rows a scripted turn cannot reach on its own — a fold and a checkpoint
+    /// hit — asserted against the same table, plus the fallback that keeps an
+    /// unmodelled kind connected instead of orphaned.
+    #[test]
+    fn the_anchor_table_covers_every_row() {
+        let (user, start, step, header, msg, end, last) = (
+            EventId::new(),
+            EventId::new(),
+            EventId::new(),
+            EventId::new(),
+            EventId::new(),
+            EventId::new(),
+            EventId::new(),
+        );
+        let anchors = TurnAnchors {
+            user_msg: Some(user),
+            turn_start: Some(start),
+            step_start: Some(step),
+            request_header: Some(header),
+            assistant_msg: Some(msg),
+            step_end: Some(end),
+            tool_calls: HashMap::new(),
+            last: Some(last),
+        };
+        let compaction = EventPayload::CompactionApply(CompactionApplyPayload {
+            compaction_id: CompactionId::new("cmp_0_1"),
+            strategy: crate::event::payload::CompactionStrategy::Basic,
+            range: (1, 2),
+            summary_ref: ContentRef::new("cmp"),
+            saved_tokens: 10,
+        });
+        assert_eq!(anchors.parent_for(&compaction), Some(start));
+        let hit = EventPayload::CheckpointHit(CheckpointHitPayload {
+            checkpoint_id: crate::ids::CheckpointId::new(),
+            at_event_id: last,
+            transition: CheckpointTransition::Hit,
+            actor: crate::ids::ActorId::new(),
+            next: Some(CheckpointNext::Hold),
+        });
+        // A hit is filed by `park_if_armed` with an explicit parent (the anchor),
+        // so the table only has to keep it connected if that is ever relaxed.
+        assert_eq!(anchors.parent_for(&hit), Some(last));
+        let task = EventPayload::TaskState(crate::event::payload::TaskStatePayload {
+            task_id: crate::ids::TaskId::new(),
+            from: crate::event::payload::TaskStatus::Pending,
+            to: crate::event::payload::TaskStatus::Running,
+            reason: None,
+            actor: crate::ids::ActorId::new(),
+        });
+        assert_eq!(anchors.parent_for(&task), Some(last));
+        // The roots of a fresh turn stay roots even once anchors exist.
+        let user_row = EventPayload::UserMessage(UserMessagePayload {
+            message_id: MessageId::new(),
+            content: Content::text("x"),
+            attachments: Vec::new(),
+        });
+        assert_eq!(anchors.parent_for(&user_row), None);
     }
 
     /// Stateless adapter that echoes back the newest user message. Lets a test
@@ -2029,5 +2729,374 @@ mod tests {
             out.events.last().unwrap().payload,
             EventPayload::TurnEnd(_)
         ));
+    }
+
+    // ---------------------------------------------------------------------------
+    // §22.1 checkpoint_wait
+    // ---------------------------------------------------------------------------
+
+    /// An adapter whose stream does not start until the test opens the gate, so the
+    /// turn is provably mid-flight while a checkpoint gets armed.
+    struct GatedLlm {
+        gate: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for GatedLlm {
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+        async fn chat_stream(
+            &self,
+            _req: ChatRequest,
+        ) -> Result<crate::llm::ChunkStream<'static>, LlmError> {
+            let gate = self.gate.clone();
+            Ok(Box::pin(futures::stream::unfold(0u32, move |i| {
+                let mut gate = gate.clone();
+                async move {
+                    match i {
+                        0 => {
+                            if !*gate.borrow_and_update() && gate.changed().await.is_err() {
+                                return None;
+                            }
+                            Some((Ok(ChatChunk::TextDelta("after the gate".into())), 1))
+                        }
+                        1 => Some((Ok(ChatChunk::Done), 2)),
+                        _ => None,
+                    }
+                }
+            })))
+        }
+    }
+
+    fn hit_transition(ev: &SessionEvent) -> Option<CheckpointTransition> {
+        match &ev.payload {
+            EventPayload::CheckpointHit(p) => Some(p.transition),
+            _ => None,
+        }
+    }
+
+    /// A turn parked on a checkpoint naming its own `request/header@1`. The anchor is
+    /// written before the parking happens, which is all a random id can name (§22.1 /
+    /// D6); the turn then holds its slot and cancel token while it waits (§22.1 / D7).
+    struct Parked {
+        session: Arc<Session>,
+        watch: Arc<CheckpointWatch>,
+        handle: Option<TurnHandle>,
+        anchor: EventId,
+        checkpoint: crate::ids::CheckpointId,
+    }
+
+    impl Parked {
+        async fn arm(
+            hooks: Option<Arc<crate::hooks::HookRegistry>>,
+            timeout: Option<Duration>,
+        ) -> Parked {
+            let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+            let mut engine = AgentLoop::new(
+                Arc::new(GatedLlm { gate: gate_rx }),
+                Arc::new(FixedTools),
+                &LlmConfig::default(),
+            );
+            if let Some(reg) = hooks {
+                engine = engine.with_hooks(reg);
+            }
+            let session = Arc::new(session().await);
+            let watch = Arc::new(CheckpointWatch::new());
+            let mut handle = engine.start_turn_opts(
+                &session,
+                "ping",
+                TurnOptions::default().with_checkpoints(watch.clone(), timeout),
+            );
+            // Read as far as the anchor, arm on it, then let the request finish: the
+            // next append is where the run has to stop.
+            let anchor = loop {
+                let up = handle.updates.recv().await.expect("turn ended early");
+                if let TurnUpdate::Event(ev) = up {
+                    if ev.payload.kind() == "request/header@1" {
+                        break ev.event_id.expect("the backend mints ids");
+                    }
+                }
+            };
+            let cp = Checkpoint::armed(session.id(), anchor, crate::ids::ActorId::new());
+            let checkpoint = cp.id;
+            watch.arm(cp);
+            let _ = gate_tx.send(true);
+            // Wait until the suspension is on the log, so a release cannot overtake
+            // the park.
+            loop {
+                let up = handle.updates.recv().await.expect("turn ended early");
+                if let TurnUpdate::Event(ev) = up {
+                    if ev.payload.kind() == "checkpoint/hit@1" {
+                        break;
+                    }
+                }
+            }
+            // Whether the turn is still parked once this returns depends on who
+            // answers: a `agent/pre-checkpoint` decision resolves the wait before the
+            // hit event is even observed here, so the release-based helpers assert on
+            // the slot themselves.
+            Self {
+                session,
+                watch,
+                handle: Some(handle),
+                anchor,
+                checkpoint,
+            }
+        }
+
+        fn take_handle(&mut self) -> TurnHandle {
+            self.handle.take().expect("the turn was already joined")
+        }
+
+        async fn release(mut self, directive: ReleaseDirective) -> TurnOutcome {
+            assert!(
+                self.watch.release(self.checkpoint, directive),
+                "a turn is parked on this checkpoint"
+            );
+            let handle = self.take_handle();
+            drain_and_join(handle).await
+        }
+
+        /// The turn resolves on its own: a hook answered it, or the wait expires.
+        async fn resolve(mut self) -> TurnOutcome {
+            let handle = self.take_handle();
+            drain_and_join(handle).await
+        }
+
+        async fn cancel(mut self) -> TurnOutcome {
+            let handle = self.take_handle();
+            handle.cancel();
+            drain_and_join(handle).await
+        }
+    }
+
+    async fn drain_and_join(mut handle: TurnHandle) -> TurnOutcome {
+        while handle.updates.recv().await.is_some() {}
+        handle.join().await.expect("the turn task failed")
+    }
+
+    /// §22.1: a release with `next = insert` continues the *same* turn — the parked
+    /// step is not closed and restarted — and files the instruction as one
+    /// `user/message@1` under the anchor, between `hit` and `released`.
+    #[tokio::test]
+    async fn checkpoint_release_with_insert_continues_the_original_turn() {
+        let parked = Parked::arm(None, None).await;
+        let anchor = parked.anchor;
+        let session = parked.session.clone();
+        let out = parked
+            .release(ReleaseDirective::Advance {
+                text: Some("use the shorter path".into()),
+            })
+            .await;
+
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.final_text, "after the gate");
+        assert_eq!(out.steps, 1, "the parked turn finished the step it was in");
+        let ev = out.events.as_slice();
+        let hits: Vec<_> = ev
+            .iter()
+            .filter(|e| e.payload.kind() == "checkpoint/hit@1")
+            .collect();
+        assert_eq!(hits.len(), 2, "hit then released, both under the anchor");
+        assert_eq!(
+            hits.iter().map(|e| hit_transition(e)).collect::<Vec<_>>(),
+            vec![
+                Some(CheckpointTransition::Hit),
+                Some(CheckpointTransition::Released)
+            ]
+        );
+        assert!(hits.iter().all(|e| e.parent_event_id == Some(anchor)));
+        // The instruction landed as a user message hanging off the anchor, and it is
+        // not the turn's root: `turn/start@1` still points at the original input.
+        assert_eq!(event_count(ev, "user/message@1"), 2);
+        let inserted = event_at(ev, "user/message@1", 1);
+        assert_eq!(inserted.parent_event_id, Some(anchor));
+        assert_eq!(
+            inserted.payload.kind(),
+            "user/message@1",
+            "the release text is on the log"
+        );
+        assert_eq!(
+            event_at(ev, "turn/start@1", 0).parent_event_id,
+            event_at(ev, "user/message@1", 0).event_id
+        );
+        // Nothing was skipped: the assistant answer that the park delayed still came,
+        // after the release rather than before it.
+        let assistant = event_at(ev, "assistant/message@1", 0);
+        assert!(
+            assistant.seq > event_at(ev, "checkpoint/hit@1", 1).seq,
+            "the parked event is written after the release"
+        );
+        assert_eq!(session.read_all().await.unwrap().len(), ev.len());
+        assert_eq!(
+            ev.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+            (1..=ev.len() as u64).collect::<Vec<u64>>()
+        );
+    }
+
+    fn event_count(ev: &[SessionEvent], kind: &str) -> usize {
+        ev.iter().filter(|e| e.payload.kind() == kind).count()
+    }
+
+    /// §22.1: `next = stop` ends the turn as `stopped` without writing the event the
+    /// turn was about to append, and closes the open step (§15.2).
+    #[tokio::test]
+    async fn checkpoint_release_with_stop_ends_the_turn_stopped() {
+        let parked = Parked::arm(None, None).await;
+        let out = parked.release(ReleaseDirective::Stop).await;
+
+        let ev = out.events.as_slice();
+        assert_eq!(out.status, TurnStatus::Stopped);
+        assert_eq!(
+            out.error.as_ref().unwrap().code,
+            crate::error::codes::TURN_CANCELLED
+        );
+        assert_eq!(out.final_text, "");
+        // The suspended write never happened; the step was closed instead.
+        assert_eq!(event_count(ev, "assistant/message@1"), 0);
+        assert_eq!(
+            hit_transition(event_at(ev, "checkpoint/hit@1", 1)),
+            Some(CheckpointTransition::Released),
+            "a human answered, with stop"
+        );
+        assert_eq!(
+            last_two(&out),
+            (Some(StepStatus::Cancelled), Some(TurnStatus::Stopped))
+        );
+    }
+
+    /// §14.3 / D7: nobody released it in time, so the conservative branch is taken —
+    /// the checkpoint is cleared and the turn ends `interrupted` on 1011 rather than
+    /// quietly running past a human gate.
+    #[tokio::test]
+    async fn checkpoint_wait_timeout_interrupts_with_1011() {
+        let parked = Parked::arm(None, Some(Duration::from_millis(30))).await;
+        let watch = parked.watch.clone();
+        let out = parked.resolve().await;
+
+        assert_eq!(out.status, TurnStatus::Interrupted);
+        let err = out.error.as_ref().expect("an interrupted turn says why");
+        assert_eq!(err.code, crate::error::codes::CHECKPOINT_WAITING);
+        assert!(err.retryable, "the caller can send again");
+        let ev = out.events.as_slice();
+        assert_eq!(
+            hit_transition(event_at(ev, "checkpoint/hit@1", 1)),
+            Some(CheckpointTransition::Cleared)
+        );
+        assert!(
+            !watch.is_waiting(),
+            "the cleared checkpoint freed the session's wait slot"
+        );
+        assert!(
+            watch.waiting_on().is_none(),
+            "and a later event cannot be parked on it again"
+        );
+    }
+
+    /// §7-2 / §22.1: cancelling while parked still closes the turn — `turn/end@1`
+    /// exists, the checkpoint is cleared, and the code is the cancellation one.
+    #[tokio::test]
+    async fn cancelling_a_turn_parked_on_a_checkpoint_closes_it() {
+        let parked = Parked::arm(None, None).await;
+        let out = parked.cancel().await;
+
+        assert_eq!(out.status, TurnStatus::Interrupted);
+        assert_eq!(
+            out.error.as_ref().unwrap().code,
+            crate::error::codes::TURN_CANCELLED
+        );
+        let ev = out.events.as_slice();
+        assert_eq!(
+            hit_transition(event_at(ev, "checkpoint/hit@1", 1)),
+            Some(CheckpointTransition::Cleared)
+        );
+        assert!(matches!(
+            ev.last().unwrap().payload,
+            EventPayload::TurnEnd(_)
+        ));
+    }
+
+    /// §22: `agent/pre-checkpoint` is a real interception point now. A rejection
+    /// downgrades the suspension to a stop without ever asking a human.
+    struct VetoCheckpoint;
+    #[async_trait]
+    impl crate::hooks::Hook for VetoCheckpoint {
+        fn point(&self) -> HookPoint {
+            HookPoint::AgentPreCheckpoint
+        }
+        async fn intercept(&self, _ctx: &crate::hooks::HookContext) -> HookOutcome {
+            HookOutcome::Reject("policy will not let this through".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_checkpoint_hook_reject_stops_the_turn_without_asking() {
+        let mut registry = crate::hooks::HookRegistry::new();
+        registry.register(Arc::new(VetoCheckpoint));
+        let parked = Parked::arm(Some(Arc::new(registry)), None).await;
+        // Nothing is released: the hook decided, so the turn resolves on its own.
+        let out = parked.resolve().await;
+
+        assert_eq!(out.status, TurnStatus::Stopped);
+        let ev = out.events.as_slice();
+        assert_eq!(
+            hit_transition(event_at(ev, "checkpoint/hit@1", 1)),
+            Some(CheckpointTransition::Cleared),
+            "a veto is not a human release"
+        );
+        assert_eq!(event_count(ev, "assistant/message@1"), 0);
+    }
+
+    /// A hook may also answer the checkpoint instead of vetoing it: `Modified` with
+    /// `next = advance` continues the run without a release RPC, and its `text` is
+    /// the instruction filed on the log (§22.1).
+    struct AdvanceCheckpointHook;
+    #[async_trait]
+    impl crate::hooks::Hook for AdvanceCheckpointHook {
+        fn point(&self) -> HookPoint {
+            HookPoint::AgentPreCheckpoint
+        }
+        async fn intercept(&self, _ctx: &crate::hooks::HookContext) -> HookOutcome {
+            HookOutcome::Modified(json!({"next": "advance", "text": "carry on"}))
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_checkpoint_hook_modify_can_advance_the_turn() {
+        let mut registry = crate::hooks::HookRegistry::new();
+        registry.register(Arc::new(AdvanceCheckpointHook));
+        let parked = Parked::arm(Some(Arc::new(registry)), None).await;
+        let session = parked.session.clone();
+        let out = parked.resolve().await;
+
+        assert_eq!(out.status, TurnStatus::Completed);
+        let ev = out.events.as_slice();
+        assert_eq!(
+            hit_transition(event_at(ev, "checkpoint/hit@1", 1)),
+            Some(CheckpointTransition::Released)
+        );
+        assert_eq!(event_count(ev, "user/message@1"), 2);
+        assert_eq!(session.read_all().await.unwrap().len(), ev.len());
+    }
+
+    /// A turn with no checkpoint machinery attached must not pay for it: same shape,
+    /// no `checkpoint/hit@1`, and an armed anchor for another session is inert.
+    #[tokio::test]
+    async fn a_turn_without_a_watch_is_unaffected_by_armed_checkpoints() {
+        let s = session().await;
+        let watch = Arc::new(CheckpointWatch::new());
+        watch.arm(Checkpoint::armed(
+            s.id(),
+            EventId::new(),
+            crate::ids::ActorId::new(),
+        ));
+        let engine = engine_for(script(&["fine"]));
+        let out = engine.run_turn(&s, "ping").await.unwrap();
+
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.events.len(), 8);
+        assert_eq!(event_count(&out.events, "checkpoint/hit@1"), 0);
+        assert!(!watch.is_waiting());
     }
 }

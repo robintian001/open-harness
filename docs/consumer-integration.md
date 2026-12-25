@@ -217,13 +217,14 @@ M2 落定的事件 schema（§17.1 信封 + §17.2 会话事件 + §17.3 压缩�
 ```rust
 pub struct SessionEvent {
     pub seq: u64,
+    pub event_id: Option<EventId>,           // 后端在 append 事务内铸造（M6 PR-3）
     pub ts: i64,
     pub session_id: SessionId,
     pub scope: ScopeId,
-    pub parent_event_id: Option<EventId>,   // `append_with_parent` 可写；loop 目前不写
-    pub branch: BranchId,                    // 恒为 BranchId::main()
-    pub task_id: Option<TaskId>,             // 子 agent 编排（M4）前恒 None
-    pub intent_version: Option<IntentVersionRef>, // Intent 系统（M6）前恒 None
+    pub parent_event_id: Option<EventId>,   // loop 按 §17.1 规则表真值填充（M6 PR-3）
+    pub branch: BranchId,                    // 写入与读回均可用；仍无分支生产者
+    pub task_id: Option<TaskId>,             // 由 `Session` 归因槽补齐（M6 PR-3）
+    pub intent_version: Option<IntentVersionRef>, // 同上；线上形式为 `[intent_id, version]`
     #[serde(flatten)]
     pub payload: EventPayload,
 }
@@ -247,9 +248,15 @@ checkpoint/hit@1    goal/state@1           # M4 §14 检查点 / goal 状态机
 
 `assistant/attempt@1` 在重试 / 不可重试失败 / 取消三种时机发出；`compaction/apply@1` 只在历史超窗口预算时发出，默认 `window_tokens = 128_000` 下 mock 场景不会触发，因此消费者的金标准测试不必断言它们。
 
-**尚未填充的字段**（消费者代码可安全读取，只是恒 `None` / 恒 `main`）：`parent_event_id / task_id / intent_version`。`parent_event_id` 的写入能力已在 `Session::append_with_parent` 就绪，只是 loop 还不需要 DAG；会话信封上的 `task_id / intent_version` 列分别在 §31.3-① / §31.3-⑤ 里程碑填充。M4 的 `harness-orchestration` 已在 **事件 payload**（`task/state@1` / `intent/version@1`）层面携带 `TaskId` / `IntentId`，但不回写会话信封的 `task_id` 列——那属于 §31.3 的 server RPC（M6）。
+**信封字段的当前填充情况（M6 PR-3 后）**：
 
-**编码**：真源是 SQLite（`events` 表，主键 `(session_id, seq)`，WAL）。JSONL 降级为导出 / 导入编解码：每行 `[u32 be len][u32 be crc32][json][0x0A]`，半写 / CRC 不符 → 截断到最后一个完整帧后再入库（§15）。消费方 UI 若要展示，读 `Session::read_all()` / `Session::subscribe()`，或 `harness_persist::{import_jsonl_file, decode_repair}`。
+- `event_id`：经后端 `append` 落库的事件必为 `Some`；用 `EventBuilder` 直接构造的纯内存事件（测试 fixture、投影修复）为 `None`，序列化时该键缺席。自带后端必须自己铸造（或用 `EventDraft.event_id` 接受调用方指定的 id），否则 `parent_event_id` / `checkpoint/set` 的 `at_event_id` 无法工作。
+- `parent_event_id`：agent loop 的一个 turn 内每个事件都按 §17.1（架构文档）的**父节点规则表**填父；重试是 `request/header@1` 下的兄弟。表外 kind（宿主自行 append 的事件）需自己传 `EventDraft.parent`，否则不填。
+- `task_id` / `intent_version`：两个真值来源——`Session::set_attribution(task, intent)` 的粘着归因槽（后端 append 时自动补齐，`EventDraft` 显式值优先），以及 `harness-orchestration` 的四个写入方（create/revise intent、transit/assign task）。不使用编排层的宿主只会看到 `None`。
+- `branch`：写入与读回双向可用（`EventDraft.branch`），但 **harness 仍不生产非 `main` 分支**（§34 未开工）。“分支已支持”的说法不实：只有通道，没有能力。
+- 解析 API：`Session::resolve_event(EventId) -> Result<Option<u64>>`（拿回 `seq`）；trait 级同名方法在各后端可用。
+
+**编码**：真源是 SQLite（`events` 表，主键 `(session_id, seq)`，WAL，另有 `WHERE event_id IS NOT NULL` 的 `(session_id, event_id)` 唯一部分索引）。JSONL 降级为导出 / 导入编解码：每行 `[u32 be len][u32 be crc32][json][0x0A]`，半写 / CRC 不符 → 截断到最后一个完整帧后再入库（§15）。消费方 UI 若要展示，读 `Session::read_all()` / `Session::subscribe()`，或 `harness_persist::{import_jsonl_file, decode_repair}`。
 
 ---
 
@@ -267,6 +274,8 @@ M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下�
 >
 > 迁移提醒：M3 的 legacy 握手 `auth` 帧 `params.scope`（客户端自报租户）**已标 deprecated、M7 移除**：现在仍可用（命中会打一条 `WARN`），但它已不再是“自选分区”的手段而是真实建会话的租户，请改用 `[auth].enforce=true` + 签名 JWT。本 PR 未新增协议 kind / 错误码（跨租户仍回 `SCOPE_DENIED` 1003），持久化 schema 无需迁移。
 
+> **M6 PR-3 协议兑现（§17.1、§22.1、§24）**：新增三个已注册方法 `checkpoint/set` / `checkpoint/clear` / `checkpoint/release`（已注册数 **12 → 15**），并首次使 **`CHECKPOINT_WAITING` 1011 可达**。语义要点：`checkpoint/set(session_id, at_event_id[, actor])` 的锚点**必须已是本会话已落库的事件**（`resolve_event` 解析不到 → `-32602`，不另造码），因为挂起发生在“写完该事件、写下一个事件之前”；挂起期间 turn 仍持有会话槽，所以 `session/send` 先回 **1011** 而不是 1007——正确反应是调 `checkpoint/release`，不是重试；`release` 的 `next` ∈ `continue`/`advance`/`insert`（可带 `text`）/`stop`，无人应答时按 `[session].checkpoint_timeout` 到期转 `turn/end@1(interrupted, error.code=1011)`（**不会自动放行**）；`event/subscribe` 会推 `checkpoint/hit@1`，其 `transition` 是状态真值（hit / released / cleared）。本轮**未新增 kind / 未新增错误码**，但引入了一个**破坏性 Rust API 变更**（`SessionPersistence::append` 签名），见表下。
+
 | 组 | 方法 | M3 | 计划里程碑 |
 |---|---|---|---|
 | Session | `session/start` `session/get` `session/list` `session/send` `session/cancel` `session/export` | **已实现** | — |
@@ -280,9 +289,9 @@ M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下�
 | Attribution | `attribution/lookup` `attribution/history` | 未实现 | M7（§32） |
 | Gate | `gate/run` `gate/status` `gate/list` | 未实现 | M7（§33） |
 | Replay | `replay/start` `replay/status` `replay/diff` `replay/promote` | 未实现 | M8（§34） |
-| Checkpoint | `checkpoint/set` `checkpoint/clear` `checkpoint/release` | 未实现 | M6 |
+| Checkpoint | `checkpoint/set` `checkpoint/clear` `checkpoint/release` | **已实现（M6 PR-3）** | — |
 
-错误码 `1001–1012`（§24.2）已在 `harness_core::error::codes` 全部声明（含 `BUSY=1007`、`APPROVAL_REQUIRED=1004`、`REPLAY_READONLY=1010`）；M3 的 RPC 层直接复用。
+错误码 `1001–1012`（§24.2）已在 `harness_core::error::codes` 全部声明（含 `BUSY=1007`、`APPROVAL_REQUIRED=1004`、`REPLAY_READONLY=1010`）；M3 的 RPC 层直接复用。M6 PR-3 后：**1001–1007 与 1011 有产生点**，1008 / 1009 / 1010 / 1012 仍仅声明（它们的 `intent/*` / `task/*` / `attribution/*` / `gate/*` / `replay/*` 五组未注册，调用回 `-32601`）。
 
 ---
 
@@ -343,6 +352,19 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | `ServerState` | 无默认租户字段 | 新增 `pub default_scope: ScopeId`（build 期已校验） | 宿主取 `state.default_scope.clone()` 代替自己再 `format!` 拼串 |
 | 废弃别名 | `#[deprecated] SessionLog` 仍在 | 仍在（**本轮有意不移除**：在不 bump 版本的前提下删公共 API 违反 §8） | 现在就改 `Session`；别名确定在 M6 收口 bump 0.6.0 时删除 |
 
+**`0.5.0` 内的 M6 PR-3 变更清单（未 bump 版本；含两个 **有意**的 Rust API 破坏，标 ❗）**
+
+| 变更 | M6 PR-2 形态 | M6 PR-3 形态 | 迁移动作 |
+|---|---|---|---|
+| **❗ `SessionPersistence::append` 签名（破坏性）** | `append(session, scope, payload, parent: Option<EventId>)` | `append(session, scope, payload, draft: &EventDraft)`，`EventDraft{event_id, parent, branch, task_id, intent}` | **自带 `impl SessionPersistence` 的后端必须改**：第 4 形参改为 `&EventDraft`，并在事务内铸造 `event_id`（`draft.event_id` 优先于自铸） |
+| **❗ `Session::append_with_parent` 移除** | 存在（无外部调用者） | 已删 | 改用 `Session::append_draft(payload, &EventDraft::with_parent(id))`；`Session::append(payload)` 行为不变 |
+| `SessionEvent.event_id` | 无该字段 | 新增 `Option<EventId>`（`serde(default, skip_serializing_if)`） | 读侧安全：旧数据无此键仍反序列化成功。对事件做严格 JSON 等值断言的宿主需同步 fixture |
+| `SessionPersistence` 新增两个**带默认实现**的方法 | — | `resolve_event(session, id) -> Option<seq>`、`checkpoint_store() -> Option<Arc<dyn CheckpointStore>>` | 外部 impl / mock 不改也能编译；前者建议覆盖以走 `event_id` 索引，后者返 `None` 即用进程内注册表 |
+| 持久化 schema | 5 步迁移，`SCHEMA_VERSION = 5` | 7 步（V2 加 `event_id`/`intent_id`/`intent_version` + `(session_id, event_id)` 唯一部分索引；V3 建 `checkpoints`） | **只加列 / 建表，无破坏性 DDL**：旧库自动升级并可读回（存量 `event_id` 按 uuid v5 回填，幂等）；新列一律 nullable，旧写入路径不受影响。但**新库对旧二进制不保证**（旧版不填这些列） |
+| JSONL 导出 / 导入 | 导入丢 `branch` / `intent_version`，重编号后父节点错位 | 原样保留 `event_id / parent_event_id / branch / task_id / intent_version` | 自带导入实现的宿主对齐 `EventDraft::from_event`；注意部分导出留下的洞会造成**悬空 parent**，harness 不静默改写它 |
+| 1011 语义 | 常量存在但不可达 | 挂起期间 `session/send` 回 1011 | 见 §6 的 PR-3 注：把 1011 当“需要 release”处理，不要当 1007 重试 |
+| 版本结算 | — | 本轮未 bump，所以 `append` 的破坏性变更与 `#[deprecated] SessionLog` 的移除**一并在 0.6.0（M6 收口）结算** | 依赖自带后端的消费者请与 harness 同 minor 锁定，或等 0.6.0 再升级 |
+
 ---
 
 ## 9. 当前 M5 已知未收口项（供消费者预留）
@@ -351,9 +373,9 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 |---|---|---|
 | 投影性能 | 缓存路径达标（release 下 1 万事件 warm derive ≈ 13–21 ms，§20 门 100 ms）；**冷启动全量重放 ≈ 218 ms** 仍高于 §20 | 进程首次 `derive_history` 会走冷路径；消费者若想避开，自己保持 `session_projection` 不被 invalidate（或等 M8 的快照机制） |
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
-| 事件 `parent_event_id` | 写入通道已在 `Session::append_with_parent` 就绪，loop 仍不写 | 轨迹 DAG 视图在 §31.3-① 落地后才有意义 |
+| 事件 `parent_event_id` | **M6 PR-3 已填真值**：loop 按 §17.1 规则表为每个 turn 事件写父，信封新增 `event_id`（后端铸造） | 轨迹 DAG 视图现在可直接消费 `parent_event_id` + `event_id`；仍只提供同会话内的父（跨会话子 agent 指向父会话事件 = §34，未开工） |
 | Scope 树（§16） | **M6 PR-1 + PR-2 已落地（版本仍 0.5.0）**：§27 API 落为 `ScopeId` 真实方法（含 `can_access(target, tree)` / `assert_access`）+ `[auth].scope_tree` 开关；scoped-create 使 manager 租户感知（`with_tenancy` / `create_in` / `open_in` / `get_in` / `list_in`），子 agent 会话继承父租户，MCP SSE 同步可见性规则；PR-2 后五个信任边界均经 `ScopeId::parse` 校验，且 SQLite 侧 `list_sessions_visible` 已下推 | 仍待后续 M6 PR：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、`SessionId` 带 scope 前缀的 wire 形态（现为运行时双校验）、scope 树的持久化索引；legacy 握手 `auth.params.scope` 已标 deprecated（M7 移除） |
-| 实现状态对账（新增） | 架构稿 §36（v0.22）是**唯一以代码为准**的清单：§24 只实现了 12/34 个 RPC，1008–1012 已定义但不可达，§32/§33/§34 仅设计定稿 | 对接前先看 §36，不要按架构稿的“✅ 已完成”估工作量（它指设计定稿） |
+| 实现状态对账 | 架构稿 §36 是**唯一以代码为准**的清单（已更新至 v0.23）：§24 已注册 **15/34** 个 RPC；1001–1007 与 **1011** 可达，1008 / 1009 / 1010 / 1012 仍不可达；§32/§33/§34 仅设计定稿 | 对接前先看 §36，不要按架构稿的“✅ 已完成”估工作量（它指设计定稿） |
 | 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留后续 |
 | 压缩策略 | 只有 `BasicCompaction`（无 LLM、确定性折叠早期消息） | 需要语义摘要的消费者自带 `impl Compaction`；`ToolResultPrune` / `ImageOffload` 仅占枚举位 |
 | TS SDK（§26） | **M5 已发布**：`@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`） | 浏览器 / Node / Tauri 均可直接依赖；`ui/` + `desktop/` 即用它 |
@@ -366,7 +388,7 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 
 ## 10. 参考位置
 
-- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.21
+- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.23
   - §3 crate 布局 · §13 安全 · §14 数据结构 · §16 租户/Scope · §17 事件 · §21 配置 · §22 Agent Loop · §24 RPC · §26 SDK · §35 代码库边界
 - 源码入口：
   - 事件模型 [`crates/harness-core/src/event/mod.rs`](../crates/harness-core/src/event/mod.rs)
@@ -404,3 +426,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | M5 | 0.5.0 | **接入认证 + 前端形态**：core 新增 `[auth]` 段（`AuthConfig` / `JwtAlg`{Hmac/Ed25519/Rs256}，密钥只存 env 变量名）；`harness-server` 迁 JWT（`POST /auth/token` 自签发 + 握手验签，租户 scope 仅从验签后 claim 派生，`session/list` 按 scope 过滤），`enforce=false` 保留 `--token`/`--insecure` 单租路径；新 crate `harness-mcp`（HTTP/SSE MCP server，手写 JSON-RPC 子集 `initialize`/`tools/list`/`tools/call`，同受 `[auth]` 约束）；发布 `@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`）；`ui/` React SPA（Vite，消费 SDK）；`desktop/` Tauri v2 壳（独立 cargo 工程，根 workspace `exclude`）；未新增协议 kind / 错误码（仅拓展认证与传输层）；§1/§6/§7/§9/§10 同步至 M5 |
 | M6 PR-1 | 0.5.0（未 bump） | **租户写隔离**：§27 scope 树落为 `ScopeId` 真实 API（`parse`/`segments`/`tenant`/`product`/`leaf`/`depth`/`child`/`parent`/`is_ancestor_of`/`is_descendant_of`/`can_access` + `assert_access`，`Scope = ScopeId` 别名）与 `ScopeError` / `CoreError::ScopeDenied`；`[auth].scope_tree`（默认 `false`）；**scoped-create**：`session/start` 按连接租户建会话，`SessionManager::with_tenancy` + `create_in/open_in/get_in/list_in`（磁盘 `session_meta.scope` 为权威，修复幂等 `ensure_session` 下的绕过），`SessionPersistence::list_sessions_visible` 默认实现；`EventBus::subscribe_scoped(scope, tree)` + MCP SSE 接入；`harness-orchestration` 子会话继承父租户；legacy 握手 `auth.params.scope` 标 deprecated（M7 移除）；**无协议变更**（kind / 错误码 / wire 形式 / 持久化 schema 均未动）、版本未 bump；§4/§6/§7/§9/§10 同步 |
 | M6 PR-2 | 0.5.0（未 bump） | **租户边界校验 + 可见性下推**：`AuthConfig::parsed_default_scope()` 新增，`ScopeId::parse` 首次接上五个信任边界（config `default_scope`，含 `harness-server` build 期校验 / 已验签 claim / legacy 自报 scope / wasm 插件 guest 传入（`CapabilityGrant::allows_scope` 本就是精确集合匹配，故此层是纵深防御；manifest 自己声明的 scope 仍未校验）/ MCP default），非法值由静默接受改为拒绝（启动期 `CoreError::Config`，运行期 `UNAUTHORIZED` 1002）；`scope_from_claims` 改返 `Result`；`ServerState` 新增 `pub default_scope`；`SqlitePersistence::list_sessions_visible` 用 `substr`/`length` 覆盖默认内存过滤（不用 `LIKE`/`GLOB`，避开大小写折叠与通配扩权）；新增 `harness-persist/tests/tenancy.rs`（含 SQL 与默认实现等价测试）与 `harness-server` e2e 非法 scope 用例；**无协议变更**（kind / 错误码集合 / wire 形式 / 持久化 schema 均未动）、版本未 bump、`#[deprecated] SessionLog` 有意保留至 0.6.0；§8/§9 同步，架构稿新增 §36 实现状态对账（v0.22） |
+| M6 PR-3 | 0.5.0（未 bump） | **协议兑现：事件身份 + DAG 真值 + `checkpoint_wait`**：信封新增 `event_id`（后端铸造）并由 loop 按 §17.1 规则表填 `parent_event_id`；`EventDraft` 取代 append 的 `parent` 形参（**破坏性**），`Session::append_with_parent` 移除；`branch` 读回修复；`Session` 归因槽 + orchestration 使 `task_id` / `intent_version` 有真值；JSONL 导入保留身份；迁移 V2/V3（`SCHEMA_VERSION` 5 → 7）+ `POST_MIGRATIONS` 回填；新 `harness-core::checkpoint` 与 `checkpoint/{set,clear,release}` 三个 RPC（12 → 15）；`agent/pre-checkpoint` 首次真实触发；**1011 首次可达**。本轮未新增 kind / 错误码，但含两处 Rust API 破坏（与 `SessionLog` 移除一并在 0.6.0 结算）；§5/§6/§8/§9/§10 同步，架构稿 v0.23 |

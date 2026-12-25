@@ -51,6 +51,12 @@ export type EventKind =
 /** A decoded event frame pushed on the `session/event` notification (§17). */
 export interface SessionEvent {
   seq: number;
+  /**
+   * Backend-assigned identity (§17.1). Present on every event that has gone
+   * through a store; it is what `parent_event_id` and `checkpoint/set`'s
+   * `at_event_id` point at. Bare uuid on the wire — no `ses_`-style prefix.
+   */
+  event_id?: string;
   ts: number;
   session_id: string;
   scope: string;
@@ -58,7 +64,8 @@ export interface SessionEvent {
   kind: EventKind | string;
   parent_event_id?: string;
   task_id?: string;
-  intent_version?: unknown;
+  /** `[intent_id, version]`, mirroring the Rust tuple (§32 attribution). */
+  intent_version?: [string, number];
   /** Payload-specific fields are flattened alongside the envelope. */
   data?: Record<string, unknown>;
   [key: string]: unknown;

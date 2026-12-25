@@ -67,6 +67,37 @@ CREATE TABLE IF NOT EXISTS replay_snapshots(
 );
 "#;
 
+/// Version 6: the §17.1 envelope becomes a real column set.
+///
+/// * `event_id` — the identity other events point at (`parent_event_id`, §14.3
+///   `at_event_id`, §15.3 `ReplaySnapshot`). Rows written before this version
+///   are backfilled by [`POST_MIGRATIONS`], which is why the column is nullable
+///   rather than `NOT NULL DEFAULT ''`.
+/// * `intent_id` / `intent_version` — §14.1 attribution. Before this step the
+///   envelope's `intent_version` had nowhere to live and was dropped on write.
+///
+/// Every new column is nullable so an older binary can still insert.
+const V2_EVENTS_ENVELOPE: &str = r#"
+ALTER TABLE events ADD COLUMN event_id TEXT;
+ALTER TABLE events ADD COLUMN intent_id TEXT;
+ALTER TABLE events ADD COLUMN intent_version INTEGER;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_event_id ON events(session_id, event_id) WHERE event_id IS NOT NULL;
+"#;
+
+/// Version 7: armed checkpoints (§14.3, §22.1). The table is what makes a
+/// suspension point survive a restart — §15.2 step 5 re-arms it at startup.
+const V3_CHECKPOINTS: &str = r#"
+CREATE TABLE IF NOT EXISTS checkpoints(
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  at_event_id TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'armed',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, status);
+"#;
+
 /// Every migration, newest last. Adding a statement here is the whole cost of
 /// a schema change; `migrate` applies only what a database has not seen.
 pub const MIGRATIONS: &[&str] = &[
@@ -75,7 +106,29 @@ pub const MIGRATIONS: &[&str] = &[
     V1_SESSION_META,
     V1_SESSION_PROJECTION,
     V1_REPLAY_SNAPSHOTS,
+    V2_EVENTS_ENVELOPE,
+    V3_CHECKPOINTS,
 ];
+
+/// The step that adds `events.event_id`, i.e. the one [`PostMigration`] backfills
+/// after.
+const V_ENVELOPE: u32 = 6;
+
+/// Rust-side work that must run once a migration step has committed.
+///
+/// The `event_id` backfill cannot be expressed in SQL: it is a uuid v5 over the
+/// row's address, and the hash lives next to the id type in
+/// `harness_core::ids::EventId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostMigration {
+    /// Give every pre-§17.1 row a deterministic identity (`EventId::derive_for`).
+    BackfillEventIds,
+}
+
+/// Version → actions, in the order they must run. `migrate` calls the hook after
+/// the matching DDL transaction commits, and only for a step it actually applied.
+pub const POST_MIGRATIONS: &[(u32, PostMigration)] =
+    &[(V_ENVELOPE, PostMigration::BackfillEventIds)];
 
 /// Latest schema version this binary knows about.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -129,8 +182,67 @@ pub async fn migrate(pool: &SqlitePool) -> Result<u32> {
             .await
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
+        // DDL is committed, so a Rust-side hook sees the new columns. Running it
+        // after the commit (not inside the transaction) keeps a backfill failure
+        // from leaving a half-applied schema, and the hooks are written to be
+        // re-entrant so a retry is a no-op.
+        for (step_version, action) in POST_MIGRATIONS {
+            if *step_version != version as u32 {
+                continue;
+            }
+            run_post(pool, *action).await?;
+        }
     }
     Ok(SCHEMA_VERSION)
+}
+
+async fn run_post(pool: &SqlitePool, action: PostMigration) -> Result<()> {
+    match action {
+        PostMigration::BackfillEventIds => backfill_event_ids(pool).await,
+    }
+}
+
+/// Assign an identity derived from `(session_id, seq)` to every row that has no
+/// identity yet. Scoped to `event_id IS NULL` so a second run changes nothing
+/// (asserted in tests) — a migrated database that later gains random v4 ids must
+/// not have them rewritten out from under its own `parent_event_id` links.
+///
+/// Public because `migrate` only ever runs it as the hook of the step that adds
+/// the column: an operator who restores a partial pre-§17.1 dump into an already
+/// migrated database (§15.2) needs the same re-entrant pass on its own.
+pub async fn backfill_event_ids(pool: &SqlitePool) -> Result<()> {
+    let rows = sqlx::query(
+        "SELECT session_id, seq FROM events
+         WHERE event_id IS NULL OR event_id = ''
+         ORDER BY session_id, seq",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let mut filled = 0u64;
+    for row in rows {
+        let session_id: String = row.try_get("session_id").map_err(db_err)?;
+        let seq: i64 = row.try_get("seq").map_err(db_err)?;
+        let Ok(session) = session_id.parse::<harness_core::ids::SessionId>() else {
+            // A row whose session id is unreadable cannot be given an identity
+            // that anyone could resolve; leave it alone and say so.
+            tracing::warn!(session_id, "schema backfill: unparseable session id");
+            continue;
+        };
+        let id = harness_core::ids::EventId::derive_for(session, seq.max(0) as u64);
+        sqlx::query("UPDATE events SET event_id = ? WHERE session_id = ? AND seq = ?")
+            .bind(id.to_string())
+            .bind(&session_id)
+            .bind(seq)
+            .execute(pool)
+            .await
+            .map_err(db_err)?;
+        filled += 1;
+    }
+    if filled > 0 {
+        tracing::info!(filled, "schema backfill: assigned event_id to legacy rows");
+    }
+    Ok(())
 }
 
 fn split_statements(script: &str) -> Vec<String> {
@@ -171,6 +283,7 @@ mod tests {
             "session_meta",
             "session_projection",
             "replay_snapshots",
+            "checkpoints",
             "schema_version",
         ] {
             let exists: i64 = sqlx::query(

@@ -1058,3 +1058,551 @@ async fn malformed_tenant_scope_is_refused_at_every_boundary() {
     let started = c2.request("session/start", json!({}), &mut p2).await;
     assert_eq!(started["result"]["scope"], "org/team-x", "{started}");
 }
+
+// ---------------------------------------------------------------------------
+// §22.1 `checkpoint_wait` over the wire — the §19 contract test, and the first
+// time error code 1011 is reachable at all.
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::Ordering as AtomicOrdering;
+
+use harness_core::config::SessionConfig;
+use harness_core::event::payload::EventPayload;
+use harness_core::event::SessionEvent;
+use harness_core::ids::SessionId as ParsedSessionId;
+use harness_core::llm::{ChatChunk, ChatRequest, ChunkStream, LlmAdapter, LlmError};
+use harness_server::rpc::jsonrpc_codes;
+
+/// An adapter that does not start streaming until the test opens its gate. §17.1 ids
+/// are random, so a checkpoint can only name an event that has already landed — which
+/// means the turn has to still be in flight when `checkpoint/set` arrives. The gate
+/// makes that ordering deterministic instead of raced.
+struct GatedAdapter {
+    gate: tokio::sync::watch::Receiver<bool>,
+    text: &'static str,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl GatedAdapter {
+    fn new(gate: tokio::sync::watch::Receiver<bool>, text: &'static str) -> Self {
+        Self {
+            gate,
+            text,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmAdapter for GatedAdapter {
+    fn name(&self) -> &'static str {
+        "gated"
+    }
+
+    async fn chat_stream(&self, _req: ChatRequest) -> Result<ChunkStream<'static>, LlmError> {
+        let first = self.calls.fetch_add(1, AtomicOrdering::SeqCst) == 0;
+        let gate = self.gate.clone();
+        let text = self.text.to_string();
+        Ok(Box::pin(futures::stream::unfold(0u32, move |i| {
+            let mut gate = gate.clone();
+            let text = text.clone();
+            async move {
+                match i {
+                    0 => {
+                        if first && !*gate.borrow_and_update() && gate.changed().await.is_err() {
+                            return None;
+                        }
+                        Some((Ok(ChatChunk::TextDelta(text)), 1))
+                    }
+                    1 => Some((Ok(ChatChunk::Done), 2)),
+                    _ => None,
+                }
+            }
+        })))
+    }
+}
+
+/// Wait for a `session/event` notification matching `f`, buffering the frames that do
+/// not (subscribe mirrors every event, and the assertions below care about order).
+async fn wait_event(c: &mut Client, pending: &mut Vec<Json>, f: impl Fn(&Json) -> bool) -> Json {
+    if let Some(pos) = pending.iter().position(&f) {
+        return pending.remove(pos);
+    }
+    loop {
+        let frame = c.recv().await;
+        if f(&frame) {
+            return frame;
+        }
+        if frame.get("method").is_some() {
+            pending.push(frame);
+        }
+    }
+}
+
+fn of_kind(kind: &'static str) -> impl Fn(&Json) -> bool {
+    move |f| f["params"]["kind"] == kind
+}
+
+/// A turn parked on its own `request/header@1`, with the ids a release needs.
+struct Parked {
+    c: Client,
+    pending: Vec<Json>,
+    sid: ParsedSessionId,
+    anchor: String,
+    cp: String,
+}
+
+/// Start a session, send a turn, arm a `checkpoint/set` against the event the turn has
+/// just written, and return once the hit is on the stream (§22.1 / D6).
+async fn parked_on_request_header(cfg: HarnessConfig, token: &str) -> (Arc<ServerState>, Parked) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let state = ServerBuilder::new(cfg)
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(GatedAdapter::new(rx, "the final answer")))
+        .token(Some(token.into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state.clone()).await;
+    let mut c = authed_client(addr, token).await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid: ParsedSessionId = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let sub = c
+        .request(
+            "event/subscribe",
+            json!({"session_id": sid.to_string()}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(sub["result"]["subscribed"], true, "{sub}");
+    let sent = c
+        .request(
+            "session/send",
+            json!({"session_id": sid.to_string(), "text": "hi"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(sent["result"]["streaming"], true, "{sent}");
+
+    let header = wait_event(&mut c, &mut pending, of_kind("request/header@1")).await;
+    let anchor = header["params"]["event_id"]
+        .as_str()
+        .expect("the backend mints an id")
+        .to_string();
+    let set = c
+        .request(
+            "checkpoint/set",
+            json!({"session_id": sid.to_string(), "at_event_id": &anchor}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(set["result"]["status"], "armed", "{set}");
+    let cp = set["result"]["checkpoint_id"].as_str().unwrap().to_string();
+    // The turn's next write is the one that finds the anchor armed.
+    tx.send(true).unwrap();
+    let hit = wait_event(&mut c, &mut pending, |f| {
+        f["params"]["kind"] == "checkpoint/hit@1" && f["params"]["data"]["transition"] == "hit"
+    })
+    .await;
+    assert_eq!(hit["params"]["data"]["at_event_id"], anchor, "{hit}");
+    // An id's event form is the bare uuid (the newtype is `serde(transparent)`) while
+    // its RPC-reply form is the prefixed `Display` one, so compare the uuid (§17.1).
+    let bare = |v: &str| v.strip_prefix("ckpt_").unwrap_or(v).to_string();
+    assert_eq!(
+        hit["params"]["data"]["checkpoint_id"].as_str().map(bare),
+        Some(bare(&cp)),
+        "{hit}"
+    );
+    (
+        state,
+        Parked {
+            c,
+            pending,
+            sid,
+            anchor,
+            cp,
+        },
+    )
+}
+
+/// §19: `checkpoint/set` → `checkpoint/hit@1(hit)` → `session/send` refused with **1011**
+/// (not 1007) → `checkpoint/release(next=insert)` → the *same* turn continues, with the
+/// inserted instruction on the log behind the anchor (§22.1).
+#[tokio::test]
+async fn checkpoint_suspend_release_makes_1011_reachable() {
+    let (state, mut p) = parked_on_request_header(auto_allow_config(), "tcp").await;
+
+    // Parked, not merely busy: the caller has a gate to answer.
+    let blocked =
+        p.c.request(
+            "session/send",
+            json!({"session_id": p.sid.to_string(), "text": "again"}),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(
+        blocked["error"]["code"],
+        codes::CHECKPOINT_WAITING,
+        "1011 must be reachable while a turn is parked: {blocked}"
+    );
+
+    let released =
+        p.c.request(
+            "checkpoint/release",
+            json!({
+                "checkpoint_id": &p.cp,
+                "next": "insert",
+                "text": "use the other branch",
+            }),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(released["result"]["released"], true, "{released}");
+    assert_eq!(released["result"]["status"], "released", "{released}");
+
+    let rel = wait_event(&mut p.c, &mut p.pending, |f| {
+        f["params"]["kind"] == "checkpoint/hit@1" && f["params"]["data"]["transition"] == "released"
+    })
+    .await;
+    assert_eq!(rel["params"]["data"]["next"], "advance", "{rel}");
+
+    let end = wait_event(&mut p.c, &mut p.pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+
+    // The durable log is the authority: one turn, the hit pair, the inserted
+    // instruction under the anchor, and a dense seq throughout (§17.1, §22.1).
+    let log = state.manager.store().read(p.sid, 0, None).await.unwrap();
+    let kinds: Vec<&str> = log.iter().map(|e| e.payload.kind()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "user/message@1",
+            "turn/start@1",
+            "step/start@1",
+            "request/context@1",
+            "request/header@1",
+            "checkpoint/hit@1",
+            "checkpoint/hit@1",
+            "user/message@1",
+            "assistant/message@1",
+            "step/end@1",
+            "turn/end@1",
+        ],
+        "the release continued the original turn instead of starting a new one"
+    );
+    assert!(
+        log.iter()
+            .filter(|e| e.payload.kind() == "turn/start@1")
+            .count()
+            == 1,
+        "one turn across the suspension"
+    );
+    for (idx, ev) in log.iter().enumerate() {
+        assert_eq!(ev.seq, idx as u64 + 1, "seq stays dense through a park");
+        assert!(ev.event_id.is_some(), "every logged event is addressable");
+    }
+    let hits: Vec<&SessionEvent> = log
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::CheckpointHit(_)))
+        .collect();
+    assert_eq!(hits.len(), 2);
+    let anchor = p.anchor.parse::<harness_core::ids::EventId>().unwrap();
+    assert_eq!(
+        hits[0].parent_event_id,
+        Some(anchor),
+        "the hit hangs off its anchor"
+    );
+    assert_eq!(hits[1].parent_event_id, Some(anchor));
+    let inserted = log
+        .iter()
+        .find(|e| e.payload.kind() == "user/message@1" && e.parent_event_id == Some(anchor))
+        .expect("the release instruction was filed under the anchor");
+    match &inserted.payload {
+        EventPayload::UserMessage(m) => {
+            assert_eq!(m.content.as_text(), Some("use the other branch"))
+        }
+        other => unreachable!("not a user message: {other:?}"),
+    }
+}
+
+/// §22.1's conservative timeout: nobody answered, so the turn ends `interrupted` with
+/// 1011 rather than being quietly let through, and the slot is freed afterwards.
+#[tokio::test]
+async fn an_unanswered_checkpoint_times_out_with_1011() {
+    let cfg = HarnessConfig {
+        session: SessionConfig {
+            checkpoint_timeout: Some(Duration::from_secs(1)),
+            ..Default::default()
+        },
+        ..auto_allow_config()
+    };
+    let (state, mut p) = parked_on_request_header(cfg, "tmo").await;
+
+    let cleared = wait_event(&mut p.c, &mut p.pending, |f| {
+        f["params"]["kind"] == "checkpoint/hit@1" && f["params"]["data"]["transition"] == "cleared"
+    })
+    .await;
+    assert_eq!(cleared["params"]["data"]["next"], "hold", "{cleared}");
+
+    let end = wait_event(&mut p.c, &mut p.pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "interrupted", "{end}");
+    assert_eq!(
+        end["params"]["data"]["error"]["code"],
+        codes::CHECKPOINT_WAITING,
+        "{end}"
+    );
+
+    // The turn is gone, so the session takes work again — and the checkpoint is spent,
+    // not left armed to park some later turn (§14.3).
+    let again =
+        p.c.request(
+            "session/send",
+            json!({"session_id": p.sid.to_string(), "text": "still here"}),
+            &mut p.pending,
+        )
+        .await;
+    assert!(
+        again.get("error").is_none(),
+        "the slot was released with the park: {again}"
+    );
+    assert_eq!(
+        state
+            .checkpoints
+            .list_armed(Some(p.sid))
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "an expired checkpoint is no longer armed"
+    );
+}
+
+/// A cancel answered while parked closes the turn the way §22.1 asks: the checkpoint is
+/// cleared, `turn/end@1(interrupted)` is written, nothing dangles.
+#[tokio::test]
+async fn cancelling_a_parked_turn_over_the_wire_closes_it() {
+    let (state, mut p) = parked_on_request_header(auto_allow_config(), "tcan").await;
+
+    let cancelled =
+        p.c.request(
+            "session/cancel",
+            json!({"session_id": p.sid.to_string()}),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(cancelled["result"]["cancelled"], true, "{cancelled}");
+
+    let end = wait_event(&mut p.c, &mut p.pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "interrupted", "{end}");
+    assert_eq!(
+        end["params"]["data"]["error"]["code"],
+        codes::TURN_CANCELLED,
+        "a cancel is 3002, not the checkpoint timeout"
+    );
+
+    let log = state.manager.store().read(p.sid, 0, None).await.unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|e| e.payload.kind() == "turn/start@1")
+            .count(),
+        log.iter()
+            .filter(|e| e.payload.kind() == "turn/end@1")
+            .count(),
+        "no dangling turn survived the park"
+    );
+    assert!(
+        log.iter().any(|e| e.payload.kind() == "step/end@1"),
+        "the in-flight step was closed too (§15.2)"
+    );
+}
+
+/// The checkpoint group is tenant-gated like every other method (§16 → 1003), and an
+/// anchor or id that does not exist is the caller's bad params (§24.2 adds no code).
+#[tokio::test]
+async fn checkpoint_methods_refuse_foreign_tenants_and_unknown_ids() {
+    let (state, mut p) = parked_on_request_header(auto_allow_config(), "tsc").await;
+    // Release the parked turn so the store assertions below see a settled session.
+    let rel =
+        p.c.request(
+            "checkpoint/release",
+            json!({"checkpoint_id": &p.cp, "next": "continue"}),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(rel["result"]["released"], true, "{rel}");
+    wait_event(&mut p.c, &mut p.pending, of_kind("turn/end@1")).await;
+
+    // A second connection whose handshake names a foreign tenant (§16). It must be a
+    // fresh connection: a second `auth` on an already-authenticated socket is ignored,
+    // which would leave the reader sitting in `local/default` and hide the refusal.
+    let addr = spawn_server(state.clone()).await;
+    let mut other = Client::connect(addr).await;
+    let mut op = Vec::new();
+    let handshake = other
+        .request(
+            "auth",
+            json!({"token": "tsc", "scope": "org/other"}),
+            &mut op,
+        )
+        .await;
+    assert_eq!(handshake["result"]["auth"], "ok", "{handshake}");
+    let foreign_start = other.request("session/start", json!({}), &mut op).await;
+    assert_eq!(
+        foreign_start["result"]["scope"], "org/other",
+        "{foreign_start}"
+    );
+
+    let foreign_set = other
+        .request(
+            "checkpoint/set",
+            json!({"session_id": p.sid.to_string(), "at_event_id": &p.anchor}),
+            &mut op,
+        )
+        .await;
+    assert_eq!(
+        foreign_set["error"]["code"],
+        codes::SCOPE_DENIED,
+        "{foreign_set}"
+    );
+    let foreign_clear = other
+        .request("checkpoint/clear", json!({"checkpoint_id": &p.cp}), &mut op)
+        .await;
+    assert_eq!(
+        foreign_clear["error"]["code"],
+        codes::SCOPE_DENIED,
+        "{foreign_clear}"
+    );
+
+    // An anchor that is not in this session cannot be armed: it could never become the
+    // last event in the log, so accepting it would be a checkpoint that never hits.
+    let bad_anchor =
+        p.c.request(
+            "checkpoint/set",
+            json!({
+                "session_id": p.sid.to_string(),
+                "at_event_id": harness_core::ids::EventId::new().to_string(),
+            }),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(
+        bad_anchor["error"]["code"],
+        jsonrpc_codes::INVALID_PARAMS,
+        "{bad_anchor}"
+    );
+
+    let unknown = p
+        .c
+        .request(
+            "checkpoint/release",
+            json!({"checkpoint_id": harness_core::ids::CheckpointId::new().to_string(), "next": "stop"}),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(
+        unknown["error"]["code"],
+        jsonrpc_codes::INVALID_PARAMS,
+        "{unknown}"
+    );
+    let bad_next =
+        p.c.request(
+            "checkpoint/release",
+            json!({"checkpoint_id": &p.cp, "next": "whatever"}),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(
+        bad_next["error"]["code"],
+        jsonrpc_codes::INVALID_PARAMS,
+        "{bad_next}"
+    );
+
+    // The released checkpoint is settled in the registry, and clearing an unknown id is
+    // reported rather than absorbed.
+    let stored = state
+        .checkpoints
+        .get(p.cp.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status.as_str(), "released", "{stored:?}");
+    assert_eq!(
+        state
+            .checkpoints
+            .list_armed(Some(p.sid))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    let cleared =
+        p.c.request(
+            "checkpoint/clear",
+            json!({"checkpoint_id": &p.cp}),
+            &mut p.pending,
+        )
+        .await;
+    assert_eq!(cleared["result"]["cleared"], true, "{cleared}");
+    assert_eq!(
+        state
+            .checkpoints
+            .get(p.cp.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            .as_str(),
+        "cleared"
+    );
+}
+
+/// §24.1: the checkpoint group is registered, so the method table has grown past the
+/// 12 session/tools/approval/event methods M5 shipped.
+#[tokio::test]
+async fn checkpoint_methods_are_routed_not_method_not_found() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("trt".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "trt").await;
+    let mut pending = Vec::new();
+    for method in ["checkpoint/set", "checkpoint/clear", "checkpoint/release"] {
+        let reply = c.request(method, json!({}), &mut pending).await;
+        assert_ne!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::METHOD_NOT_FOUND),
+            "{method} is registered (§24.1)"
+        );
+        // With no params at all the only honest answer is invalid params.
+        assert_eq!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::INVALID_PARAMS),
+            "{method}: {reply}"
+        );
+    }
+    // And a turn that never touches a checkpoint is unaffected by the wiring.
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "hi"}),
+        &mut pending,
+    )
+    .await;
+    let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+}

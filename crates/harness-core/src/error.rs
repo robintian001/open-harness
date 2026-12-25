@@ -104,6 +104,20 @@ pub enum CoreError {
     /// existing `SCOPE_DENIED` (1003, §24.2).
     #[error("scope denied: {0}")]
     ScopeDenied(String),
+    /// A turn is suspended on an armed checkpoint (§22.1), so the session cannot
+    /// take another one. Maps to `CHECKPOINT_WAITING` (1011, §24.2) — and takes
+    /// precedence over `Busy` (1007) on the send path, which is what makes 1011
+    /// reachable at all.
+    #[error("checkpoint waiting: {0}")]
+    CheckpointWaiting(String),
+    /// No checkpoint with that id (§14.3). Not an RPC code of its own: mapped to
+    /// invalid-params by the server.
+    #[error("checkpoint not found: {0}")]
+    CheckpointNotFound(String),
+    /// An event identity does not resolve in the session (§14.3 anchor, §32
+    /// attribution, §34 replay). Mapped to invalid-params, not a new code.
+    #[error("event not found: {0}")]
+    EventNotFound(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

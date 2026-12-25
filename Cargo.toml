@@ -80,7 +80,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 tiktoken-rs = "0.6"
 
 # ids
-uuid = { version = "1", features = ["v4", "serde"] }
+# `v5` is only needed by the schema backfill that gives pre-§17.1 event rows a
+# deterministic identity; everything else mints `v4`.
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 # checksums for envelope framing
 crc32fast = "1"

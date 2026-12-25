@@ -8,8 +8,8 @@
 //! `harness_persist::memory::InMemoryPersistence` next to the SQLite backend.
 
 pub use harness_core::persist::{
-    find_dangling_turns, interrupt_events, now_ms, InMemoryPersistence, Projection, RecoveryReport,
-    SessionMeta, SessionPersistence, SessionStatus,
+    find_dangling_turns, interrupt_events, now_ms, EventDraft, InMemoryPersistence, Projection,
+    RecoveryReport, SessionMeta, SessionPersistence, SessionStatus,
 };
 
 #[cfg(test)]
@@ -40,7 +40,7 @@ mod tests {
                     cause: TurnCause::UserInput,
                     input: None,
                 }),
-                None,
+                &EventDraft::default(),
             )
             .await
             .unwrap();

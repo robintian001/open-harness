@@ -3,11 +3,16 @@
 
 use std::sync::Arc;
 
+use harness_core::config::LlmConfig;
 use harness_core::event::payload::{EventPayload, IntentSource, TaskStatus};
 use harness_core::ids::{ActorId, AgentId, IntentVersion, ScopeId};
+use harness_core::llm::ChatChunk;
+use harness_core::loop_engine::AgentLoop;
 use harness_core::persist::InMemoryPersistence;
 use harness_core::session::manager::SessionManager;
+use harness_llm::MockAdapter;
 use harness_orchestration::{OrchestrationError, Orchestrator, WorkItem};
+use harness_tools::{RegistryInvoker, ToolRegistry};
 
 async fn orchestrator() -> Orchestrator {
     let manager = SessionManager::new(Arc::new(InMemoryPersistence::new()));
@@ -65,7 +70,10 @@ async fn team_assign_records_event_and_queues_inbox() {
 #[tokio::test]
 async fn intent_versions_supersede_and_emit() {
     let orch = orchestrator().await;
-    let (id, v1) = orch.create_intent("do X", IntentSource::UserEdit).await;
+    let (id, v1) = orch
+        .create_intent("do X", IntentSource::UserEdit)
+        .await
+        .unwrap();
     assert_eq!(v1.version.get(), 1);
 
     let v2 = orch
@@ -148,4 +156,84 @@ async fn terminal_task_rejects_further_transits() {
         "{err}"
     );
     assert_eq!(kinds(&orch).await, before);
+}
+
+/// §17.1 / §32: the orchestrator is the producer behind the attribution columns,
+/// and the stamp keeps applying to the turns the agents run afterwards — the
+/// viewer jumps from an event to its task without the loop ever naming one.
+#[tokio::test]
+async fn task_and_intent_land_in_the_envelope() {
+    let manager = SessionManager::new(Arc::new(InMemoryPersistence::new()));
+    let session = manager.create().await.unwrap();
+    let orch = Orchestrator::new(session.clone(), AgentId::new(), ScopeId::default_local());
+    let actor = ActorId::new();
+
+    let (intent, _) = orch
+        .create_intent("ship M6", IntentSource::UserEdit)
+        .await
+        .unwrap();
+    let task = orch.create_task("implement", Some(intent)).await;
+    orch.transit_task(task, TaskStatus::Running, None, actor)
+        .await
+        .unwrap();
+
+    let v1 = Some((intent, IntentVersion::new(1)));
+    let before = session.read_all().await.unwrap();
+    let intent_event = before
+        .iter()
+        .find(|e| e.payload.kind() == "intent/version@1")
+        .expect("intent recorded");
+    assert_eq!(intent_event.intent_version, v1);
+    assert_eq!(intent_event.task_id, None, "no task existed yet");
+    let task_event = before
+        .iter()
+        .find(|e| e.payload.kind() == "task/state@1")
+        .expect("transition recorded");
+    assert_eq!(task_event.task_id, Some(task));
+    assert_eq!(task_event.intent_version, v1);
+
+    // A turn on the same session inherits the attribution it never mentions.
+    let llm = Arc::new(MockAdapter::new(vec![
+        vec![ChatChunk::TextDelta("on it".into()), ChatChunk::Done],
+        vec![ChatChunk::TextDelta("still on it".into()), ChatChunk::Done],
+    ]));
+    let tools = Arc::new(RegistryInvoker::new(
+        Arc::new(ToolRegistry::new()),
+        std::env::temp_dir(),
+        None,
+    ));
+    let engine = AgentLoop::new(llm, tools, &LlmConfig::default());
+    engine.run_turn(&session, "carry on").await.unwrap();
+
+    let after = session.read_all().await.unwrap();
+    let turn = &after[before.len()..];
+    assert!(turn.len() >= 4, "a turn ran: {} events", turn.len());
+    for e in turn {
+        assert_eq!(e.task_id, Some(task), "{}", e.payload.kind());
+        assert_eq!(e.intent_version, v1, "{}", e.payload.kind());
+        assert!(e.event_id.is_some(), "{}", e.payload.kind());
+    }
+    // Each is separately addressable, which is what a §32 jump resolves through.
+    let first = turn[0].event_id.expect("minted by the backend");
+    assert_eq!(
+        session.resolve_event(first).await.unwrap(),
+        Some(turn[0].seq)
+    );
+
+    // A revision moves the intent half of the stamp and leaves the task alone.
+    orch.revise_intent(intent, "ship M6 and M7", IntentSource::UserEdit)
+        .await
+        .unwrap();
+    engine.run_turn(&session, "and then").await.unwrap();
+    let last = session.read_all().await.unwrap();
+    let tail = &last[last.len() - 8..];
+    assert!(
+        tail.iter()
+            .all(|e| e.intent_version == Some((intent, IntentVersion::new(2)))),
+        "a later turn carries the new version: {:?}",
+        tail.iter()
+            .map(|e| (e.payload.kind(), e.intent_version))
+            .collect::<Vec<_>>()
+    );
+    assert!(tail.iter().all(|e| e.task_id == Some(task)));
 }

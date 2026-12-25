@@ -26,6 +26,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct SessionEvent {
     pub seq: u64,
+    /// Identity other events point at (§17.1 `parent_event_id`, §14.3
+    /// `at_event_id`, §15.3 `ReplaySnapshot::event_id`). Assigned by the
+    /// backend inside `append`, so an event built by hand — a test fixture,
+    /// a projection repair — has none until it goes through a store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<EventId>,
     pub ts: i64,
     pub session_id: SessionId,
     pub scope: ScopeId,
@@ -43,6 +49,7 @@ pub struct SessionEvent {
 /// Builder to construct a `SessionEvent` with defaults for optional fields.
 pub struct EventBuilder {
     seq: u64,
+    event_id: Option<EventId>,
     ts: i64,
     session_id: SessionId,
     scope: ScopeId,
@@ -56,6 +63,7 @@ impl EventBuilder {
     pub fn new(seq: u64, ts: i64, session_id: SessionId) -> Self {
         Self {
             seq,
+            event_id: None,
             ts,
             session_id,
             scope: ScopeId::default_local(),
@@ -68,6 +76,13 @@ impl EventBuilder {
 
     pub fn scope(mut self, s: ScopeId) -> Self {
         self.scope = s;
+        self
+    }
+    /// The id this event carries. A backend mints one when the draft does not
+    /// name it (an import keeps the source identity so its children's
+    /// `parent_event_id` keeps resolving, §17.1).
+    pub fn event_id(mut self, id: EventId) -> Self {
+        self.event_id = Some(id);
         self
     }
     pub fn branch(mut self, b: BranchId) -> Self {
@@ -90,6 +105,7 @@ impl EventBuilder {
     pub fn build(self, payload: EventPayload) -> SessionEvent {
         SessionEvent {
             seq: self.seq,
+            event_id: self.event_id,
             ts: self.ts,
             session_id: self.session_id,
             scope: self.scope,
@@ -130,9 +146,42 @@ mod tests {
         assert!(v["session_id"].is_string());
         assert_eq!(v["branch"], json!("main"));
         // skipped optional fields
+        assert!(v.get("event_id").is_none());
         assert!(v.get("parent_event_id").is_none());
         assert!(v.get("task_id").is_none());
         assert!(v.get("intent_version").is_none());
+    }
+
+    /// An assigned identity is written out and survives a round trip, because
+    /// it is what every DAG / checkpoint anchor refers to (§17.1).
+    #[test]
+    fn event_id_serializes_when_assigned_and_roundtrips() {
+        let sid = SessionId::new();
+        let id = EventId::new();
+        let payload = EventPayload::TurnStart(TurnStartPayload {
+            turn_id: TurnId::new(),
+            agent_id: AgentId::new(),
+            cause: TurnCause::UserInput,
+            input: None,
+        });
+        let ev = EventBuilder::new(1, 1_700_000_000_000, sid)
+            .event_id(id)
+            .build(payload);
+        let v = serde_json::to_value(&ev).unwrap();
+        // Ids serialize transparently (bare uuid), so the wire form is the uuid
+        // and not the human-facing `ev_…` Display form (§17.1).
+        assert_eq!(v["event_id"], json!(id.as_uuid().to_string()));
+        let back: SessionEvent =
+            serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert_eq!(back, ev);
+        // The prefixed form parses back to the same id, which is what the column
+        // writer stores.
+        assert_eq!(id.to_string().parse::<EventId>().unwrap(), id);
+        // A line written before the field existed still decodes.
+        let mut legacy = serde_json::to_value(&ev).unwrap();
+        legacy.as_object_mut().unwrap().remove("event_id");
+        let parsed: SessionEvent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.event_id, None);
     }
 
     #[test]

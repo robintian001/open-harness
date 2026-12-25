@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,13 +29,14 @@ use sqlx::sqlite::{
 use sqlx::Row;
 
 use harness_core::chat::ChatMessage;
+use harness_core::checkpoint::{Checkpoint, CheckpointStatus, CheckpointStore};
 use harness_core::error::{CoreError, Result};
 use harness_core::event::payload::EventPayload;
 use harness_core::event::{frame, EventBuilder, SessionEvent};
-use harness_core::ids::{EventId, ScopeId, SessionId};
+use harness_core::ids::{BranchId, CheckpointId, EventId, IntentId, ScopeId, SessionId};
 use harness_core::persist::{
-    find_dangling_turns, now_ms, Projection, RecoveryReport, SessionMeta, SessionPersistence,
-    SessionStatus,
+    find_dangling_turns, now_ms, EventDraft, Projection, RecoveryReport, SessionMeta,
+    SessionPersistence, SessionStatus,
 };
 
 use crate::schema::{db_err, migrate};
@@ -131,8 +133,9 @@ impl SqlitePersistence {
     async fn insert_event(&self, conn: &mut SqliteConnection, ev: &SessionEvent) -> Result<()> {
         let (kind, data) = split_payload(&ev.payload)?;
         sqlx::query(
-            "INSERT INTO events(session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO events(session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope,
+                                 event_id, intent_id, intent_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(ev.session_id.to_string())
         .bind(ev.seq as i64)
@@ -143,6 +146,9 @@ impl SqlitePersistence {
         .bind(ev.parent_event_id.map(|id| id.to_string()))
         .bind(ev.task_id.map(|id| id.to_string()))
         .bind(ev.scope.as_str())
+        .bind(ev.event_id.map(|id| id.to_string()))
+        .bind(ev.intent_version.map(|(id, _)| id.to_string()))
+        .bind(ev.intent_version.map(|(_, v)| v.get() as i64))
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
@@ -150,8 +156,9 @@ impl SqlitePersistence {
     }
 }
 
-/// Column values back to an envelope. `branch` is written as `main` by every
-/// append path in M2, so rebuilding through `EventBuilder` loses nothing.
+/// Column values back to an envelope. Every §17.1 field the writer stores has to
+/// come back out, or a non-`main` branch reads as `main` and an event identity
+/// disappears on the round trip.
 fn rows_to_events(rows: &[sqlx::sqlite::SqliteRow]) -> Result<Vec<SessionEvent>> {
     rows.iter().map(event_from_row).collect()
 }
@@ -185,11 +192,23 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionEvent> {
     let scope: String = row.try_get("scope").map_err(db_err)?;
     let kind: String = row.try_get("kind").map_err(db_err)?;
     let data: String = row.try_get("payload").map_err(db_err)?;
+    let branch: String = row.try_get("branch").map_err(db_err)?;
+    let event_id: Option<String> = row.try_get("event_id").map_err(db_err)?;
     let parent: Option<String> = row.try_get("parent_event_id").map_err(db_err)?;
     let task: Option<String> = row.try_get("task_id").map_err(db_err)?;
+    let intent_id: Option<String> = row.try_get("intent_id").map_err(db_err)?;
+    let intent_version: Option<i64> = row.try_get("intent_version").map_err(db_err)?;
     let payload: EventPayload = serde_json::from_value(serde_json::json!({"kind": kind, "data": serde_json::from_str::<serde_json::Value>(&data).unwrap_or(serde_json::Value::Null)}))
         .map_err(|e| CoreError::Persistence(format!("bad payload for seq {seq}: {e}")))?;
-    let mut builder = EventBuilder::new(seq as u64, ts, session_id).scope(ScopeId::new(scope));
+    let mut builder = EventBuilder::new(seq as u64, ts, session_id)
+        .scope(ScopeId::new(scope))
+        .branch(BranchId::new(branch));
+    if let Some(id) = event_id {
+        builder = builder.event_id(
+            id.parse()
+                .map_err(|e| CoreError::Persistence(format!("bad event_id: {e}")))?,
+        );
+    }
     if let Some(p) = parent {
         builder = builder.parent(
             EventId::from_str(&p)
@@ -200,6 +219,15 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionEvent> {
         builder = builder.task(
             t.parse()
                 .map_err(|e| CoreError::Persistence(format!("bad task_id: {e}")))?,
+        );
+    }
+    // A row written before §14.1 had columns has one half of the pair at most;
+    // the envelope only carries a complete reference.
+    if let (Some(id), Some(v)) = (intent_id, intent_version) {
+        builder = builder.intent(
+            id.parse::<IntentId>()
+                .map_err(|e| CoreError::Persistence(format!("bad intent_id: {e}")))?,
+            harness_core::ids::IntentVersion::new(v.max(0) as u32),
         );
     }
     Ok(builder.build(payload))
@@ -227,7 +255,7 @@ impl SessionPersistence for SqlitePersistence {
         session: SessionId,
         scope: &ScopeId,
         payload: EventPayload,
-        parent: Option<EventId>,
+        draft: &EventDraft,
     ) -> Result<SessionEvent> {
         // `BEGIN IMMEDIATE` reserves the write lock up front: reading MAX(seq)
         // and inserting then happen with no chance of another writer slipping a
@@ -249,8 +277,21 @@ impl SessionPersistence for SqlitePersistence {
         let seq = current as u64 + 1;
 
         let mut builder = EventBuilder::new(seq, now_ms(), session).scope(scope.clone());
-        if let Some(p) = parent {
+        // The identity is minted here, next to seq / ts, so every persisted event
+        // can be pointed at (§17.1). A draft names one only when it is carrying a
+        // decoded event through the import path.
+        builder = builder.event_id(draft.event_id.unwrap_or_default());
+        if let Some(p) = draft.parent {
             builder = builder.parent(p);
+        }
+        if let Some(b) = &draft.branch {
+            builder = builder.branch(b.clone());
+        }
+        if let Some(t) = draft.task_id {
+            builder = builder.task(t);
+        }
+        if let Some((id, v)) = draft.intent {
+            builder = builder.intent(id, v);
         }
         let ev = builder.build(payload);
         self.insert_event(&mut tx, &ev).await?;
@@ -281,11 +322,13 @@ impl SessionPersistence for SqlitePersistence {
     ) -> Result<Vec<SessionEvent>> {
         let sql = match limit {
             Some(_) => {
-                "SELECT session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope
+                "SELECT session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope,
+                        event_id, intent_id, intent_version
                  FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?"
             }
             None => {
-                "SELECT session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope
+                "SELECT session_id, seq, ts, kind, payload, branch, parent_event_id, task_id, scope,
+                        event_id, intent_id, intent_version
                  FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC"
             }
         };
@@ -309,6 +352,22 @@ impl SessionPersistence for SqlitePersistence {
                 .try_get::<i64, _>("seq")
                 .map_err(db_err)?;
         Ok(v as u64)
+    }
+
+    /// The trait's default scans the whole log; `idx_events_event_id` (§17.1
+    /// migration) makes this a single indexed lookup instead.
+    async fn resolve_event(&self, session: SessionId, event: EventId) -> Result<Option<u64>> {
+        let row = sqlx::query("SELECT seq FROM events WHERE session_id = ? AND event_id = ?")
+            .bind(session.to_string())
+            .bind(event.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(row
+            .map(|r| r.try_get::<i64, _>("seq"))
+            .transpose()
+            .map_err(db_err)?
+            .map(|s| s.max(0) as u64))
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
@@ -482,10 +541,10 @@ impl SessionPersistence for SqlitePersistence {
             report.interrupted_turns += 1;
             for repair in repairs {
                 let payload = repair.payload.clone();
+                let draft = EventDraft::from_event(&repair);
                 // Re-append so seq / ts are assigned by the store, not trusted
                 // from the in-memory computation.
-                self.append(session, &repair.scope, payload, repair.parent_event_id)
-                    .await?;
+                self.append(session, &repair.scope, payload, &draft).await?;
             }
             self.set_status(session, SessionStatus::Interrupted).await?;
         }
@@ -510,6 +569,160 @@ impl SessionPersistence for SqlitePersistence {
     fn location(&self) -> String {
         self.location.clone()
     }
+
+    /// The §14.3 registry on this same pool: one database holds the log and the
+    /// anchors into it, so `checkpoint/set` can be checked against real events and
+    /// §15.2 step 5 can re-arm them at startup.
+    fn checkpoint_store(&self) -> Option<Arc<dyn CheckpointStore>> {
+        Some(Arc::new(self.checkpoint_registry()))
+    }
+}
+
+/// §14.3 / §22.1: armed checkpoints live in the same database as the log they
+/// anchor into, so a restart can re-arm them (§15.2 step 5) and an anchor can
+/// never point at an event this store has never seen.
+///
+/// A handle over the shared [`SqlitePool`], which is what lets a server hold the
+/// registry without holding an `Arc` of the whole event store.
+#[derive(Clone)]
+pub struct SqliteCheckpointStore {
+    pool: SqlitePool,
+}
+
+#[async_trait]
+impl CheckpointStore for SqliteCheckpointStore {
+    async fn arm(&self, checkpoint: &Checkpoint) -> Result<()> {
+        // Idempotent on `id`: re-arming the same checkpoint (a retry after a
+        // partial failure) must not fail the caller or leave two rows.
+        sqlx::query(
+            "INSERT INTO checkpoints(id, session_id, at_event_id, created_by, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               session_id = excluded.session_id,
+               at_event_id = excluded.at_event_id,
+               created_by = excluded.created_by,
+               status = excluded.status",
+        )
+        .bind(checkpoint.id.to_string())
+        .bind(checkpoint.session_id.to_string())
+        .bind(checkpoint.at_event_id.to_string())
+        .bind(checkpoint.created_by.to_string())
+        .bind(checkpoint.status.as_str())
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get(&self, id: CheckpointId) -> Result<Option<Checkpoint>> {
+        let row = sqlx::query(
+            "SELECT id, session_id, at_event_id, created_by, status FROM checkpoints WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        match row {
+            Some(r) => checkpoint_from_row(&r).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn set_checkpoint_status(
+        &self,
+        id: CheckpointId,
+        status: CheckpointStatus,
+    ) -> Result<()> {
+        let n = sqlx::query("UPDATE checkpoints SET status = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+        if n == 0 {
+            return Err(CoreError::CheckpointNotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn list_armed(&self, session: Option<SessionId>) -> Result<Vec<Checkpoint>> {
+        let sql = if session.is_some() {
+            "SELECT id, session_id, at_event_id, created_by, status FROM checkpoints
+             WHERE status = 'armed' AND session_id = ? ORDER BY created_at ASC, id ASC"
+        } else {
+            "SELECT id, session_id, at_event_id, created_by, status FROM checkpoints
+             WHERE status = 'armed' ORDER BY created_at ASC, id ASC"
+        };
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(s) = session {
+            q = q.bind(s.to_string());
+        }
+        let rows = q.fetch_all(&self.pool).await.map_err(db_err)?;
+        rows.iter().map(checkpoint_from_row).collect()
+    }
+}
+
+impl SqlitePersistence {
+    /// The checkpoint registry sharing this store's pool.
+    pub fn checkpoint_registry(&self) -> SqliteCheckpointStore {
+        SqliteCheckpointStore {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+/// The same registry reached through the event store itself, so an `Arc<SqlitePersistence>`
+/// is all a caller needs to arm and release checkpoints.
+#[async_trait]
+impl CheckpointStore for SqlitePersistence {
+    async fn arm(&self, checkpoint: &Checkpoint) -> Result<()> {
+        self.checkpoint_registry().arm(checkpoint).await
+    }
+
+    async fn get(&self, id: CheckpointId) -> Result<Option<Checkpoint>> {
+        self.checkpoint_registry().get(id).await
+    }
+
+    async fn set_checkpoint_status(
+        &self,
+        id: CheckpointId,
+        status: CheckpointStatus,
+    ) -> Result<()> {
+        self.checkpoint_registry()
+            .set_checkpoint_status(id, status)
+            .await
+    }
+
+    async fn list_armed(&self, session: Option<SessionId>) -> Result<Vec<Checkpoint>> {
+        self.checkpoint_registry().list_armed(session).await
+    }
+}
+
+fn checkpoint_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Checkpoint> {
+    let id: String = row.try_get("id").map_err(db_err)?;
+    let session_id: String = row.try_get("session_id").map_err(db_err)?;
+    let at_event_id: String = row.try_get("at_event_id").map_err(db_err)?;
+    let created_by: String = row.try_get("created_by").map_err(db_err)?;
+    let status: String = row.try_get("status").map_err(db_err)?;
+    Ok(Checkpoint {
+        id: id
+            .parse()
+            .map_err(|e| CoreError::Persistence(format!("bad checkpoints.id: {e}")))?,
+        session_id: session_id
+            .parse()
+            .map_err(|e| CoreError::Persistence(format!("bad checkpoints.session_id: {e}")))?,
+        at_event_id: at_event_id
+            .parse()
+            .map_err(|e| CoreError::Persistence(format!("bad checkpoints.at_event_id: {e}")))?,
+        created_by: created_by
+            .parse()
+            .map_err(|e| CoreError::Persistence(format!("bad checkpoints.created_by: {e}")))?,
+        // An unrecognised state is treated as spent rather than armed: a row no
+        // one can interpret must not park a turn forever (§22.1).
+        status: CheckpointStatus::parse(&status).unwrap_or(CheckpointStatus::Cleared),
+    })
 }
 
 fn meta_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionMeta> {

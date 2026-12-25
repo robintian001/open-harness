@@ -3,6 +3,7 @@
 //! See `docs/harness-rust-architecture.md` §3, §5.4, §15, §17, §22.
 
 pub mod chat;
+pub mod checkpoint;
 pub mod config;
 pub mod context;
 pub mod error;
@@ -16,6 +17,10 @@ pub mod persist;
 pub mod session;
 
 pub use chat::{ChatMessage, Role};
+pub use checkpoint::{
+    Checkpoint, CheckpointStatus, CheckpointStore, CheckpointWatch, InMemoryCheckpointStore,
+    ReleaseDirective,
+};
 pub use config::{
     ApprovalPolicy, CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig, LlmProviderKind,
     SecurityConfig, SessionConfig, ToolConfig,
@@ -36,7 +41,8 @@ pub use ids::{
     StepId, TaskId, ToolCallId, TurnId, WorkflowId,
 };
 pub use persist::{
-    InMemoryPersistence, Projection, RecoveryReport, SessionMeta, SessionPersistence, SessionStatus,
+    EventDraft, InMemoryPersistence, Projection, RecoveryReport, SessionMeta, SessionPersistence,
+    SessionStatus,
 };
 pub use session::manager::SessionManager;
 pub use session::{

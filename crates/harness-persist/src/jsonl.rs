@@ -14,7 +14,7 @@ use harness_core::error::{CoreError, Result};
 use harness_core::event::frame;
 use harness_core::event::SessionEvent;
 use harness_core::ids::SessionId;
-use harness_core::persist::SessionPersistence;
+use harness_core::persist::{EventDraft, SessionPersistence};
 
 /// Outcome of an import.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,6 +84,12 @@ pub fn repair_file(path: impl AsRef<Path>) -> Result<Vec<SessionEvent>> {
 /// that already has events would otherwise be handed colliding primary keys.
 /// The original seq is returned in the report only through `imported`, and a
 /// mismatch is logged so a partial export is visible rather than silent.
+///
+/// The §17.1 envelope is carried through verbatim — identity, DAG parent,
+/// branch and attribution — because renumbering seq must not orphan the children
+/// that point at a source `parent_event_id`, and an import that silently dropped
+/// the branch or the intent would make the target log disagree with its own
+/// export.
 pub async fn import_events(
     store: &dyn SessionPersistence,
     session: SessionId,
@@ -100,7 +106,12 @@ pub async fn import_events(
             );
         }
         store
-            .append(session, &ev.scope, ev.payload.clone(), ev.parent_event_id)
+            .append(
+                session,
+                &ev.scope,
+                ev.payload.clone(),
+                &EventDraft::from_event(ev),
+            )
             .await?;
         imported += 1;
     }
@@ -167,7 +178,12 @@ mod tests {
         let sid = SessionId::new();
         for _ in 0..4 {
             store
-                .append(sid, &ScopeId::default_local(), turn_payload(), None)
+                .append(
+                    sid,
+                    &ScopeId::default_local(),
+                    turn_payload(),
+                    &EventDraft::default(),
+                )
                 .await
                 .unwrap();
         }

@@ -8,6 +8,12 @@
 //! shared bus. The stores are guarded by an async lock only long enough to mutate
 //! and extract the payload; the `await` on `append` happens after the guard is
 //! dropped, so event writes never hold the state lock.
+//!
+//! The orchestrator is also the only producer of §17.1 attribution: creating or
+//! revising an intent and transiting a task stamp the bound [`Session`]'s
+//! attribution slot, so every later event on that session — including the turns the
+//! agents run next — carries the `task_id` / `intent_version` the §32 attribution
+//! view reads back. An append failure is propagated, never swallowed.
 
 use std::sync::Arc;
 
@@ -70,6 +76,11 @@ impl Orchestrator {
         item: WorkItem,
     ) -> Result<TeamAssignPayload> {
         let payload = self.team.lock().await.assign(member, role, task_id, item)?;
+        // An assignment names the task it serves, and the work that follows runs
+        // under that task (§32).
+        if let Some(task) = task_id {
+            self.session.set_attribution(Some(task), None);
+        }
         self.session
             .append(EventPayload::TeamAssign(payload.clone()))
             .await?;
@@ -89,19 +100,21 @@ impl Orchestrator {
     // ---- Intent -----------------------------------------------------------
 
     /// Create a v1 intent and record `intent/version@1`.
+    ///
+    /// The event write is part of the contract: a session that cannot record the
+    /// intent has not agreed to it, so the error is propagated rather than dropped.
     pub async fn create_intent(
         &self,
         statement: impl Into<String> + Send,
         source: IntentSource,
-    ) -> (IntentId, IntentVersionPayload) {
+    ) -> Result<(IntentId, IntentVersionPayload)> {
         let (id, payload) = self.intents.lock().await.create(statement, source);
-        // Best-effort record: the store is authoritative in-process; a session
-        // write error is surfaced to the caller via the returned event append.
-        let _append = self
-            .session
+        self.session
+            .set_attribution(None, Some((id, payload.version)));
+        self.session
             .append(EventPayload::IntentVersioned(payload.clone()))
-            .await;
-        (id, payload)
+            .await?;
+        Ok((id, payload))
     }
 
     /// Append a new superseding intent version and record `intent/version@1`.
@@ -112,6 +125,8 @@ impl Orchestrator {
         source: IntentSource,
     ) -> Result<IntentVersionPayload> {
         let payload = self.intents.lock().await.revise(id, statement, source)?;
+        self.session
+            .set_attribution(None, Some((id, payload.version)));
         self.session
             .append(EventPayload::IntentVersioned(payload.clone()))
             .await?;
@@ -142,6 +157,10 @@ impl Orchestrator {
     }
 
     /// Move a task to `to`, recording `task/state@1` with actor / reason.
+    ///
+    /// The transition also stamps the session's attribution slot with this task and
+    /// the intent version it was cut from, so the turns that follow are attributable
+    /// without the caller repeating the ids (§32).
     pub async fn transit_task(
         &self,
         id: TaskId,
@@ -149,7 +168,24 @@ impl Orchestrator {
         reason: Option<String>,
         actor: ActorId,
     ) -> Result<TaskStatePayload> {
-        let payload = self.tasks.lock().await.transit(id, to, reason, actor)?;
+        let (payload, intent_id) = {
+            let mut tasks = self.tasks.lock().await;
+            let payload = tasks.transit(id, to, reason, actor)?;
+            (payload, tasks.get(id).and_then(|t| t.intent_id))
+        };
+        // Resolved before the append, so the slot is right for this event and for
+        // everything the session writes afterwards (§32).
+        let intent = match intent_id {
+            Some(iid) => self
+                .intents
+                .lock()
+                .await
+                .get(iid)
+                .and_then(|i| i.head())
+                .map(|r| (iid, r.version)),
+            None => None,
+        };
+        self.session.set_attribution(Some(id), intent);
         self.session
             .append(EventPayload::TaskState(payload.clone()))
             .await?;

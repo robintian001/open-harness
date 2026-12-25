@@ -29,13 +29,13 @@ use crate::chat::{context_hash, ChatMessage};
 use crate::context::{estimate_history_tokens, UsageTracker};
 use crate::error::{CoreError, Result};
 use crate::event::payload::{
-    AssistantMessagePayload, CompactionApplyPayload, EventPayload, ToolResultPayload,
-    UserMessagePayload,
+    AssistantMessagePayload, CompactionApplyPayload, EventPayload, IntentVersionRef,
+    ToolResultPayload, UserMessagePayload,
 };
 use crate::event::SessionEvent;
 use crate::event_bus::EventBus;
-use crate::ids::{ContentRef, EventId, ScopeId, SessionId};
-use crate::persist::{Projection, SessionPersistence, SessionStatus};
+use crate::ids::{ContentRef, EventId, ScopeId, SessionId, TaskId};
+use crate::persist::{EventDraft, Projection, SessionPersistence, SessionStatus};
 
 /// A session bound to a persistence backend.
 pub struct Session {
@@ -53,6 +53,11 @@ pub struct Session {
     /// across sessions by the [`SessionManager`](manager::SessionManager) so a
     /// server has a single broadcast point; a standalone session owns one.
     bus: Arc<EventBus>,
+    /// Session-level attribution context (§14.1 / §14.2): the task and intent
+    /// version an event belongs to when the caller does not name one. Kept on
+    /// the handle rather than on `TurnOptions` because the manager caches
+    /// `Arc<Session>`, so every connection to a session shares one context.
+    attribution: std::sync::Mutex<Option<(Option<TaskId>, Option<IntentVersionRef>)>>,
 }
 
 impl Session {
@@ -71,6 +76,7 @@ impl Session {
             turn_lock: tokio::sync::Mutex::new(()),
             active_cancel: std::sync::Mutex::new(None),
             bus: Arc::new(EventBus::with_default_capacity()),
+            attribution: std::sync::Mutex::new(None),
         })
     }
 
@@ -91,6 +97,7 @@ impl Session {
             turn_lock: tokio::sync::Mutex::new(()),
             active_cancel: std::sync::Mutex::new(None),
             bus,
+            attribution: std::sync::Mutex::new(None),
         })
     }
 
@@ -136,22 +143,65 @@ impl Session {
 
     /// Append one event; the backend assigns seq / ts.
     pub async fn append(&self, payload: EventPayload) -> Result<SessionEvent> {
-        self.append_with_parent(payload, None).await
+        self.append_draft(payload, &EventDraft::default()).await
     }
 
-    /// Append with an explicit DAG parent (§17.1 `parent_event_id`).
-    pub async fn append_with_parent(
+    /// Append with the §17.1 envelope fields the caller wants stated (DAG
+    /// parent, branch, task, intent version). Anything the draft leaves unset
+    /// falls back to the session's
+    /// [`attribution`](Session::set_attribution) slot; the draft always wins.
+    pub async fn append_draft(
         &self,
         payload: EventPayload,
-        parent: Option<EventId>,
+        draft: &EventDraft,
     ) -> Result<SessionEvent> {
+        let effective = draft.or(&self.attribution_draft());
         let ev = self
             .store
-            .append(self.id, &self.scope, payload, parent)
+            .append(self.id, &self.scope, payload, &effective)
             .await?;
         // A bus with no receivers drops the event without affecting the log.
         self.bus.publish(Arc::new(ev.clone()));
         Ok(ev)
+    }
+
+    /// Resolve an event identity to its `seq` (§14.3 `at_event_id`, §32, §34).
+    pub async fn resolve_event(&self, event: EventId) -> Result<Option<u64>> {
+        self.store.resolve_event(self.id, event).await
+    }
+
+    /// Record the task / intent version that later appends belong to (§14.1,
+    /// §14.2). `None` components are left as they were, so a caller that only
+    /// knows the intent does not erase the task.
+    pub fn set_attribution(
+        &self,
+        task: Option<TaskId>,
+        intent: Option<IntentVersionRef>,
+    ) -> (Option<TaskId>, Option<IntentVersionRef>) {
+        let mut slot = self.attribution.lock().unwrap_or_else(|e| e.into_inner());
+        let next = (
+            task.or_else(|| slot.as_ref().and_then(|s| s.0)),
+            intent.or_else(|| slot.as_ref().and_then(|s| s.1)),
+        );
+        *slot = Some(next);
+        next
+    }
+
+    /// Current session-level attribution context.
+    pub fn attribution(&self) -> Option<(Option<TaskId>, Option<IntentVersionRef>)> {
+        *self.attribution.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The slot expressed as a draft, for [`Session::append_draft`].
+    fn attribution_draft(&self) -> EventDraft {
+        match self.attribution() {
+            Some((task_id, intent)) => EventDraft {
+                task_id,
+                intent,
+                ..Default::default()
+            },
+            None => EventDraft::default(),
+        }
     }
 
     /// Every persisted event, oldest first.

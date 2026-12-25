@@ -14,8 +14,9 @@ pub mod rpc;
 pub mod state;
 pub mod ws;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -26,6 +27,7 @@ use serde_json::{json, Value as JsonValue};
 use tokio::task::JoinHandle;
 
 use harness_context::ContextWiring;
+use harness_core::checkpoint::{CheckpointStatus, CheckpointStore, InMemoryCheckpointStore};
 use harness_core::config::{HarnessConfig, LlmProviderKind};
 use harness_core::error::{CoreError, Result};
 use harness_core::event_bus::EventBus;
@@ -46,6 +48,9 @@ pub struct ServerBuilder {
     config: HarnessConfig,
     adapter: Option<Arc<dyn LlmAdapter>>,
     store: Option<Arc<dyn SessionPersistence>>,
+    /// §14.3 registry. Left unset, the build reuses the event backend's own table
+    /// (`SqlitePersistence`) and falls back to a process-local registry otherwise.
+    checkpoint_store: Option<Arc<dyn CheckpointStore>>,
     token: Option<String>,
 }
 
@@ -55,6 +60,7 @@ impl ServerBuilder {
             config,
             adapter: None,
             store: None,
+            checkpoint_store: None,
             token: None,
         }
     }
@@ -66,6 +72,13 @@ impl ServerBuilder {
 
     pub fn store(mut self, store: Arc<dyn SessionPersistence>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Override where armed checkpoints live (§22.1). A backend that keeps no
+    /// checkpoint table would otherwise lose them across a restart.
+    pub fn checkpoint_store(mut self, store: Arc<dyn CheckpointStore>) -> Self {
+        self.checkpoint_store = Some(store);
         self
     }
 
@@ -86,6 +99,17 @@ impl ServerBuilder {
                 }
                 _ => Arc::new(SqlitePersistence::open(&cfg.session.db_path).await?),
             },
+        };
+
+        // §14.3: prefer the registry that lives on the event backend's own pool, so an
+        // anchor and the log it points at cannot disagree. A backend without one (the
+        // in-memory store) gets a process-local registry — armed checkpoints then
+        // survive the turn but not the restart, which is what its §15.2 says.
+        let checkpoints: Arc<dyn CheckpointStore> = match self.checkpoint_store {
+            Some(c) => c,
+            None => store
+                .checkpoint_store()
+                .unwrap_or_else(|| Arc::new(InMemoryCheckpointStore::new())),
         };
 
         let adapter: Arc<dyn LlmAdapter> = match self.adapter {
@@ -147,7 +171,7 @@ impl ServerBuilder {
                 .with_retry(cfg.retry.clone()),
         );
 
-        Ok(Arc::new(ServerState {
+        Ok(warm_pending_checkpoints(Arc::new(ServerState {
             config: cfg,
             manager,
             bus,
@@ -157,8 +181,54 @@ impl ServerBuilder {
             approval,
             token: self.token,
             default_scope,
+            checkpoints,
+            watches: Mutex::new(HashMap::new()),
         }))
+        .await)
     }
+}
+
+/// §15.2 step 5: hand every still-armed checkpoint back to the loop's watch before
+/// the first request is served, so a restart resumes the gates a human had set.
+///
+/// An anchor whose event is gone — crash recovery truncated the tail behind the last
+/// committed turn (§15.2 step 1) — can never be last in the log again, so it is
+/// cleared rather than left to park some future turn forever.
+async fn warm_pending_checkpoints(state: Arc<ServerState>) -> Arc<ServerState> {
+    let armed = match state.checkpoints.list_armed(None).await {
+        Ok(armed) => armed,
+        Err(e) => {
+            tracing::warn!(error = %e, "checkpoint prewarm skipped");
+            return state;
+        }
+    };
+    for cp in armed {
+        let resolved = state
+            .manager
+            .store()
+            .resolve_event(cp.session_id, cp.at_event_id)
+            .await
+            .ok()
+            .flatten();
+        if resolved.is_some() {
+            state.watch(cp.session_id).arm(cp);
+        } else {
+            tracing::warn!(
+                checkpoint = %cp.id,
+                session = %cp.session_id,
+                anchor = %cp.at_event_id,
+                "checkpoint anchor is no longer in the log; clearing it (§15.2)"
+            );
+            if let Err(e) = state
+                .checkpoints
+                .set_checkpoint_status(cp.id, CheckpointStatus::Cleared)
+                .await
+            {
+                tracing::warn!(error = %e, "could not clear a stale checkpoint");
+            }
+        }
+    }
+    state
 }
 
 /// The axum router: a single WebSocket upgrade endpoint, a JWT mint route, and a

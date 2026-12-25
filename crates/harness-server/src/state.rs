@@ -4,11 +4,13 @@
 //! task. Everything in it is `Arc`-shared so a WebSocket message loop can
 //! reach the runtime without locks beyond what the runtime already uses.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
+use harness_core::checkpoint::{CheckpointStore, CheckpointWatch};
 use harness_core::config::HarnessConfig;
 use harness_core::event_bus::EventBus;
-use harness_core::ids::ScopeId;
+use harness_core::ids::{ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
 use harness_core::session::manager::SessionManager;
 use harness_security::ApprovalEngine;
@@ -36,10 +38,28 @@ pub struct ServerState {
     /// neither `scope` nor a usable `sub` — land here, so it is resolved at
     /// startup rather than being re-trusted per connection (§16).
     pub default_scope: ScopeId,
+    /// §14.3: the armed anchors, durable so a restart can re-arm them (§15.2
+    /// step 5). Shares the event backend's pool when that backend has a registry.
+    pub checkpoints: Arc<dyn CheckpointStore>,
+    /// Per-session in-process half of §22.1: the running turn consults its watch
+    /// before every append, and `checkpoint/release` wakes it through the same
+    /// handle. Created on first use, so a session that never sets a checkpoint pays
+    /// nothing — and every connection to one session shares the watch that is
+    /// parking the turn, which is what makes 1011 observable.
+    pub watches: Mutex<HashMap<SessionId, Arc<CheckpointWatch>>>,
 }
 
 impl ServerState {
     pub fn token_required(&self) -> bool {
         self.token.is_some()
+    }
+
+    /// The watch a turn of `session` runs under, creating it if needed.
+    pub fn watch(&self, session: SessionId) -> Arc<CheckpointWatch> {
+        let mut map = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(session)
+                .or_insert_with(|| Arc::new(CheckpointWatch::new())),
+        )
     }
 }

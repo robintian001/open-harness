@@ -2,7 +2,7 @@
 
 Rust Agent Runtime — event-sourced session log + capability seams + plugin host.
 
-Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.21.
+Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.23.
 
 ## Status
 
@@ -13,8 +13,10 @@ foundation, `0.3.0`) and M4 (plugin host + multi-agent orchestration, `0.4.0`).
 **M6 is in progress on the same `0.5.0`** (no bump until the milestone closes):
 PR-1 landed the §27 scope tree and the write side of tenancy, PR-2 wired scope
 validation into every trust boundary and pushed tenant visibility filtering into
-SQL. For a code-as-truth list of what the protocol surface actually implements
-(12 of the §24 methods today), see **§36 (implementation-status reconciliation)**
+SQL, PR-3 delivered the event identity + DAG truth + the §22.1 `checkpoint_wait`
+suspension point (making error code 1011 reachable for the first time). For a
+code-as-truth list of what the protocol surface actually implements (15 of the
+§24 methods today), see **§36 (implementation-status reconciliation)**
 in `docs/harness-rust-architecture.md` — the design doc's "done" markers mean
 *specified*, not *implemented*. Current workspace (12 crates):
 
@@ -48,7 +50,8 @@ event to the session log — is now covered against the durable backend by
 
 - **SQLite is the only source of truth** (§5.4). WAL mode, versioned schema
   migrations, `events` / `session_meta` / `session_projection` /
-  `replay_snapshots` (table reserved for M8). Seq and ts are assigned inside a
+  `replay_snapshots` (table reserved for M8). Seq and ts — and, since M6 PR-3,
+  the event's random `event_id` — are assigned inside a
   `BEGIN IMMEDIATE` transaction, so concurrent sessions cannot collide.
   JSONL survives as an export/import codec (`session export --out FILE`).
 - **Multi-session concurrency** (§7-2): one turn per session (a second attempt
@@ -180,7 +183,56 @@ version `0.5.0`, still no protocol change):
   end-to-end case asserting a malformed scope is refused at every boundary.
 - **Deliberately deferred**: removing the `#[deprecated] SessionLog` alias. It is
   a public API break and would require a version bump, so it waits for the M6
-  close-out (`0.6.0`).
+  close-out (`0.6.0`). The same settlement covers PR-3's `append` signature
+  change and the removal of `Session::append_with_parent`.
+
+The third M6 PR stops *declaring* protocol fields that nothing produces and
+starts *filling* them (still `0.5.0`, still no new event kind or error code):
+
+- **Event identity** (§17.1): `SessionEvent` gains `event_id: Option<EventId>`,
+  minted by the backend inside the append transaction — the same place `seq` and
+  `ts` are assigned — so `§14.3 at_event_id`, `§15.3 ReplaySnapshot.event_id` and
+  `parent_event_id` can finally point at a real event. Events built purely in
+  memory (`EventBuilder` fixtures, projection repairs) have none. Ids are
+  *random*, not derived from `(session, seq)`, because JSONL import renumbers
+  dense seqs and derived ids would orphan every parent link. `resolve_event(id)`
+  (trait default: linear scan; SQLite: indexed lookup) turns an id back into a
+  `seq`.
+- **A real write channel** (§17.1): `EventDraft{event_id, parent, branch, task_id,
+  intent}` replaces the fourth `append` parameter (**breaking signature** — a
+  consumer-supplied backend must mint `event_id` itself). `Session::append` is now
+  a thin `append_draft(&EventDraft::default())` shell. JSONL import preserves the
+  source identity verbatim, which also fixes a pre-existing bug where import
+  silently dropped `branch` and `intent_version`.
+- **DAG truth** (§17.1): the agent loop keeps `TurnAnchors` and fills every
+  event's parent from the rule table in the architecture doc (retries are
+  *siblings* under `request/header@1`, not a chain). Links are built within one
+  session only — events are sharded per session, so a cross-session id could
+  never resolve.
+- **Attribution truth** (§14): `Session::set_attribution` is a sticky slot the
+  backend consults when a draft leaves `task_id` / `intent_version` unset, and
+  `harness-orchestration` (create/revise intent, transit/assign task) is its real
+  producer — `create_intent` no longer swallows a write error.
+- **Schema** (§15.2, §17.4): migrations V2/V3 add the envelope columns plus the
+  armed `checkpoints` table (`SCHEMA_VERSION` 5 → 7), with a new `POST_MIGRATIONS`
+  hook that backfills existing rows' ids in Rust (deterministic, idempotent). A
+  legacy database upgrades in place and stays readable.
+- **Suspension point** (§22.1): new `harness-core::checkpoint`
+  (`Checkpoint` / `CheckpointStatus` / `CheckpointStore` / `CheckpointWatch`) and
+  the `checkpoint/set` / `checkpoint/clear` / `checkpoint/release` methods
+  (**12 → 15 registered**). A hit parks the turn *in place* — still holding the
+  session slot — so `session/send` answers **1011 `CHECKPOINT_WAITING`** rather
+  than `BUSY` 1007; that ordering is what makes the code reachable, and an
+  end-to-end test locks it. `agent/pre-checkpoint` fires for real for the first
+  time (it may rewrite the release directive; `Reject` downgrades to stop). No
+  answer by `[session].checkpoint_timeout` takes the conservative branch: the
+  checkpoint is cleared and the turn ends `interrupted` with `error.code = 1011`
+  — an unanswered gate is never silently walked through.
+- **What is *not* claimed**: `branch` is now readable and writable, but nothing
+  in the runtime produces a non-`main` branch (§34 has not started) — the channel
+  exists, the capability does not. §32 attribution, §33 gate and §34 replay
+  remain PR-4/PR-5 work, so 1008 / 1009 / 1010 / 1012 stay unreachable and the
+  `intent/*`, `task/*`, `update/*` method groups still answer `-32601`.
 
 ## Build & Run
 
@@ -270,22 +322,29 @@ otherwise) may appear under `crates/**` outside this README and `docs/`.
 
 M1–M5 are on `main` (tags `m1-complete` … `m5-complete`). Remaining roadmap items:
 
-- **M6** — after PR-1 (write isolation) and PR-2 (trust-boundary validation +
-  SQL filtering), what remains is protocol delivery rather than tenancy: the
-  `intent/*` / `task/*` RPC group (§31.3), which also starts writing the
-  session-envelope `task_id` / `intent_version` columns that today are carried
-  only inside orchestration event payloads; a `SessionId` wire form carrying its
-  scope prefix (currently enforced by two runtime checks); and the close-out
-  bump to `0.6.0` (which is where `SessionLog` finally goes away).
+- **M6** — after PR-1 (write isolation), PR-2 (trust-boundary validation +
+  SQL filtering) and PR-3 (event identity, DAG truth, `checkpoint_wait`), what
+  remains is protocol delivery rather than tenancy: the `intent/*` / `task/*` RPC
+  group (§31.3) — the envelope columns those methods would populate are being
+  written since PR-3, but no RPC reads them back yet; the §32 attribution index,
+  §33 gate runner and §34 replay engine, which PR-3 deliberately left out so each
+  can be validated against its own §20 performance target; a `SessionId` wire form
+  carrying its scope prefix (currently enforced by two runtime checks); and the
+  close-out bump to `0.6.0` (which is where `SessionLog` finally goes away and the
+  PR-3 API break is settled).
 - Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is
   reserved), Bundle packaging / OTA (§11), and further platform work.
 
-A note on the reserved envelope fields (`parent_event_id`, `branch`, `task_id`,
-`intent_version`): the log stores and round-trips them, but **nothing in the
-runtime writes a non-null value yet** — `Session::append` passes `None` and there
-is no `append_with_parent` caller outside the definition. They are carried
-inertly until the DAG producer lands, so consumers must not build a trajectory
-graph on them yet (see §36 of the architecture doc).
+A note on the envelope fields (`parent_event_id`, `branch`, `task_id`,
+`intent_version`) and the `event_id` PR-3 added: as of PR-3 the log mints,
+stores and round-trips all five, and the agent loop plus
+`harness-orchestration` are real producers for `event_id`, `parent_event_id`,
+`task_id` and `intent_version`. `branch` is the exception — the column, the
+draft field and the read-back path all work, but no runtime code writes anything
+but `main` until §34 lands, so a consumer must not build a branch-aware
+trajectory graph on it yet (see §36 of the architecture doc). Hosts that append
+events outside the agent loop must pass `EventDraft` explicitly or set
+`Session::set_attribution`; the defaults will not invent a parent.
 
 ## License
 
