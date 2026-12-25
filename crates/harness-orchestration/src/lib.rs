@@ -7,7 +7,13 @@
 //! replays and fans out through the same bus as ordinary turns.
 
 pub mod error;
+pub mod orchestrator;
+pub mod store;
 pub mod subagent;
+pub mod team;
 
 pub use error::{OrchestrationError, Result};
+pub use orchestrator::Orchestrator;
+pub use store::{Intent, IntentRevision, IntentStore, Task, TaskStore};
 pub use subagent::{SubAgentCoordinator, SubAgentResult};
+pub use team::{AgentTeam, TeamMember, WorkItem};
