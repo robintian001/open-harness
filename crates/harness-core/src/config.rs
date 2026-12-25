@@ -453,6 +453,102 @@ pub struct IntentConfig {
     pub persist: bool,
 }
 
+/// JWT signing-algorithm family for connection authentication (§24.3, §16, M5).
+/// The algorithm picks where the key material comes from: `Hmac` reads a shared
+/// secret from an environment variable; the asymmetric variants read a PEM key
+/// from disk. Only the *name* of the source lives in the config — never the
+/// secret itself (§13 red line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JwtAlg {
+    /// Symmetric HMAC-SHA256; secret in `AuthConfig::secret_env`.
+    #[default]
+    Hmac,
+    /// Ed25519; signing key / verification key read from the configured paths.
+    Ed25519,
+    /// RSASSA-PKCS1-v1_5 (RSA); signing key / verification key read from paths.
+    Rs256,
+}
+
+impl JwtAlg {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "hmac" | "hs256" => Some(Self::Hmac),
+            "ed25519" => Some(Self::Ed25519),
+            "rs256" => Some(Self::Rs256),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hmac => "hmac",
+            Self::Ed25519 => "ed25519",
+            Self::Rs256 => "rs256",
+        }
+    }
+
+    /// Symmetric algorithms verify with the same secret they sign with; the
+    /// asymmetric ones verify with a public key.
+    pub fn is_symmetric(&self) -> bool {
+        matches!(self, Self::Hmac)
+    }
+}
+
+/// Access authentication and tenant identification (§24.3, §16, M5).
+///
+/// `enforce` is off by default so an M3-style single-tenant server keeps
+/// working; when on, every `/ws` connection must present a JWT the server can
+/// verify, and its tenant scope derives from the signed claims rather than any
+/// client-supplied string.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct AuthConfig {
+    /// When `false` the server runs single-tenant dev mode and skips JWT checks.
+    pub enforce: bool,
+    /// Signing/verification algorithm family.
+    pub alg: JwtAlg,
+    /// Name of the environment variable holding the HMAC secret (symmetric
+    /// only). The secret itself is never stored here (§13 red line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<String>,
+    /// PEM public key used to verify signatures (asymmetric algorithms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_path: Option<PathBuf>,
+    /// PEM private key used to sign tokens (asymmetric algorithms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<PathBuf>,
+    /// Expected `iss` claim.
+    pub issuer: String,
+    /// Expected `aud` claim.
+    pub audience: String,
+    /// Lifetime of an issued access token, in whole seconds.
+    pub access_ttl_secs: u64,
+    /// Clock skew tolerated during validation, in whole seconds.
+    pub leeway_secs: u64,
+    /// Scope used when a verified token carries no `scope` claim and no `sub`
+    /// to fall back to. Matches [`crate::ids::ScopeId::default_local`].
+    pub default_scope: String,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            // Off by default: existing single-tenant deployments keep working.
+            enforce: false,
+            alg: JwtAlg::default(),
+            secret_env: Some("HARNESS_AUTH_SECRET".into()),
+            public_key_path: None,
+            private_key_path: None,
+            issuer: "harness".into(),
+            audience: "harness-client".into(),
+            access_ttl_secs: 3600,
+            leeway_secs: 30,
+            default_scope: "local/default".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct HarnessConfig {
@@ -468,6 +564,7 @@ pub struct HarnessConfig {
     pub plugins: Vec<PluginConfig>,
     pub orchestration: OrchestrationConfig,
     pub intent: IntentConfig,
+    pub auth: AuthConfig,
 }
 
 impl Default for HarnessConfig {
@@ -513,6 +610,7 @@ impl Default for HarnessConfig {
             plugins: Vec::new(),
             orchestration: OrchestrationConfig::default(),
             intent: IntentConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }
@@ -1043,5 +1141,63 @@ mod tests {
         assert!(!p.capabilities.network);
         assert_eq!(p.capabilities.max_memory_bytes, Some(1_048_576));
         assert_eq!(p.capabilities.max_cpu_ms, Some(500));
+    }
+
+    // --- PR-1: M5 access authentication / tenant config ------------------
+
+    #[test]
+    fn auth_defaults_are_off_and_hmac_with_env_secret() {
+        let cfg = HarnessConfig::default();
+        // Off by default so an M3 single-tenant server keeps working.
+        assert!(!cfg.auth.enforce);
+        assert_eq!(cfg.auth.alg, JwtAlg::Hmac);
+        assert!(cfg.auth.alg.is_symmetric());
+        assert_eq!(cfg.auth.secret_env.as_deref(), Some("HARNESS_AUTH_SECRET"));
+        assert!(cfg.auth.public_key_path.is_none());
+        assert_eq!(cfg.auth.default_scope, "local/default");
+        assert!(cfg.auth.access_ttl_secs > 0);
+    }
+
+    #[test]
+    fn jwt_alg_parses_and_round_trips() {
+        assert_eq!(JwtAlg::parse("hmac"), Some(JwtAlg::Hmac));
+        assert_eq!(JwtAlg::parse("HS256"), Some(JwtAlg::Hmac));
+        assert_eq!(JwtAlg::parse("ed25519"), Some(JwtAlg::Ed25519));
+        assert_eq!(JwtAlg::parse("rs256"), Some(JwtAlg::Rs256));
+        assert_eq!(JwtAlg::parse("weird"), None);
+        for alg in [JwtAlg::Hmac, JwtAlg::Ed25519, JwtAlg::Rs256] {
+            assert_eq!(JwtAlg::parse(alg.as_str()), Some(alg));
+        }
+        assert!(!JwtAlg::Ed25519.is_symmetric());
+    }
+
+    #[test]
+    fn auth_section_parses_from_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/auth.toml",
+            "[auth]\nenforce = true\nalg = \"ed25519\"\nissuer = \"acme\"\naudience = \"harness-ui\"\naccess_ttl_secs = 900\nleeway_secs = 5\ndefault_scope = \"tenant/a\"\npublic_key_path = \"/keys/pub.pem\"\nprivate_key_path = \"/keys/priv.pem\"\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("auth"), &[]);
+        assert!(cfg.auth.enforce);
+        assert_eq!(cfg.auth.alg, JwtAlg::Ed25519);
+        assert_eq!(cfg.auth.issuer, "acme");
+        assert_eq!(cfg.auth.audience, "harness-ui");
+        assert_eq!(cfg.auth.access_ttl_secs, 900);
+        assert_eq!(cfg.auth.leeway_secs, 5);
+        assert_eq!(cfg.auth.default_scope, "tenant/a");
+        assert_eq!(
+            cfg.auth.public_key_path,
+            Some(PathBuf::from("/keys/pub.pem"))
+        );
+    }
+
+    #[test]
+    fn auth_enforce_layers_through_cli_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = vec![("auth.enforce".to_string(), "true".to_string())];
+        let cfg = HarnessConfig::load_from(dir.path(), None, &cli);
+        assert!(cfg.auth.enforce);
     }
 }
