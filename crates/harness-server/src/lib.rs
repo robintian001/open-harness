@@ -29,7 +29,6 @@ use harness_context::ContextWiring;
 use harness_core::config::{HarnessConfig, LlmProviderKind};
 use harness_core::error::{CoreError, Result};
 use harness_core::event_bus::EventBus;
-use harness_core::ids::ScopeId;
 use harness_core::llm::LlmAdapter;
 use harness_core::loop_engine::AgentLoop;
 use harness_core::persist::{InMemoryPersistence, SessionPersistence};
@@ -101,6 +100,14 @@ impl ServerBuilder {
         // One shared bus so every hosted session fans out through a single point.
         let bus = Arc::new(EventBus::with_default_capacity());
         let wiring = Arc::new(ContextWiring::for_config(&cfg));
+        // §27: `[auth].default_scope` is operator input (TOML / `--set` / env) and
+        // every scope-less connection lands on it, so a malformed value fails the
+        // build instead of silently creating a partition the tree rules rank
+        // unpredictably.
+        let default_scope = cfg
+            .auth
+            .parsed_default_scope()
+            .map_err(|e| CoreError::Config(e.to_string()))?;
         let manager = Arc::new(
             SessionManager::with_bus(store, bus.clone())
                 .with_compaction_resolver(wiring.resolver())
@@ -108,10 +115,7 @@ impl ServerBuilder {
                 // tenant, not to `local/default`; the manager's default covers the
                 // scope-less paths, and `[auth].scope_tree` decides whether a parent
                 // tenant also sees its descendants (§27).
-                .with_tenancy(
-                    ScopeId::new(cfg.auth.default_scope.clone()),
-                    cfg.auth.scope_tree,
-                ),
+                .with_tenancy(default_scope.clone(), cfg.auth.scope_tree),
         );
 
         // Approval gate mirrors the config default policy; timeout maps to Deny
@@ -152,6 +156,7 @@ impl ServerBuilder {
             invoker,
             approval,
             token: self.token,
+            default_scope,
         }))
     }
 }

@@ -104,7 +104,9 @@ impl HostImports for PluginState {
             Some(s) => s.clone(),
             None => return Ok(None),
         };
-        let scope_id = ScopeId::new(scope);
+        // The guest names this string, so it is untrusted input: a tenant path
+        // that cannot parse must not reach the store as a partition key (§27).
+        let scope_id = ScopeId::parse(&scope).map_err(|_| "invalid scope".to_string())?;
         let handle = self
             .handle
             .clone()

@@ -63,6 +63,41 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: cargo test --workspace --all-targets
 
+  # The M5 front-end artifacts are not cargo members (`sdk/` is its own npm
+  # package, `ui/` consumes it through `file:../sdk`), so no Rust job covers
+  # them. This gate is the minimum that keeps the §24/§26 contract honest on the
+  # client side: type-check both packages and run their vitest suites.
+  # Order matters: `ui` resolves the SDK through its `types`, which point at the
+  # gitignored `sdk/dist`, so the SDK must be built before the UI is checked.
+  # `desktop/` is deliberately not here yet: its Tauri build needs native system
+  # libraries (webkit2gtk & co.) and `desktop/src-tauri` has no committed
+  # Cargo.lock, so `--locked` cannot be honoured — see architecture doc §36.
+  frontend:
+    name: frontend (sdk + ui)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            sdk/package-lock.json
+            ui/package-lock.json
+      - name: sdk — install, typecheck, build, test
+        working-directory: sdk
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm run test
+      - name: ui — install, typecheck, test
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+
   # §20 latency budget: the projection assertions only mean something in an
   # optimized build, and the debug thresholds are deliberately loose.
   perf:

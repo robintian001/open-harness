@@ -977,3 +977,84 @@ async fn scope_tree_disabled_by_default() {
         "{denied_send}"
     );
 }
+
+// --- PR-2 (M6): §27 parsing enforced at every trust boundary --------------
+
+/// A scope string is a partition *key*: since scoped-create it decides where a
+/// session is written. Accepting an unparseable one (`org//team`, `/org`, nine
+/// segments, a space) would create a partition whose relation to its intended
+/// parent is undefined, which `[auth].scope_tree` then ranks arbitrarily (§27).
+#[tokio::test]
+async fn malformed_tenant_scope_is_refused_at_every_boundary() {
+    std::env::set_var("HARNESS_TEST_E2E_BOUNDARY", "e2e-boundary-secret");
+
+    // (1) Operator input: `[auth].default_scope` fails the build rather than
+    // serving a broken partition to every scope-less connection.
+    let mut cfg = tenancy_config("HARNESS_TEST_E2E_BOUNDARY", false);
+    cfg.auth.default_scope = "org//fallback".into();
+    let built = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .build()
+        .await;
+    let err = match built {
+        Ok(_) => panic!("an unusable [auth].default_scope must fail the build"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("default_scope") || err.to_string().contains("org//fallback"),
+        "build error should name the scope: {err}"
+    );
+
+    // (2) Signed input: a verified signature proves who issued the token, not that
+    // its tenant path is usable.
+    cfg.auth.default_scope = "local/default".into();
+    let state = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let (jwt, _) = auth::sign_token(&cfg.auth, "bot", Some("org//team")).unwrap();
+    let mut c = Client::connect(addr).await;
+    let mut p = Vec::new();
+    let reply = c.request("auth", json!({"token": jwt}), &mut p).await;
+    assert_eq!(reply["error"]["code"], codes::UNAUTHORIZED, "{reply}");
+
+    // (3) Legacy input: the deprecated self-declared scope still has to parse.
+    let legacy = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("t9".into()))
+        .build()
+        .await
+        .unwrap();
+    let legacy_addr = spawn_server(legacy).await;
+    let mut c2 = Client::connect(legacy_addr).await;
+    let mut p2 = Vec::new();
+    let refused = c2
+        .request(
+            "auth",
+            json!({"token": "t9", "scope": "org/ team x"}),
+            &mut p2,
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], codes::UNAUTHORIZED, "{refused}");
+
+    // A well-formed tenant on a fresh connection still works, so the gate is the
+    // parser and not the deprecation warning. (The refused handshake closed its
+    // socket, which is the intended behaviour for a bad credential.)
+    let mut c2 = Client::connect(legacy_addr).await;
+    let mut p2 = Vec::new();
+    let ok = c2
+        .request(
+            "auth",
+            json!({"token": "t9", "scope": "org/team-x"}),
+            &mut p2,
+        )
+        .await;
+    assert_eq!(ok["result"]["auth"], "ok", "{ok}");
+    let started = c2.request("session/start", json!({}), &mut p2).await;
+    assert_eq!(started["result"]["scope"], "org/team-x", "{started}");
+}

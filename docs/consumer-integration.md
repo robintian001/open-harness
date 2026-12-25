@@ -333,6 +333,16 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | `SessionPersistence` 实现 | `list_sessions()` 全量 | 新增**带默认实现**的 `list_sessions_visible(scope, tree)` | 外部 impl / mock 无需改动；数据量大可选覆盖以走 SQL 过滤 |
 | 持久化 schema | `events.scope` / `session_meta.scope` 已 `TEXT NOT NULL` | 未改动（列、索引、`SCHEMA_VERSION` 与迁移链一致） | 无需迁移；老库 `local/default` 会话仍可读 |
 
+**`0.5.0` 内的 M6 PR-2 变更清单（未 bump 版本，无 wire / schema 破坏）**
+
+| 变更 | M6 PR-1 形态 | M6 PR-2 形态 | 迁移动作 |
+|---|---|---|---|
+| 非法 scope 的处理 | `ScopeId::new` 不失败，信任边界**未调用 `parse`**（非法路径可静默入库） | `AuthConfig::parsed_default_scope()` 新增；config 默认值 / 已验签 claim / legacy 自报 scope / wasm 插件 guest 传入 / MCP default 均经 `ScopeId::parse` | 原先能混过的非法 tenant（空段、非法字符、超 8 段、含空格）现在会被拒：启动期 `ServerBuilder::build()` 回 `CoreError::Config`，运行期回 `UNAUTHORIZED` 1002；旧库里的非法行仍可读但不能再作为查询租户 |
+| JWT claim 回落 | `scope` → `sub` → `default_scope` 一律接受 | 同样顺序，但**候选值非法即拒**，不再回落到 `default_scope` | 用 email / 含 `@` 或 `:` 的 principal 作 `sub` 的部署需显式签发合法 `scope` claim（否则 1002），不要把“回落到默认租户”当作容错 |
+| `session/list` 可见性过滤 | `list_sessions_visible` 只靠 trait 默认实现（先全量拉再内存筛） | `SqlitePersistence` 用 `substr`/`length` 覆盖，过滤下推到 SQL；语义与默认实现严格等价（有等价测试） | 无需改接代码。自写 `SessionPersistence` impl 仍可用默认实现；若要下推，注意 SQLite 的 `LIKE` 会折叠 ASCII 大小写、`GLOB` 无转义字符（`*?[]` 会当通配），不要用它们表达段前缀 |
+| `ServerState` | 无默认租户字段 | 新增 `pub default_scope: ScopeId`（build 期已校验） | 宿主取 `state.default_scope.clone()` 代替自己再 `format!` 拼串 |
+| 废弃别名 | `#[deprecated] SessionLog` 仍在 | 仍在（**本轮有意不移除**：在不 bump 版本的前提下删公共 API 违反 §8） | 现在就改 `Session`；别名确定在 M6 收口 bump 0.6.0 时删除 |
+
 ---
 
 ## 9. 当前 M5 已知未收口项（供消费者预留）
@@ -342,7 +352,8 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | 投影性能 | 缓存路径达标（release 下 1 万事件 warm derive ≈ 13–21 ms，§20 门 100 ms）；**冷启动全量重放 ≈ 218 ms** 仍高于 §20 | 进程首次 `derive_history` 会走冷路径；消费者若想避开，自己保持 `session_projection` 不被 invalidate（或等 M8 的快照机制） |
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
 | 事件 `parent_event_id` | 写入通道已在 `Session::append_with_parent` 就绪，loop 仍不写 | 轨迹 DAG 视图在 §31.3-① 落地后才有意义 |
-| Scope 树（§16） | **M6 PR-1 已落地（版本仍 0.5.0）**：§27 API 落为 `ScopeId` 真实方法（含 `can_access(target, tree)` / `assert_access`）+ `[auth].scope_tree` 开关；scoped-create 使 manager 租户感知（`with_tenancy` / `create_in` / `open_in` / `get_in` / `list_in`），子 agent 会话继承父租户，MCP SSE 同步可见性规则 | 仍待后续 M6 PR：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、scope 树的持久化索引/SQL 优化、`SessionId` 带 scope 前缀的 wire 形态（现为运行时双校验）；legacy 握手 `auth.params.scope` 已标 deprecated（M7 移除） |
+| Scope 树（§16） | **M6 PR-1 + PR-2 已落地（版本仍 0.5.0）**：§27 API 落为 `ScopeId` 真实方法（含 `can_access(target, tree)` / `assert_access`）+ `[auth].scope_tree` 开关；scoped-create 使 manager 租户感知（`with_tenancy` / `create_in` / `open_in` / `get_in` / `list_in`），子 agent 会话继承父租户，MCP SSE 同步可见性规则；PR-2 后五个信任边界均经 `ScopeId::parse` 校验，且 SQLite 侧 `list_sessions_visible` 已下推 | 仍待后续 M6 PR：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、`SessionId` 带 scope 前缀的 wire 形态（现为运行时双校验）、scope 树的持久化索引；legacy 握手 `auth.params.scope` 已标 deprecated（M7 移除） |
+| 实现状态对账（新增） | 架构稿 §36（v0.22）是**唯一以代码为准**的清单：§24 只实现了 12/34 个 RPC，1008–1012 已定义但不可达，§32/§33/§34 仅设计定稿 | 对接前先看 §36，不要按架构稿的“✅ 已完成”估工作量（它指设计定稿） |
 | 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留后续 |
 | 压缩策略 | 只有 `BasicCompaction`（无 LLM、确定性折叠早期消息） | 需要语义摘要的消费者自带 `impl Compaction`；`ToolResultPrune` / `ImageOffload` 仅占枚举位 |
 | TS SDK（§26） | **M5 已发布**：`@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`） | 浏览器 / Node / Tauri 均可直接依赖；`ui/` + `desktop/` 即用它 |
@@ -392,3 +403,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | M4 | 0.4.0 | 新增 `harness-plugin`（§5.3 静态注册宏 + 能力声明/校验，§30 wasmtime 组件宿主 behind `wasm` feature + WIT + 资源上限）与 `harness-orchestration`（§14 子 agent fork/spawn、团队 + Intent/Task、workflow DAG、goal 状态机）；core 新增 ids（Plugin/Workflow/Goal/Checkpoint/Actor）+ 八类编排事件 + `[plugins]/[orchestration]/[intent]` 配置段；CLI 新增 `plugin/agent/team/workflow/goal` 子命令；事件总数 14 → 22；§1/§2/§5/§9/§10 同步至 M4 |
 | M5 | 0.5.0 | **接入认证 + 前端形态**：core 新增 `[auth]` 段（`AuthConfig` / `JwtAlg`{Hmac/Ed25519/Rs256}，密钥只存 env 变量名）；`harness-server` 迁 JWT（`POST /auth/token` 自签发 + 握手验签，租户 scope 仅从验签后 claim 派生，`session/list` 按 scope 过滤），`enforce=false` 保留 `--token`/`--insecure` 单租路径；新 crate `harness-mcp`（HTTP/SSE MCP server，手写 JSON-RPC 子集 `initialize`/`tools/list`/`tools/call`，同受 `[auth]` 约束）；发布 `@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`）；`ui/` React SPA（Vite，消费 SDK）；`desktop/` Tauri v2 壳（独立 cargo 工程，根 workspace `exclude`）；未新增协议 kind / 错误码（仅拓展认证与传输层）；§1/§6/§7/§9/§10 同步至 M5 |
 | M6 PR-1 | 0.5.0（未 bump） | **租户写隔离**：§27 scope 树落为 `ScopeId` 真实 API（`parse`/`segments`/`tenant`/`product`/`leaf`/`depth`/`child`/`parent`/`is_ancestor_of`/`is_descendant_of`/`can_access` + `assert_access`，`Scope = ScopeId` 别名）与 `ScopeError` / `CoreError::ScopeDenied`；`[auth].scope_tree`（默认 `false`）；**scoped-create**：`session/start` 按连接租户建会话，`SessionManager::with_tenancy` + `create_in/open_in/get_in/list_in`（磁盘 `session_meta.scope` 为权威，修复幂等 `ensure_session` 下的绕过），`SessionPersistence::list_sessions_visible` 默认实现；`EventBus::subscribe_scoped(scope, tree)` + MCP SSE 接入；`harness-orchestration` 子会话继承父租户；legacy 握手 `auth.params.scope` 标 deprecated（M7 移除）；**无协议变更**（kind / 错误码 / wire 形式 / 持久化 schema 均未动）、版本未 bump；§4/§6/§7/§9/§10 同步 |
+| M6 PR-2 | 0.5.0（未 bump） | **租户边界校验 + 可见性下推**：`AuthConfig::parsed_default_scope()` 新增，`ScopeId::parse` 首次接上五个信任边界（config `default_scope`，含 `harness-server` build 期校验 / 已验签 claim / legacy 自报 scope / wasm 插件 guest 传入（`CapabilityGrant::allows_scope` 本就是精确集合匹配，故此层是纵深防御；manifest 自己声明的 scope 仍未校验）/ MCP default），非法值由静默接受改为拒绝（启动期 `CoreError::Config`，运行期 `UNAUTHORIZED` 1002）；`scope_from_claims` 改返 `Result`；`ServerState` 新增 `pub default_scope`；`SqlitePersistence::list_sessions_visible` 用 `substr`/`length` 覆盖默认内存过滤（不用 `LIKE`/`GLOB`，避开大小写折叠与通配扩权）；新增 `harness-persist/tests/tenancy.rs`（含 SQL 与默认实现等价测试）与 `harness-server` e2e 非法 scope 用例；**无协议变更**（kind / 错误码集合 / wire 形式 / 持久化 schema 均未动）、版本未 bump、`#[deprecated] SessionLog` 有意保留至 0.6.0；§8/§9 同步，架构稿新增 §36 实现状态对账（v0.22） |

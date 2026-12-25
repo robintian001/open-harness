@@ -10,7 +10,13 @@ Milestone **M5** (access authentication + frontend-facing surface) has landed at
 version `0.5.0`. It follows M1 (vertical slice, `0.1.0`), M2 (concurrency,
 durability, real tools, metering, `0.2.0`), M3 (JSON-RPC/WS server + security
 foundation, `0.3.0`) and M4 (plugin host + multi-agent orchestration, `0.4.0`).
-Current workspace (12 crates):
+**M6 is in progress on the same `0.5.0`** (no bump until the milestone closes):
+PR-1 landed the §27 scope tree and the write side of tenancy, PR-2 wired scope
+validation into every trust boundary and pushed tenant visibility filtering into
+SQL. For a code-as-truth list of what the protocol surface actually implements
+(12 of the §24 methods today), see **§36 (implementation-status reconciliation)**
+in `docs/harness-rust-architecture.md` — the design doc's "done" markers mean
+*specified*, not *implemented*. Current workspace (12 crates):
 
 | crate                 | role                                                        |
 |-----------------------|-------------------------------------------------------------|
@@ -120,7 +126,7 @@ event to the session log — is now covered against the durable backend by
   sessions → live event stream → tool/approval panels) built on the SDK; `desktop/`
   wraps the same SPA in a Tauri v2 shell (excluded from the workspace).
 
-## What M6 started
+## What M6 has landed (still `0.5.0`)
 
 The first M6 PR (still version `0.5.0` — no bump until the milestone closes)
 turns the §27 scope tree from a design sketch into real code and closes the
@@ -147,6 +153,34 @@ turns the §27 scope tree from a design sketch into real code and closes the
   inherit the parent session's tenant — a cross-tenant `fork` is refused.
 - **Deprecation**: the M3 legacy handshake's self-declared `auth.params.scope`
   still works but logs a `WARN` and is scheduled for removal in M7.
+
+The second M6 PR closes the remaining tenancy gaps — the §27 validators finally
+got plugged into the trust boundaries, and listing got pushed down to SQL (still
+version `0.5.0`, still no protocol change):
+
+- **Scope parsing at every boundary**: `AuthConfig::parsed_default_scope()` is
+  new, and `ScopeId::parse` now guards the config default (validated once during
+  `ServerBuilder::build()`, so a bad `default_scope` fails startup with
+  `CoreError::Config`), the verified JWT claim, the legacy self-declared scope,
+  the scope a wasm plugin passes in from its guest side (the grant set is
+  exact-match, so this layer is defence in depth — validating the scopes a
+  *manifest declares* is still open), and the MCP default.
+  Previously all of these accepted malformed paths silently.
+- **No silent fallback**: `scope_from_claims` returns `Result`; a claim whose
+  `scope`/`sub` is not path-safe is refused with `UNAUTHORIZED` (1002) rather
+  than merged into the default tenant — so different principals cannot end up
+  sharing one partition by accident.
+- **SQL-side visibility**: `SqlitePersistence::list_sessions_visible` overrides
+  the trait's in-memory default with `substr`/`length`, matching the §27 segment
+  rule byte-exactly. `LIKE` is deliberately avoided (it folds ASCII case, so
+  `org` would match `Org/Team-A`) and `GLOB` too (it has no escape character, so
+  a `*` stored by a legacy row would widen the match). An equivalence test drives
+  both backends over the same fixture so they cannot drift.
+- **Tests**: `crates/harness-persist/tests/tenancy.rs` (4 cases) plus an
+  end-to-end case asserting a malformed scope is refused at every boundary.
+- **Deliberately deferred**: removing the `#[deprecated] SessionLog` alias. It is
+  a public API break and would require a version bump, so it waits for the M6
+  close-out (`0.6.0`).
 
 ## Build & Run
 
@@ -236,19 +270,22 @@ otherwise) may appear under `crates/**` outside this README and `docs/`.
 
 M1–M5 are on `main` (tags `m1-complete` … `m5-complete`). Remaining roadmap items:
 
-- **M6** — remaining tenancy work after PR-1: `harness-server` `intent/*` /
-  `task/*` RPC (§31.3), which also starts writing the session-envelope
-  `task_id` / `intent_version` columns today carried only inside orchestration
-  event payloads, plus persistence-side scope indexing (`WHERE` overrides for
-  `list_sessions_visible` on large stores). Landed already in M6 PR-1: the
-  §27 `ScopeId` tree API, `[auth].scope_tree`, scoped-create and sub-agent
-  tenant inheritance (§16).
+- **M6** — after PR-1 (write isolation) and PR-2 (trust-boundary validation +
+  SQL filtering), what remains is protocol delivery rather than tenancy: the
+  `intent/*` / `task/*` RPC group (§31.3), which also starts writing the
+  session-envelope `task_id` / `intent_version` columns that today are carried
+  only inside orchestration event payloads; a `SessionId` wire form carrying its
+  scope prefix (currently enforced by two runtime checks); and the close-out
+  bump to `0.6.0` (which is where `SessionLog` finally goes away).
 - Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is
   reserved), Bundle packaging / OTA (§11), and further platform work.
 
-Fields already reserved inside the event envelope (`parent_event_id`, `branch`,
-`task_id`, `intent_version`) are written by the log today and are consumed
-progressively by these subsystems.
+A note on the reserved envelope fields (`parent_event_id`, `branch`, `task_id`,
+`intent_version`): the log stores and round-trips them, but **nothing in the
+runtime writes a non-null value yet** — `Session::append` passes `None` and there
+is no `append_with_parent` caller outside the definition. They are carried
+inertly until the DAG producer lands, so consumers must not build a trajectory
+graph on them yet (see §36 of the architecture doc).
 
 ## License
 

@@ -5,8 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::error::ScopeError;
 use crate::event::payload::SubagentMode;
-use crate::ids::ModelId;
+use crate::ids::{ModelId, ScopeId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -556,6 +557,20 @@ impl Default for AuthConfig {
             // did not have before the scope tree landed.
             scope_tree: false,
         }
+    }
+}
+
+impl AuthConfig {
+    /// The configured fallback tenant as a validated [`ScopeId`] (§27).
+    ///
+    /// `default_scope` is operator input — TOML, `--set`, env — and every
+    /// scope-less connection lands on it. Accepting it unvalidated would let a
+    /// typo mint a partition (`org//team`, `org/team x`, `9/segments/deep/...`)
+    /// that the segment-boundary ancestry rule in [`ScopeId::can_access`]
+    /// ranks unpredictably, so hosts resolve the tenant through here instead of
+    /// [`ScopeId::new`].
+    pub fn parsed_default_scope(&self) -> Result<ScopeId, ScopeError> {
+        ScopeId::parse(&self.default_scope)
     }
 }
 
@@ -1204,6 +1219,34 @@ mod tests {
             cfg.auth.public_key_path,
             Some(PathBuf::from("/keys/pub.pem"))
         );
+    }
+
+    #[test]
+    fn default_scope_is_validated_at_the_trust_boundary() {
+        // Operators type this in TOML / `--set`, so it goes through §27 parsing.
+        let ok = AuthConfig {
+            default_scope: "acme/api".into(),
+            ..AuthConfig::default()
+        };
+        assert_eq!(ok.parsed_default_scope().unwrap().to_string(), "acme/api");
+
+        for bad in [
+            "",
+            "org//team",
+            "/org",
+            "org/",
+            "org/team x",
+            "a/b/c/d/e/f/g/h/i",
+        ] {
+            let cfg = AuthConfig {
+                default_scope: bad.into(),
+                ..AuthConfig::default()
+            };
+            assert!(
+                matches!(cfg.parsed_default_scope(), Err(ScopeError::Invalid(_))),
+                "accepted malformed default_scope {bad:?}"
+            );
+        }
     }
 
     #[test]

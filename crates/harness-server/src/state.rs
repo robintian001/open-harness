@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use harness_core::config::HarnessConfig;
 use harness_core::event_bus::EventBus;
+use harness_core::ids::ScopeId;
 use harness_core::loop_engine::AgentLoop;
 use harness_core::session::manager::SessionManager;
 use harness_security::ApprovalEngine;
@@ -30,6 +31,11 @@ pub struct ServerState {
     /// `None` disables auth (local dev). Otherwise every connection must
     /// present this token in its first frame (§24.3, M3 token-only).
     pub token: Option<String>,
+    /// `[auth].default_scope`, validated once at build (§27). Scope-less
+    /// connections — the legacy handshake, and any token whose claims carry
+    /// neither `scope` nor a usable `sub` — land here, so it is resolved at
+    /// startup rather than being re-trusted per connection (§16).
+    pub default_scope: ScopeId,
 }
 
 impl ServerState {

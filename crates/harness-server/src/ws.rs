@@ -125,7 +125,12 @@ async fn jwt_handshake(
     // A valid Authorization header authenticates without a first frame.
     if let Some(tok) = &header_token {
         if let Ok(claims) = verify_jwt(tok, cfg) {
-            return Some(scope_from_claims(&claims, cfg));
+            if let Ok(scope) = scope_from_claims(&claims, cfg) {
+                return Some(scope);
+            }
+            // An unusable tenant claim authenticates nobody: like a bad signature,
+            // the connection is dropped without serving a request (§16).
+            return None;
         }
     }
 
@@ -156,18 +161,23 @@ async fn jwt_handshake(
     }
     let token = token_from_params(&req.params).unwrap_or_default();
     match verify_jwt(token, cfg) {
-        Ok(claims) => {
-            let scope = scope_from_claims(&claims, cfg);
-            push(
-                tx,
-                rpc::reply(
-                    req.id,
-                    Ok(json!({"auth": "ok", "scope": scope.to_string()})),
-                ),
-            )
-            .await;
-            Some(scope)
-        }
+        Ok(claims) => match scope_from_claims(&claims, cfg) {
+            Ok(scope) => {
+                push(
+                    tx,
+                    rpc::reply(
+                        req.id,
+                        Ok(json!({"auth": "ok", "scope": scope.to_string()})),
+                    ),
+                )
+                .await;
+                Some(scope)
+            }
+            Err(err) => {
+                push(tx, rpc::reply(req.id, Err(err))).await;
+                None
+            }
+        },
         Err(err) => {
             push(tx, rpc::reply(req.id, Err(err))).await;
             None
@@ -236,7 +246,26 @@ async fn legacy_handshake(
                          be removed in M7; enable [auth].enforce and carry the tenant in a \
                          signed JWT instead (§16)"
                     );
-                    ScopeId::new(raw)
+                    // Deprecated does not mean unvalidated: since scoped-create, this
+                    // string names the partition a session is *written* into, so it
+                    // still has to parse (§27).
+                    match ScopeId::parse(raw) {
+                        Ok(scope) => scope,
+                        Err(err) => {
+                            push(
+                                tx,
+                                rpc::reply(
+                                    req.id,
+                                    Err(ErrorObject::new(
+                                        harness_core::error::codes::UNAUTHORIZED,
+                                        format!("declared scope is not usable: {err}"),
+                                    )),
+                                ),
+                            )
+                            .await;
+                            return None;
+                        }
+                    }
                 }
                 None => scope_default(state),
             };
@@ -250,8 +279,9 @@ async fn legacy_handshake(
     }
 }
 
-/// Tenant a legacy connection lands on when it names none: `[auth].default_scope`,
-/// which is `local/default` unless an operator moved it.
+/// Tenant a legacy connection lands on when it names none: the validated
+/// `[auth].default_scope` (`local/default` unless an operator moved it), which
+/// [`ServerBuilder::build`] already parsed at startup (§27).
 fn scope_default(state: &ServerState) -> ScopeId {
-    ScopeId::new(state.config.auth.default_scope.clone())
+    state.default_scope.clone()
 }

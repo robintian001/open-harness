@@ -73,7 +73,8 @@ async fn handle_mcp(
 pub(crate) fn authenticate(headers: &HeaderMap, state: &ServerState) -> Result<ScopeId, Response> {
     let cfg = &state.config.auth;
     if !cfg.enforce {
-        return Ok(ScopeId::new(cfg.default_scope.clone()));
+        // Already validated by `ServerBuilder::build` (§27).
+        return Ok(state.default_scope.clone());
     }
     let deny = || {
         let err = ErrorObject::new(
@@ -88,7 +89,8 @@ pub(crate) fn authenticate(headers: &HeaderMap, state: &ServerState) -> Result<S
     };
     let token = bearer(headers).ok_or_else(deny)?;
     let claims = auth::verify_jwt(token, cfg).map_err(|_| deny())?;
-    Ok(auth::scope_from_claims(&claims, cfg))
+    // A verified signature still has to name a usable partition (§27).
+    auth::scope_from_claims(&claims, cfg).map_err(|_| deny())
 }
 
 /// Pull a `Bearer <token>` value out of the `Authorization` header.

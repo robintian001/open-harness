@@ -13,7 +13,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_core::config::{AuthConfig, JwtAlg};
-use harness_core::error::codes;
+use harness_core::error::{codes, ScopeError};
 use harness_core::ids::ScopeId;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -144,14 +144,30 @@ pub fn verify_jwt(token: &str, cfg: &AuthConfig) -> Result<Claims, ErrorObject> 
 /// Derive the connection's tenant scope from verified claims: the explicit
 /// `scope` claim, else the `sub`, else the configured default. Never trusts any
 /// client-supplied scope string (§16).
-pub fn scope_from_claims(claims: &Claims, cfg: &AuthConfig) -> ScopeId {
-    claims
+///
+/// The chosen string still goes through §27 parsing, because a signed token only
+/// proves *who* issued it, not that its tenant path is well formed: `org//team`
+/// or `a/b/c/d/e/f/g/h/i` would otherwise create a partition whose relation to
+/// its intended parent is undefined, and `[auth].scope_tree` would rank it
+/// arbitrarily. A subject that is not path-safe (an email, say) needs an
+/// explicit `scope` claim rather than a silent merge into the default tenant —
+/// merging distinct principals into one partition is exactly what §16 forbids.
+pub fn scope_from_claims(claims: &Claims, cfg: &AuthConfig) -> Result<ScopeId, ErrorObject> {
+    let bad = |e: ScopeError| {
+        ErrorObject::new(
+            codes::UNAUTHORIZED,
+            format!("token tenant scope is not usable: {e}"),
+        )
+    };
+    match claims
         .scope
         .clone()
         .or_else(|| Some(claims.sub.clone()))
         .filter(|s| !s.is_empty())
-        .map(ScopeId::new)
-        .unwrap_or_else(|| ScopeId::new(cfg.default_scope.clone()))
+    {
+        Some(raw) => ScopeId::parse(&raw).map_err(bad),
+        None => cfg.parsed_default_scope().map_err(bad),
+    }
 }
 
 #[cfg(test)]
@@ -250,16 +266,49 @@ mod tests {
     fn scope_prefers_claim_then_sub_then_default() {
         let cfg = hmac_cfg();
         assert_eq!(
-            scope_from_claims(&claims_with("s", Some("sc"), 0), &cfg),
+            scope_from_claims(&claims_with("s", Some("sc"), 0), &cfg).unwrap(),
             ScopeId::new("sc")
         );
         assert_eq!(
-            scope_from_claims(&claims_with("sub-only", None, 0), &cfg),
+            scope_from_claims(&claims_with("sub-only", None, 0), &cfg).unwrap(),
             ScopeId::new("sub-only")
         );
         assert_eq!(
-            scope_from_claims(&claims_with("", None, 0), &cfg),
+            scope_from_claims(&claims_with("", None, 0), &cfg).unwrap(),
             ScopeId::new(cfg.default_scope.clone())
+        );
+    }
+
+    #[test]
+    fn malformed_tenant_claim_is_refused_not_accepted() {
+        // §27: a verified signature does not excuse an unusable partition path.
+        let cfg = hmac_cfg();
+        for bad in [
+            "org//team",
+            "/org",
+            "org/",
+            "org/team x",
+            "a/b/c/d/e/f/g/h/i",
+        ] {
+            let err = scope_from_claims(&claims_with("s", Some(bad), 0), &cfg).unwrap_err();
+            assert_eq!(err.code, codes::UNAUTHORIZED, "accepted {bad:?}");
+        }
+        // Same rule for the `sub` fallback and for the configured default.
+        assert_eq!(
+            scope_from_claims(&claims_with("user@example.com", None, 0), &cfg)
+                .unwrap_err()
+                .code,
+            codes::UNAUTHORIZED
+        );
+        let cfg = AuthConfig {
+            default_scope: "org//fallback".into(),
+            ..cfg
+        };
+        assert_eq!(
+            scope_from_claims(&claims_with("", None, 0), &cfg)
+                .unwrap_err()
+                .code,
+            codes::UNAUTHORIZED
         );
     }
 

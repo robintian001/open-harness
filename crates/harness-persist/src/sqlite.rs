@@ -322,6 +322,46 @@ impl SessionPersistence for SqlitePersistence {
         rows.iter().map(meta_from_row).collect()
     }
 
+    /// §16: the trait's default filter pulls every row first, which a shared
+    /// deployment cannot afford once `session_meta` grows. Same visibility rule,
+    /// evaluated by SQLite — equality for the strict mode, plus a *segment* prefix
+    /// test for the tree mode.
+    ///
+    /// The prefix is expressed with `substr`/`length`, not `LIKE` or `GLOB`, for
+    /// two reasons. `LIKE` folds ASCII case, so an ancestor query for `org/teama`
+    /// would also reach a stored `org/TeamA` partition while the `scope = ?` half
+    /// stayed byte-exact — §27 treats those as different tenants, and a filter that
+    /// disagrees with itself is worse than no filter. And SQLite `GLOB` has no
+    /// escape character, so a `*`/`?`/`[` left in a legacy row (the §27 parsers were
+    /// not enforced at every boundary before PR-2) would widen that row's own
+    /// match. `substr`/`length` compare bytes only, and `+ 1` plus the `'/'` suffix
+    /// keep the test on a segment boundary: `acme/api` reaches `acme/api/bot`, never
+    /// `acme/apix` and never a bare `acme/api/`.
+    async fn list_sessions_visible(&self, scope: &ScopeId, tree: bool) -> Result<Vec<SessionMeta>> {
+        let sql = if tree {
+            "SELECT session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens
+             FROM session_meta
+             WHERE scope = ? OR (length(scope) > length(?) + 1 AND substr(scope, 1, length(?) + 1) = ?)
+             ORDER BY created_at ASC, session_id ASC"
+        } else {
+            "SELECT session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens
+             FROM session_meta
+             WHERE scope = ?
+             ORDER BY created_at ASC, session_id ASC"
+        };
+        let owned = scope.to_string();
+        let mut q = sqlx::query(sql).bind(owned.clone());
+        if tree {
+            // Own partition, then the ancestor bounds, then `<scope>/`.
+            q = q
+                .bind(owned.clone())
+                .bind(owned.clone())
+                .bind(format!("{owned}/"));
+        }
+        let rows = q.fetch_all(&self.pool).await.map_err(db_err)?;
+        rows.iter().map(meta_from_row).collect()
+    }
+
     async fn meta(&self, session: SessionId) -> Result<Option<SessionMeta>> {
         let row = sqlx::query(
             "SELECT session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens
