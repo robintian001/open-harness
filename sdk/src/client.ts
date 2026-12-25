@@ -1,0 +1,293 @@
+/**
+ * `HarnessClient` — a thin, transport-aware JSON-RPC client over the §24
+ * WebSocket protocol.
+ *
+ * It is deliberately environment-agnostic: the WebSocket implementation is
+ * injected, so the same code runs in Node (`ws`), the browser and a Tauri
+ * webview, and the test-suite drives an in-memory fake. The client correlates
+ * replies by id, routes server-initiated notifications (`session/event`,
+ * `session/delta`) to subscribers, and maps JSON-RPC errors onto a typed
+ * {@link RpcError} rejection.
+ */
+import type {
+  DeltaEvent,
+  InboundFrame,
+  RpcError,
+  SessionEvent,
+  SessionMeta,
+  ToolCallResult,
+  ToolDescriptor,
+} from "./types.js";
+
+/** The minimal socket surface the client relies on (matches `ws` and browsers). */
+export interface SocketLike {
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  readyState: number;
+  onopen: ((ev?: unknown) => void) | null;
+  onmessage: ((ev: { data: string | ArrayBuffer | Uint8Array }) => void) | null;
+  onclose: ((ev?: unknown) => void) | null;
+  onerror: ((ev?: unknown) => void) | null;
+}
+
+export type SocketFactory = (url: string) => SocketLike;
+
+export interface HarnessClientOptions {
+  /** Produces the underlying socket. Required in Node; defaults to global WebSocket. */
+  socketFactory?: SocketFactory;
+  /** Per-request timeout in ms. `0` disables it. Defaults to 30s. */
+  requestTimeoutMs?: number;
+  /** Re-open the socket after an unexpected close, with exponential backoff. */
+  autoReconnect?: boolean;
+  /** Max reconnect attempts before giving up (default 5). */
+  maxReconnectAttempts?: number;
+}
+
+/** A listener for a named server notification stream. */
+type NotificationHandler = (params: unknown) => void;
+
+interface Pending {
+  resolve: (value: unknown) => void;
+  reject: (reason: RpcError) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+function defaultSocketFactory(url: string): SocketLike {
+  const WS = (globalThis as { WebSocket?: new (u: string) => SocketLike }).WebSocket;
+  if (!WS) {
+    throw new Error(
+      "no global WebSocket; pass options.socketFactory (e.g. from the `ws` package)",
+    );
+  }
+  return new WS(url);
+}
+
+function toText(data: string | ArrayBuffer | Uint8Array): string {
+  if (typeof data === "string") return data;
+  if (data instanceof Uint8Array) return new TextDecoder().decode(data);
+  return new TextDecoder().decode(new Uint8Array(data));
+}
+
+export class HarnessClient {
+  readonly url: string;
+  private readonly opts: Required<Pick<HarnessClientOptions, "requestTimeoutMs">> &
+    HarnessClientOptions;
+  private socket: SocketLike | null = null;
+  private nextId = 1;
+  private pending = new Map<number, Pending>();
+  private handlers = new Map<string, Set<NotificationHandler>>();
+  private closedByUser = false;
+  private reconnectAttempts = 0;
+
+  constructor(url: string, options: HarnessClientOptions = {}) {
+    this.url = url;
+    this.opts = { requestTimeoutMs: 30_000, ...options };
+  }
+
+  /** Open the socket and resolve once it is ready to send frames. */
+  connect(): Promise<void> {
+    this.closedByUser = false;
+    return this.open();
+  }
+
+  private open(): Promise<void> {
+    const factory = this.opts.socketFactory ?? defaultSocketFactory;
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const socket = factory(this.url);
+      socket.onopen = () => {
+        settled = true;
+        this.reconnectAttempts = 0;
+        resolve();
+      };
+      socket.onmessage = (ev) => this.onMessage(toText(ev.data));
+      socket.onerror = (e) => {
+        if (!settled) {
+          settled = true;
+          reject(new Error("websocket open failed"));
+        }
+        this.emit("error", e);
+      };
+      socket.onclose = () => {
+        this.socket = null;
+        const err: RpcError = { code: -32000, message: "connection closed" };
+        for (const p of this.pending.values()) {
+          if (p.timer) clearTimeout(p.timer);
+          p.reject(err);
+        }
+        this.pending.clear();
+        this.emit("close", undefined);
+        if (!this.closedByUser && this.opts.autoReconnect) this.scheduleReconnect();
+      };
+      this.socket = socket;
+    });
+  }
+
+  private scheduleReconnect(): void {
+    const max = this.opts.maxReconnectAttempts ?? 5;
+    if (this.reconnectAttempts >= max) {
+      this.emit("reconnect-failed", undefined);
+      return;
+    }
+    const attempt = this.reconnectAttempts++;
+    const delay = Math.min(1000 * 2 ** attempt, 15_000);
+    this.emit("reconnecting", { attempt, delay });
+    setTimeout(() => {
+      if (this.closedByUser) return;
+      this.open().catch(() => {
+        /* onclose/onerror drive further retries */
+      });
+    }, delay);
+  }
+
+  /**
+   * Perform the `auth` handshake. Works for both the M3 shared-token path and
+   * the M5 JWT in-frame path (the server replies `{auth:"ok", scope}` once the
+   * bearer verifies). Rejects with the server's error frame otherwise.
+   */
+  async authenticate(token: string): Promise<{ auth: string; scope?: string }> {
+    const result = await this.request<Record<string, unknown>>("auth", { token });
+    const scope = typeof result["scope"] === "string" ? (result["scope"] as string) : undefined;
+    return { auth: String(result["auth"] ?? ""), scope };
+  }
+
+  /** Send a JSON-RPC request and await the correlated reply. */
+  request<T = unknown>(method: string, params: unknown = {}): Promise<T> {
+    if (!this.socket) return Promise.reject({ code: -32000, message: "not connected" } as RpcError);
+    const id = this.nextId++;
+    const frame = { jsonrpc: "2.0" as const, id, method, params };
+    const payload = JSON.stringify(frame);
+    return new Promise<T>((resolve, reject) => {
+      const entry: Pending = {
+        resolve: (v) => resolve(v as T),
+        reject: (e) => reject(e),
+      };
+      const timeout = this.opts.requestTimeoutMs;
+      if (timeout && timeout > 0) {
+        entry.timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject({ code: -32000, message: `request timed out: ${method}` } as RpcError);
+        }, timeout);
+      }
+      this.pending.set(id, entry);
+      try {
+        this.socket!.send(payload);
+      } catch (e) {
+        if (entry.timer) clearTimeout(entry.timer);
+        this.pending.delete(id);
+        reject({ code: -32000, message: String(e) } as RpcError);
+      }
+    });
+  }
+
+  /** Fire-and-forget JSON-RPC notification (no id, no reply). */
+  notify(method: string, params: unknown = {}): void {
+    if (!this.socket) throw new Error("not connected");
+    this.socket.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+  }
+
+  private onMessage(text: string): void {
+    let frame: InboundFrame;
+    try {
+      frame = JSON.parse(text) as InboundFrame;
+    } catch {
+      this.emit("parse-error", text);
+      return;
+    }
+    if (frame.id !== undefined && frame.id !== null) {
+      const id = typeof frame.id === "number" ? frame.id : Number(frame.id);
+      const entry = this.pending.get(id);
+      if (!entry) return;
+      this.pending.delete(id);
+      if (entry.timer) clearTimeout(entry.timer);
+      if (frame.error) entry.reject(frame.error);
+      else entry.resolve(frame.result);
+      return;
+    }
+    if (frame.method) {
+      this.emit(frame.method, frame.params);
+    }
+  }
+
+  /** Subscribe to a server notification by method name. Returns an unsubscribe fn. */
+  on(method: string, handler: NotificationHandler): () => void {
+    let set = this.handlers.get(method);
+    if (!set) {
+      set = new Set();
+      this.handlers.set(method, set);
+    }
+    set.add(handler);
+    return () => this.off(method, handler);
+  }
+
+  off(method: string, handler: NotificationHandler): void {
+    this.handlers.get(method)?.delete(handler);
+  }
+
+  private emit(method: string, params: unknown): void {
+    const set = this.handlers.get(method);
+    if (set) for (const h of set) h(params);
+  }
+
+  close(): void {
+    this.closedByUser = true;
+    this.socket?.close();
+    this.socket = null;
+  }
+
+  get isConnected(): boolean {
+    return this.socket !== null && this.socket.readyState === 1;
+  }
+
+  // --- Typed §24 method surface (mirrors handlers/mod.rs) ------------------
+
+  sessionStart(params: { session_id?: string } = {}): Promise<{ session_id: string }> {
+    return this.request("session/start", params);
+  }
+  sessionGet(sessionId: string): Promise<{ session: SessionMeta }> {
+    return this.request("session/get", { session_id: sessionId });
+  }
+  sessionList(): Promise<{ sessions: SessionMeta[] }> {
+    return this.request("session/list", {});
+  }
+  sessionSend(sessionId: string, text: string): Promise<{ session_id: string; streaming: boolean }> {
+    return this.request("session/send", { session_id: sessionId, text });
+  }
+  sessionCancel(sessionId: string): Promise<{ cancelled: boolean }> {
+    return this.request("session/cancel", { session_id: sessionId });
+  }
+  sessionExport(sessionId: string): Promise<Record<string, unknown>> {
+    return this.request("session/export", { session_id: sessionId });
+  }
+  eventSubscribe(sessionId: string): Promise<{ session_id: string; subscribed: boolean }> {
+    return this.request("event/subscribe", { session_id: sessionId });
+  }
+  toolsList(): Promise<{ tools: ToolDescriptor[] }> {
+    return this.request("tools/list", {});
+  }
+  toolsCall(name: string, args: Record<string, unknown> = {}): Promise<ToolCallResult> {
+    return this.request("tools/call", { name, arguments: args });
+  }
+  approvalRespond(verdict: "allow" | "deny", approvalId?: string): Promise<{ resolved?: string }> {
+    return this.request("approval/respond", {
+      verdict,
+      ...(approvalId ? { approval_id: approvalId } : {}),
+    });
+  }
+  healthPing(): Promise<Record<string, unknown>> {
+    return this.request("health/ping", {});
+  }
+  configGet(): Promise<Record<string, unknown>> {
+    return this.request("config/get", {});
+  }
+
+  /** Typed helper: subscribe to the `session/event` stream. */
+  onEvent(handler: (event: SessionEvent) => void): () => void {
+    return this.on("session/event", (params) => handler(params as SessionEvent));
+  }
+
+  /** Typed helper: subscribe to streamed assistant deltas. */
+  onDelta(handler: (delta: DeltaEvent) => void): () => void {
+    return this.on("session/delta", (params) => handler(params as DeltaEvent));
+  }
+}
