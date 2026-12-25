@@ -11,14 +11,16 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value as Json};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use base64::Engine;
-use harness_core::config::{ApprovalPolicy, HarnessConfig};
+use harness_core::config::{ApprovalPolicy, AuthConfig, HarnessConfig, JwtAlg};
 use harness_core::error::codes;
 use harness_core::persist::InMemoryPersistence;
 use harness_llm::MockAdapter;
-use harness_server::{bind, ServerBuilder, ServerState};
+use harness_server::{auth, bind, ServerBuilder, ServerState};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -121,6 +123,20 @@ async fn authed_client(addr: SocketAddr, token: &str) -> Client {
         .await;
     assert_eq!(reply["result"]["auth"], "ok", "auth failed: {reply}");
     c
+}
+
+/// Connect presenting a bearer token in the `Authorization` header, the way a
+/// JWT client authenticates before sending any frame (§24.3, M5).
+async fn connect_with_bearer(addr: SocketAddr, bearer: &str) -> Client {
+    let url = format!("ws://{addr}/ws");
+    let mut req = url.into_client_request().expect("bad ws url");
+    req.headers_mut()
+        .insert(AUTHORIZATION, format!("Bearer {bearer}").parse().unwrap());
+    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(req))
+        .await
+        .expect("connect timed out")
+        .expect("ws connect failed");
+    Client { ws, next_id: 1 }
 }
 
 #[tokio::test]
@@ -602,4 +618,113 @@ async fn many_concurrent_subscribers_all_receive_the_turn() {
     }
     // Fan-out must be lossless: all N subscribers see the terminal event.
     assert_eq!(received, N, "{received}/{N} subscribers received turn/end");
+}
+
+// --- PR-2: M5 JWT access authentication + tenancy ----------------------
+
+/// A config with `[auth].enforce` on and a symmetric HMAC secret pulled from
+/// the environment (never the file, §13).
+fn enforce_auth_config(secret_env: &str) -> HarnessConfig {
+    HarnessConfig {
+        auth: AuthConfig {
+            enforce: true,
+            alg: JwtAlg::Hmac,
+            secret_env: Some(secret_env.into()),
+            access_ttl_secs: 120,
+            leeway_secs: 0,
+            ..AuthConfig::default()
+        },
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn jwt_bearer_authenticates_matching_scope_reads_own_session() {
+    std::env::set_var("HARNESS_TEST_E2E_JWT_A", "e2e-jwt-secret-a");
+    let cfg = enforce_auth_config("HARNESS_TEST_E2E_JWT_A");
+    let state = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("ok")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // The default manager scope is `local/default`, so a token carrying that
+    // scope can create and read its own sessions (§16).
+    let (jwt, _) = auth::sign_token(&cfg.auth, "local/default", Some("local/default")).unwrap();
+    let mut c = connect_with_bearer(addr, &jwt).await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    assert!(started["result"]["session_id"].is_string(), "{started}");
+    assert_eq!(started["result"]["scope"], "local/default");
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let got = c
+        .request("session/get", json!({"session_id": sid}), &mut pending)
+        .await;
+    assert!(
+        got.get("error").is_none(),
+        "own-scope read must pass: {got}"
+    );
+}
+
+#[tokio::test]
+async fn jwt_scope_from_claims_denies_foreign_tenant() {
+    std::env::set_var("HARNESS_TEST_E2E_JWT_B", "e2e-jwt-secret-b");
+    let cfg = enforce_auth_config("HARNESS_TEST_E2E_JWT_B");
+    let state = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // Sessions still land in `local/default` (scoped-create is M6). A token
+    // whose signed scope is a foreign tenant must be refused when reading one.
+    let (jwt_local, _) = auth::sign_token(&cfg.auth, "local/default", None).unwrap();
+    let mut owner = connect_with_bearer(addr, &jwt_local).await;
+    let mut p = Vec::new();
+    let started = owner.request("session/start", json!({}), &mut p).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (jwt_other, _) = auth::sign_token(&cfg.auth, "acme", Some("acme/tenant")).unwrap();
+    let mut intruder = connect_with_bearer(addr, &jwt_other).await;
+    let mut p2 = Vec::new();
+    let denied = intruder
+        .request("session/get", json!({"session_id": sid}), &mut p2)
+        .await;
+    assert_eq!(denied["error"]["code"], codes::SCOPE_DENIED, "{denied}");
+}
+
+#[tokio::test]
+async fn jwt_garbage_token_is_unauthorized() {
+    std::env::set_var("HARNESS_TEST_E2E_JWT_C", "e2e-jwt-secret-c");
+    let cfg = enforce_auth_config("HARNESS_TEST_E2E_JWT_C");
+    let state = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // A non-JWT bearer fails header auth; the handshake then demands a first
+    // `auth` frame, and a garbage token there is refused with UNAUTHORIZED.
+    let mut c = connect_with_bearer(addr, "not-a-jwt").await;
+    let mut pending = Vec::new();
+    let reply = c
+        .request("auth", json!({"token": "still-not-a-jwt"}), &mut pending)
+        .await;
+    assert_eq!(reply["error"]["code"], codes::UNAUTHORIZED, "{reply}");
 }

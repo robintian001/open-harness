@@ -18,8 +18,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::get;
-use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value as JsonValue};
 use tokio::task::JoinHandle;
 
 use harness_context::ContextWiring;
@@ -144,17 +147,57 @@ impl ServerBuilder {
     }
 }
 
-/// The axum router: a single WebSocket upgrade endpoint plus a plain health
-/// route so a load balancer can probe without speaking JSON-RPC.
+/// The axum router: a single WebSocket upgrade endpoint, a JWT mint route, and a
+/// plain health route so a load balancer can probe without speaking JSON-RPC.
 pub fn router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/ws", get(ws::route))
+        .route("/auth/token", post(issue_token_http))
         .route("/health", get(health_http))
         .with_state(state)
 }
 
 async fn health_http() -> &'static str {
     "ok"
+}
+
+/// Mint a signed access token (§24.3, M5). The request is guarded by the
+/// operator's bootstrap secret (`--token` / `ServerState::token`) when one is
+/// configured, so it is not an open token farm; the JWT itself is signed per
+/// `[auth]`. Returns 503 when no signing key is available.
+async fn issue_token_http(
+    State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<JsonValue>,
+) -> (StatusCode, Json<JsonValue>) {
+    if let Some(expected) = &state.token {
+        let presented = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if presented != Some(expected.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid bootstrap token"})),
+            );
+        }
+    }
+    let subject = body
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| state.config.auth.default_scope.as_str());
+    let scope = body.get("scope").and_then(|v| v.as_str());
+    match auth::sign_token(&state.config.auth, subject, scope) {
+        Ok((access_token, expires_in)) => (
+            StatusCode::OK,
+            Json(json!({
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+            })),
+        ),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e}))),
+    }
 }
 
 /// Bind the router on `addr` and spawn the accept loop, returning the resolved

@@ -88,6 +88,10 @@ dashmap = "6"
 globset = "0.4"
 regex-lite = "0.1"
 
+# access authentication / JWT (§24.3, §16, M5). Backed by `ring` (already a
+# workspace dep) rather than OpenSSL, so it adds no new native toolchain.
+jsonwebtoken = "9"
+
 # static plugin registration (§5.3, M4) — the `register_plugin!` macro expands
 # to a `#[ctor]` initializer; harness-plugin re-exports it so consumers do not
 # depend on `ctor` directly.

@@ -51,10 +51,13 @@ pub async fn get(state: &ServerState, scope: &ScopeId, params: Json) -> Result<J
     Ok(json!({ "session": meta_json(&meta) }))
 }
 
-pub async fn list(state: &ServerState) -> Result<Json, ErrorObject> {
+pub async fn list(state: &ServerState, scope: &ScopeId) -> Result<Json, ErrorObject> {
     let metas = state.manager.list().await.map_err(core_err)?;
+    // Tenancy read-isolation (§16): a connection only sees sessions in its own
+    // scope. Full scoped-create is an M6 item; this is the M5 starting surface.
+    let visible: Vec<_> = metas.iter().filter(|m| m.scope == *scope).collect();
     Ok(json!({
-        "sessions": metas.iter().map(meta_json).collect::<Vec<_>>(),
+        "sessions": visible.iter().map(|m| meta_json(m)).collect::<Vec<_>>(),
     }))
 }
 

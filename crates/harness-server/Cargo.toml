@@ -30,6 +30,9 @@ clap        = { workspace = true }
 # gives the upgrade, so the client side of the e2e tests uses tokio-tungstenite.
 axum = { workspace = true }
 
+# JWT issue/verify for access auth + tenancy (§24.3, M5).
+jsonwebtoken = { workspace = true }
+
 harness-core    = { workspace = true }
 harness-llm     = { workspace = true }
 harness-tools   = { workspace = true }

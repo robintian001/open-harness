@@ -50,7 +50,7 @@ pub async fn dispatch(
     match method {
         "session/start" => session::start(state, params).await,
         "session/get" => session::get(state, scope, params).await,
-        "session/list" => session::list(state).await,
+        "session/list" => session::list(state, scope).await,
         "session/send" => session::send(state, scope, notifier, params).await,
         "session/cancel" => session::cancel(state, scope, params).await,
         "session/export" => session::export(state, scope, params).await,
