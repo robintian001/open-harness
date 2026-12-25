@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useHarness } from "./useHarness";
-import { activeEvents, openApprovals } from "./state";
+import { activeEvents, openApprovals, waitingCheckpoint } from "./state";
 import {
   ApprovalPanel,
+  CheckpointPanel,
   EventStreamPanel,
   LoginPanel,
   SessionListPanel,
@@ -10,8 +11,18 @@ import {
 } from "./components";
 
 export default function App() {
-  const { state, login, connect, disconnect, startSession, selectSession, sendText, respondApproval } =
-    useHarness();
+  const {
+    state,
+    login,
+    connect,
+    disconnect,
+    startSession,
+    selectSession,
+    sendText,
+    respondApproval,
+    releaseCheckpoint,
+    clearCheckpoint,
+  } = useHarness();
   const [draft, setDraft] = useState("");
 
   const onSend = async () => {
@@ -21,7 +32,13 @@ export default function App() {
     setDraft("");
   };
 
-  const canSend = state.status === "connected" && Boolean(state.activeSessionId) && draft.trim().length > 0;
+  // While a gate is unanswered, sending can only return 1011, so the composer waits
+  // for the release panel instead (§22.1).
+  const canSend =
+    state.status === "connected" &&
+    Boolean(state.activeSessionId) &&
+    draft.trim().length > 0 &&
+    !waitingCheckpoint(state);
 
   return (
     <main className="app">
@@ -60,6 +77,12 @@ export default function App() {
         />
         <ToolsPanel tools={state.tools} />
         <ApprovalPanel approvals={openApprovals(state)} onRespond={(id, v) => void respondApproval(id, v)} />
+        <CheckpointPanel
+          waiting={waitingCheckpoint(state)}
+          history={state.checkpoint.history}
+          onRelease={(id, next, text) => void releaseCheckpoint(id, next, text)}
+          onClear={(id) => void clearCheckpoint(id)}
+        />
       </div>
     </main>
   );

@@ -153,6 +153,99 @@ describe("HarnessClient request/reply codec", () => {
   });
 });
 
+describe("checkpoint method surface (§22.1, M6 PR-A)", () => {
+  it("checkpointSet sends {session_id, at_event_id[, actor]} and returns the row state", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.checkpointSet("s1", "e-anchor", "ops");
+    const req = sock.lastRequest();
+    expect(req.method).toBe("checkpoint/set");
+    expect(req.params).toEqual({ session_id: "s1", at_event_id: "e-anchor", actor: "ops" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        checkpoint_id: "cp1",
+        session_id: "s1",
+        at_event_id: "e-anchor",
+        status: "armed",
+      },
+    });
+    await expect(p).resolves.toMatchObject({ checkpoint_id: "cp1", status: "armed" });
+
+    // `actor` is optional and must not appear when absent (server parses it as str).
+    const q = client.checkpointSet("s1", "e-anchor");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", at_event_id: "e-anchor" });
+    sock.receive({ jsonrpc: "2.0", id: sock.lastRequest().id, result: { status: "armed" } });
+    await q;
+  });
+
+  it("checkpointClear sends {checkpoint_id}", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.checkpointClear("cp1");
+    const req = sock.lastRequest();
+    expect(req.method).toBe("checkpoint/clear");
+    expect(req.params).toEqual({ checkpoint_id: "cp1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { checkpoint_id: "cp1", cleared: true, status: "cleared" },
+    });
+    await expect(p).resolves.toEqual({ checkpoint_id: "cp1", cleared: true, status: "cleared" });
+  });
+
+  it("checkpointRelease sends {checkpoint_id, next[, text]} and echoes the code-side next", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.checkpointRelease("cp1", "insert", "use the second plan");
+    const req = sock.lastRequest();
+    expect(req.method).toBe("checkpoint/release");
+    expect(req.params).toEqual({
+      checkpoint_id: "cp1",
+      next: "insert",
+      text: "use the second plan",
+    });
+    // `insert` is a request-side word only: the server answers with `advance`.
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { checkpoint_id: "cp1", released: true, status: "released", next: "advance" },
+    });
+    await expect(p).resolves.toMatchObject({ released: true, status: "released", next: "advance" });
+
+    const q = client.checkpointRelease("cp2", "stop");
+    expect(sock.lastRequest().params).toEqual({ checkpoint_id: "cp2", next: "stop" });
+    sock.receive({ jsonrpc: "2.0", id: sock.lastRequest().id, result: { next: "hold" } });
+    await expect(q).resolves.toMatchObject({ next: "hold" });
+  });
+
+  it("classifies a 1011 reply as CHECKPOINT_WAITING, not an unknown error", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.sessionSend("s1", "while parked");
+    const req = sock.lastRequest();
+    expect(Codes.CheckpointWaiting).toBe(1011);
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      error: { code: 1011, message: "checkpoint hit; awaiting release" },
+    });
+    const err = await p.then(() => null).catch((e) => e as { code: number; message: string });
+    expect(err?.code).toBe(Codes.CheckpointWaiting);
+    // 1011 is distinct from 1007 BUSY: the right reaction is release, not retry.
+    expect(err?.code).not.toBe(Codes.Busy);
+  });
+});
+
 describe("fetchToken", () => {
   it("POSTs to /auth/token and parses the bearer response", async () => {
     const calls: { url: string; init: Record<string, unknown> }[] = [];

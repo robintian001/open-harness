@@ -1144,6 +1144,7 @@ dependencies = [
  "async-trait",
  "clap",
  "figment",
+ "futures",
  "harness-context",
  "harness-core",
  "harness-llm",

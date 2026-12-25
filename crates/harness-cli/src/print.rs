@@ -180,8 +180,10 @@ fn summarize(payload: &EventPayload) -> String {
             p.intent_id, p.version
         ),
         EventPayload::CheckpointHit(p) => format!(
-            "checkpoint/hit@1    ckpt={} {:?}",
-            p.checkpoint_id, p.transition
+            "checkpoint/hit@1    ckpt={} {} anchor={}",
+            p.checkpoint_id,
+            checkpoint_transition_label(p.transition, p.next),
+            p.at_event_id,
         ),
         EventPayload::GoalState(p) => {
             format!(
@@ -189,6 +191,29 @@ fn summarize(payload: &EventPayload) -> String {
                 p.goal_id, p.from, p.to
             )
         }
+    }
+}
+
+/// One line per §22.1 transition, so a terminal reader can tell the three states
+/// apart without knowing the enum: the gate waiting, the gate answered, the gate
+/// dropped without letting the run through.
+fn checkpoint_transition_label(
+    transition: harness_core::event::payload::CheckpointTransition,
+    next: Option<harness_core::event::payload::CheckpointNext>,
+) -> String {
+    use harness_core::event::payload::{CheckpointNext, CheckpointTransition};
+    match transition {
+        CheckpointTransition::Hit => "HIT — awaiting release".to_string(),
+        CheckpointTransition::Released => match next {
+            Some(CheckpointNext::Advance) => "RELEASED → advance".to_string(),
+            Some(CheckpointNext::Hold) => "RELEASED → hold".to_string(),
+            None => "RELEASED".to_string(),
+        },
+        CheckpointTransition::Cleared => match next {
+            Some(CheckpointNext::Advance) => "CLEARED → advance".to_string(),
+            Some(CheckpointNext::Hold) => "CLEARED (run not let through)".to_string(),
+            None => "CLEARED (gate dropped)".to_string(),
+        },
     }
 }
 
@@ -200,5 +225,52 @@ fn truncate(s: &str, n: usize) -> String {
         let mut head: String = t.chars().take(n - 1).collect();
         head.push('…');
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_core::event::payload::{
+        CheckpointHitPayload, CheckpointNext, CheckpointTransition,
+    };
+    use harness_core::ids::{ActorId, CheckpointId, EventId};
+
+    fn hit(transition: CheckpointTransition, next: Option<CheckpointNext>) -> String {
+        summarize(&EventPayload::CheckpointHit(CheckpointHitPayload {
+            checkpoint_id: CheckpointId::new(),
+            at_event_id: EventId::new(),
+            transition,
+            actor: ActorId::new(),
+            next,
+        }))
+    }
+
+    /// §22.1: the three states of one kind have to be readable without knowing the enum.
+    #[test]
+    fn a_checkpoint_line_tells_parked_from_released_from_dropped() {
+        let parked = hit(CheckpointTransition::Hit, Some(CheckpointNext::Hold));
+        assert!(parked.starts_with("checkpoint/hit@1    ckpt="), "{parked}");
+        assert!(parked.contains("HIT — awaiting release"), "{parked}");
+        assert!(parked.contains("anchor="), "{parked}");
+
+        let advanced = hit(
+            CheckpointTransition::Released,
+            Some(CheckpointNext::Advance),
+        );
+        assert!(advanced.contains("RELEASED → advance"), "{advanced}");
+        assert!(
+            hit(CheckpointTransition::Released, Some(CheckpointNext::Hold))
+                .contains("RELEASED → hold")
+        );
+        let bare = hit(CheckpointTransition::Released, None);
+        assert!(bare.contains("RELEASED anchor="), "{bare}");
+
+        let stopped = hit(CheckpointTransition::Cleared, Some(CheckpointNext::Hold));
+        assert!(
+            stopped.contains("CLEARED (run not let through)"),
+            "a stop is not a resume: {stopped}"
+        );
+        assert!(hit(CheckpointTransition::Cleared, None).contains("CLEARED (gate dropped)"));
     }
 }

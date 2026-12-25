@@ -561,3 +561,553 @@ fn cli_orchestration_subcommands_emit_events() {
         "{plugins}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// §22.1 checkpoints across two processes. The parked turn runs in-process with the
+// wiring `harness-cli chat` uses (durable prewarm + the poller that imports gates,
+// mirrors the hit and reads a release back), while `checkpoint arm` /
+// `checkpoint release` and the *second* `chat` go through the real binary, so the two
+// processes share nothing but the SQLite file.
+// ---------------------------------------------------------------------------
+
+use std::time::Duration;
+
+use harness_core::checkpoint::{
+    CheckpointStatus, CheckpointStore, CheckpointWatch, ReleaseDirective,
+};
+use harness_core::event::payload::{CheckpointTransition, TurnStatus};
+use harness_core::ids::CheckpointId;
+use harness_core::llm::{ChatChunk, ChatRequest, ChunkStream, LlmAdapter, LlmError};
+use harness_core::loop_engine::TurnOptions;
+use harness_core::session::manager::SessionManager;
+
+/// Hands out one streamed reply per permit, so the test decides exactly when a step may
+/// finish. §17.1 ids are random, so a checkpoint can only name an event that has already
+/// landed — the turn has to still be in flight when the arm arrives (§22.1 / D6), and a
+/// blocked call makes that ordering deterministic instead of raced.
+struct GatedAdapter {
+    gate: Arc<tokio::sync::Semaphore>,
+    text: String,
+}
+
+#[async_trait::async_trait]
+impl LlmAdapter for GatedAdapter {
+    fn name(&self) -> &'static str {
+        "gated"
+    }
+
+    async fn chat_stream(
+        &self,
+        _req: ChatRequest,
+    ) -> std::result::Result<ChunkStream<'static>, LlmError> {
+        let gate = self.gate.clone();
+        let text = self.text.clone();
+        Ok(Box::pin(futures::stream::unfold(0u32, move |i| {
+            let gate = gate.clone();
+            let text = text.clone();
+            async move {
+                match i {
+                    0 => {
+                        // Take the permit for good: dropping it would hand it back and let
+                        // the next call through on its own, and the whole point here is that
+                        // the run is still inside the call when a gate gets armed (§22.1).
+                        let Ok(permit) = gate.acquire_owned().await else {
+                            return None;
+                        };
+                        permit.forget();
+                        Some((Ok(ChatChunk::TextDelta(text)), 1))
+                    }
+                    1 => Some((Ok(ChatChunk::Done), 2)),
+                    _ => None,
+                }
+            }
+        })))
+    }
+}
+
+/// `harness-cli chat`'s poller, tick for tick: import gates armed after the run started,
+/// mirror the park onto the row so a stranger can see it, and wake on a release written
+/// by another process (§22.1, §15.2 step 5).
+fn spawn_chat_poller(
+    registry: Arc<dyn CheckpointStore>,
+    watch: Arc<CheckpointWatch>,
+    sid: SessionId,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut mirrored: Option<CheckpointId> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(fresh) = registry.list_armed(Some(sid)).await {
+                for cp in fresh {
+                    watch.arm(cp);
+                }
+            }
+            let Some(id) = watch.waiting_on() else {
+                continue;
+            };
+            let Ok(Some(cp)) = registry.get(id).await else {
+                continue;
+            };
+            match cp.status {
+                CheckpointStatus::Armed => {
+                    if mirrored != Some(id)
+                        && registry
+                            .set_checkpoint_status(id, CheckpointStatus::Hit)
+                            .await
+                            .is_ok()
+                    {
+                        mirrored = Some(id);
+                    }
+                }
+                CheckpointStatus::Hit => mirrored = Some(id),
+                CheckpointStatus::Released => {
+                    watch.release(id, ReleaseDirective::Advance { text: None });
+                    mirrored = None;
+                }
+                CheckpointStatus::Cleared => {
+                    watch.clear(id);
+                    mirrored = None;
+                }
+            }
+        }
+    })
+}
+
+/// Poll the durable log for the first event matching `f` at or after `from_seq`.
+async fn wait_for(
+    session: &Session,
+    from_seq: u64,
+    what: &str,
+    mut f: impl FnMut(&SessionEvent) -> bool,
+) -> SessionEvent {
+    for tick in 0..400 {
+        let all = session.read_all().await.unwrap();
+        let found = all
+            .iter()
+            .filter(|e| e.seq >= from_seq)
+            .find(|e| f(e))
+            .cloned();
+        if let Some(ev) = found {
+            return ev;
+        }
+        // On a timeout the log itself is the diagnosis: seq, kind and anchor.
+        let seen: Vec<String> = all
+            .iter()
+            .filter(|e| e.seq >= from_seq)
+            .map(|e| {
+                format!(
+                    "{} {}{}",
+                    e.seq,
+                    serde_json::to_value(&e.payload)
+                        .ok()
+                        .and_then(|v| v["kind"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| "?".into()),
+                    e.event_id.map(|i| format!(" @{i}")).unwrap_or_default()
+                )
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if tick == 399 {
+            panic!("no event for {what} within 10s; tail: {seen:?}");
+        }
+    }
+    unreachable!()
+}
+
+/// Wait for the durable checkpoint row to reach `want`. The poller mirrors the park and
+/// reads a release on its own tick, so this is the ordering under test rather than a hope.
+async fn wait_row_status(
+    registry: &Arc<dyn CheckpointStore>,
+    id: CheckpointId,
+    want: CheckpointStatus,
+    why: &str,
+) {
+    for _ in 0..200 {
+        let got = registry
+            .get(id)
+            .await
+            .unwrap()
+            .expect("the row exists")
+            .status;
+        if got == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("checkpoint {id} never reached {} ({why})", want.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_checkpoint_gate_parks_a_run_until_it_is_released() {
+    let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("README.md"), b"# hello harness\n").unwrap();
+    let session_dir = dir.path().to_str().unwrap().to_string();
+    let ws_arg = workspace.to_str().unwrap().to_string();
+    // `(ok, printed)` for one `harness-cli` invocation against the same store the test
+    // holds open. `block_in_place` keeps the parked turn's task running while it waits.
+    let cli = |args: &[&str]| -> (bool, String) {
+        let bin = bin.clone();
+        let session_dir = session_dir.clone();
+        let ws_arg = ws_arg.clone();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let out = tokio::task::block_in_place(move || {
+            Command::new(&bin)
+                .args(["--session-dir", &session_dir, "--workspace", &ws_arg])
+                .args(&args)
+                .output()
+                .expect("run harness-cli")
+        });
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+
+    let store = SqlitePersistence::open(dir.path().join("sessions.db"))
+        .await
+        .unwrap();
+    let registry: Arc<dyn CheckpointStore> = store
+        .checkpoint_store()
+        .expect("the sqlite backend carries the checkpoint table");
+    let mgr = SessionManager::new(Arc::new(store));
+    let sid = SessionId::new();
+    let session = mgr.open(sid).await.unwrap();
+    let cfg = HarnessConfig::default();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let adapter: Arc<dyn LlmAdapter> = Arc::new(GatedAdapter {
+        gate: gate.clone(),
+        text: "the parked answer".into(),
+    });
+    let engine = AgentLoop::new(
+        adapter,
+        Arc::new(RegistryInvoker::new(
+            Arc::new(default_registry()),
+            workspace.clone(),
+            None,
+        )),
+        &cfg.llm,
+    );
+    let watch = Arc::new(CheckpointWatch::new());
+    let poller = spawn_chat_poller(registry.clone(), watch.clone(), sid);
+
+    // ---- turn 1: armed by another process, released with an inserted instruction.
+    let mut handle = engine.start_turn_opts(
+        &session,
+        "read README.md",
+        TurnOptions::default().with_checkpoints(watch.clone(), None),
+    );
+    let turn1 = tokio::spawn(async move {
+        while handle.updates.recv().await.is_some() {}
+        handle.join().await
+    });
+    let header = wait_for(&session, 0, "request/header@1", |e| {
+        matches!(&e.payload, EventPayload::RequestHeader(_))
+    })
+    .await;
+    let anchor = header.event_id.expect("the backend mints an id");
+    let (ok, armed) = cli(&[
+        "checkpoint",
+        "arm",
+        "--session",
+        &sid.to_string(),
+        "--at",
+        &anchor.to_string(),
+    ]);
+    assert!(ok, "arm failed: {armed}");
+    let gate_a: CheckpointId = armed
+        .split_whitespace()
+        .nth(1)
+        .expect("arm prints the checkpoint id")
+        .parse()
+        .unwrap();
+    assert!(armed.contains(&format!("on session {sid}")), "{armed}");
+    // One poller tick to import a gate this process did not arm. Nothing can pass the
+    // anchor meanwhile: the reply is still waiting on the semaphore.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    gate.add_permits(1);
+
+    let hit = wait_for(&session, 0, "checkpoint/hit@1(hit)", |e| {
+        matches!(&e.payload, EventPayload::CheckpointHit(p) if p.transition == CheckpointTransition::Hit)
+    })
+    .await;
+    let hit_of = match &hit.payload {
+        EventPayload::CheckpointHit(p) => p.clone(),
+        other => panic!("expected a checkpoint hit, got {other:?}"),
+    };
+    assert_eq!(hit_of.checkpoint_id, gate_a, "{hit_of:?}");
+    assert_eq!(hit_of.at_event_id, anchor, "the run parks on its anchor");
+    assert!(
+        watch.is_waiting(),
+        "parked, not merely busy — that is what makes 1011 observable (§22.1)"
+    );
+    // The park is mirrored onto the row, so a process that never saw the run can find it.
+    wait_row_status(
+        &registry,
+        gate_a,
+        CheckpointStatus::Hit,
+        "the poller mirrors the hit (§22.1)",
+    )
+    .await;
+
+    // A second run refuses to write past a gate it does not own. Over the wire the same
+    // condition answers 1011 (§24.2); the CLI prints the id and how to answer it.
+    let (ok, refused) = cli(&[
+        "chat",
+        "--resume",
+        &sid.to_string(),
+        "--provider",
+        "mock",
+        "--no-stream",
+        "--",
+        "second question",
+    ]);
+    assert!(!ok, "a parked session must refuse a second run: {refused}");
+    assert!(refused.contains("checkpoint waiting"), "{refused}");
+    assert!(refused.contains(&gate_a.to_string()), "{refused}");
+    assert!(
+        refused.contains("checkpoint release"),
+        "the refusal has to name the way out: {refused}"
+    );
+    assert!(watch.is_waiting(), "refusing must not disturb the park");
+
+    // Release with an instruction: the *same* turn continues, and the instruction is
+    // filed on the log behind the anchor rather than only held in memory (§22.1).
+    assert!(
+        watch.release(
+            gate_a,
+            ReleaseDirective::Advance {
+                text: Some("and cite the readme".into())
+            }
+        ),
+        "the turn is parked on this gate"
+    );
+    let out1 = tokio::time::timeout(Duration::from_secs(20), turn1)
+        .await
+        .expect("the parked turn stays parked until somebody answers it")
+        .unwrap()
+        .expect("turn 1");
+    assert_eq!(out1.status, TurnStatus::Completed);
+    assert!(out1.final_text.contains("the parked answer"), "{:?}", out1);
+    let transitions: Vec<CheckpointTransition> = out1
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::CheckpointHit(p) => Some(p.transition),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transitions,
+        vec![CheckpointTransition::Hit, CheckpointTransition::Released],
+        "a replay has to show both sides of the suspension (§5.1)"
+    );
+    let user_texts: Vec<String> = out1
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::UserMessage(p) => p.content.as_text().map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        user_texts.iter().any(|t| t == "and cite the readme"),
+        "the released instruction belongs on the log: {user_texts:?}"
+    );
+    // The released gate is spent: the session takes work again.
+    let (ok, listed) = cli(&["session", "list"]);
+    assert!(ok, "{listed}");
+
+    // ---- turn 2: released by another process, through the durable row alone.
+    let base = session.read_all().await.unwrap().len() as u64;
+    let mut handle = engine.start_turn_opts(
+        &session,
+        "read README.md again",
+        TurnOptions::default().with_checkpoints(watch.clone(), None),
+    );
+    let turn2 = tokio::spawn(async move {
+        while handle.updates.recv().await.is_some() {}
+        handle.join().await
+    });
+    let header2 = wait_for(&session, base + 1, "turn 2 request/header@1", |e| {
+        matches!(&e.payload, EventPayload::RequestHeader(_))
+    })
+    .await;
+    let anchor2 = header2.event_id.unwrap();
+    let (ok, armed2) = cli(&[
+        "checkpoint",
+        "arm",
+        "--session",
+        &sid.to_string(),
+        "--at",
+        &anchor2.to_string(),
+    ]);
+    assert!(ok, "arm failed: {armed2}");
+    let gate_b: CheckpointId = armed2.split_whitespace().nth(1).unwrap().parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    gate.add_permits(1);
+    wait_for(&session, base + 1, "turn 2 hit", |e| {
+        matches!(&e.payload, EventPayload::CheckpointHit(p) if p.transition == CheckpointTransition::Hit)
+    })
+    .await;
+    // The other process only has the row to go by, so wait for the park to be on it.
+    wait_row_status(
+        &registry,
+        gate_b,
+        CheckpointStatus::Hit,
+        "the second park is mirrored too",
+    )
+    .await;
+    let (ok, released) = cli(&[
+        "checkpoint",
+        "release",
+        &gate_b.to_string(),
+        "--next",
+        "continue",
+    ]);
+    assert!(ok, "release failed: {released}");
+    assert!(released.contains("released"), "{released}");
+    assert!(
+        released.contains("within 200 ms"),
+        "the release has to say how it reaches the parked run: {released}"
+    );
+    let out2 = tokio::time::timeout(Duration::from_secs(20), turn2)
+        .await
+        .expect("the row-driven release resumes the turn")
+        .unwrap()
+        .expect("turn 2");
+    assert_eq!(out2.status, TurnStatus::Completed);
+    assert_eq!(
+        out2.events
+            .iter()
+            .filter(|e| matches!(&e.payload, EventPayload::UserMessage(_)))
+            .count(),
+        1,
+        "a cross-process release cannot carry an instruction: the row has no directive column"
+    );
+    poller.abort();
+}
+
+/// The `checkpoint` subcommand lifecycle against a durable session: arming refuses an
+/// anchor that is not in the log, listing shows what is armed, clearing settles it, and
+/// answering an unknown id is an error rather than a silent no-op (§14.3, §22.1).
+#[test]
+fn cli_checkpoint_subcommands_arm_list_clear() {
+    let bin = match std::env::var("CARGO_BIN_EXE_harness-cli") {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("README.md"), b"hi\n").unwrap();
+    let run = |args: &[&str]| -> (bool, String) {
+        let out = Command::new(&bin)
+            .args([
+                "--session-dir",
+                dir.path().to_str().unwrap(),
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ])
+            .args(args)
+            .output()
+            .expect("run harness-cli");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    let (ok, chat) = run(&[
+        "chat",
+        "--provider",
+        "mock",
+        "--no-stream",
+        "--json",
+        "--",
+        "read README.md",
+    ]);
+    assert!(ok, "chat failed: {chat}");
+    let events: Vec<serde_json::Value> = chat
+        .lines()
+        .filter(|l| l.contains("\"kind\""))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let sid = events[0]["session_id"].as_str().unwrap().to_string();
+    let anchor = events
+        .iter()
+        .find(|e| e["kind"] == "turn/end@1")
+        .and_then(|e| e["event_id"].as_str())
+        .expect("the turn ended with an id")
+        .to_string();
+
+    let (ok, out) = run(&["checkpoint", "list", "--session", &sid]);
+    assert!(ok && out.contains("no armed checkpoints"), "{out}");
+
+    let (ok, out) = run(&["checkpoint", "arm", "--session", &sid, "--at", &anchor]);
+    assert!(ok, "{out}");
+    let cp: CheckpointId = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(out.starts_with(&format!("armed {cp}")), "{out}");
+
+    let (ok, out) = run(&["checkpoint", "list", "--session", &sid]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(&cp.to_string()) && out.contains("armed"),
+        "{out}"
+    );
+
+    // An anchor from another session cannot park anything (§22.1), and an unknown
+    // checkpoint id is an error the caller can act on rather than a silent success.
+    let (ok, out) = run(&[
+        "checkpoint",
+        "arm",
+        "--session",
+        &sid,
+        "--at",
+        &harness_core::ids::EventId::new().to_string(),
+    ]);
+    assert!(!ok, "arming a foreign anchor must fail: {out}");
+    let (ok, out) = run(&[
+        "checkpoint",
+        "release",
+        &CheckpointId::new().to_string(),
+        "--next",
+        "continue",
+    ]);
+    assert!(!ok && out.contains("checkpoint not found"), "{out}");
+
+    let (ok, out) = run(&[
+        "checkpoint",
+        "release",
+        &cp.to_string(),
+        "--next",
+        "insert",
+        "--text",
+        "and cite the readme",
+    ]);
+    assert!(ok, "{out}");
+    assert!(out.contains("never hit"), "{out}");
+    assert!(
+        out.contains("dropped at the process boundary"),
+        "the CLI must not pretend an instruction crossed processes: {out}"
+    );
+
+    let (ok, out) = run(&["checkpoint", "arm", "--session", &sid, "--at", &anchor]);
+    assert!(ok, "{out}");
+    let cp2: CheckpointId = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let (ok, out) = run(&["checkpoint", "clear", &cp2.to_string()]);
+    assert!(ok && out.contains("cleared"), "{out}");
+    let (ok, out) = run(&["checkpoint", "list", "--session", &sid]);
+    assert!(ok && out.contains("no armed checkpoints"), "{out}");
+}

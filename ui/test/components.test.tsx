@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { ApprovalPanel, EventStreamPanel, LoginPanel, ToolsPanel } from "../src/components";
+import { ApprovalPanel, CheckpointPanel, EventStreamPanel, LoginPanel, ToolsPanel } from "../src/components";
 import type { SessionEvent } from "@open-harness/sdk";
 
 describe("LoginPanel", () => {
@@ -99,5 +99,87 @@ describe("ApprovalPanel", () => {
     );
     expect(screen.queryByRole("button", { name: /allow/i })).not.toBeInTheDocument();
     expect(screen.getByText("allow")).toBeInTheDocument();
+  });
+});
+
+describe("CheckpointPanel (§22.1, M6 PR-A)", () => {
+  const CP = "3f6a1d2c-0000-4000-8000-000000000001";
+  const waiting = { checkpointId: CP, atEventId: "aaaabbbb-0000-4000-8000-000000000003" };
+
+  it("renders nothing when no gate is waiting", () => {
+    render(<CheckpointPanel waiting={null} history={[]} onRelease={vi.fn()} onClear={vi.fn()} />);
+    expect(screen.queryByLabelText(/checkpoint/i)).not.toBeInTheDocument();
+  });
+
+  it("offers continue / insert / stop against the waiting checkpoint", () => {
+    const onRelease = vi.fn();
+    const onClear = vi.fn();
+    render(<CheckpointPanel waiting={waiting} history={[]} onRelease={onRelease} onClear={onClear} />);
+    fireEvent.click(screen.getByRole("button", { name: /^continue$/i }));
+    expect(onRelease).toHaveBeenCalledWith(CP, "continue");
+    fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
+    expect(onRelease).toHaveBeenCalledWith(CP, "stop");
+    // Insert needs the text; an empty box must not fire.
+    fireEvent.click(screen.getByRole("button", { name: /insert & continue/i }));
+    expect(onRelease).not.toHaveBeenCalledWith(CP, "insert", "");
+    fireEvent.change(screen.getByLabelText(/insert an instruction/i), {
+      target: { value: "use the second plan" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /insert & continue/i }));
+    expect(onRelease).toHaveBeenCalledWith(CP, "insert", "use the second plan");
+    fireEvent.click(screen.getByRole("button", { name: /clear gate/i }));
+    expect(onClear).toHaveBeenCalledWith(CP);
+    expect(screen.getByTestId("checkpoint-target")).toHaveTextContent("1011");
+  });
+
+  it("lists recent hits with their next directive", () => {
+    render(
+      <CheckpointPanel
+        waiting={waiting}
+        history={[
+          { checkpointId: CP, atEventId: "x", transition: "hit", seq: 1 },
+          { checkpointId: CP, atEventId: "x", transition: "released", next: "advance", seq: 2 },
+        ]}
+        onRelease={vi.fn()}
+        onClear={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("hit")).toBeInTheDocument();
+    expect(screen.getByText("released")).toBeInTheDocument();
+    expect(screen.getByText(/advance/)).toBeInTheDocument();
+  });
+});
+
+describe("EventStreamPanel checkpoint badge", () => {
+  it("badges a checkpoint/hit event with its transition", () => {
+    render(
+      <EventStreamPanel
+        events={
+          [
+            {
+              seq: 4,
+              ts: 0,
+              session_id: "s1",
+              scope: "local/default",
+              branch: "main",
+              kind: "checkpoint/hit@1",
+              data: {
+                checkpoint_id: "3f6a1d2c-0000-4000-8000-000000000001",
+                at_event_id: "aaaabbbb-0000-4000-8000-000000000003",
+                transition: "hit",
+                actor: "actor-local",
+              },
+            },
+          ] as never[]
+        }
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend={true}
+      />,
+    );
+    expect(screen.getByText("checkpoint/hit@1")).toBeInTheDocument();
+    expect(screen.getByText("hit")).toBeInTheDocument();
+    expect(screen.getByText(/checkpoint 3f6a1d2c @ aaaabbbb/)).toBeInTheDocument();
   });
 });

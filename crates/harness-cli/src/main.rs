@@ -10,22 +10,29 @@
 //!   team          assign work to a team member (§14)
 //!   workflow      run a phase DAG (§14)
 //!   goal          inspect the goal state machine (§14)
+//!   checkpoint    arm / list / clear / release a §22.1 suspension point
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
 use harness_context::ContextWiring;
+use harness_core::checkpoint::{
+    Checkpoint, CheckpointStatus, CheckpointStore, CheckpointWatch, ReleaseDirective,
+};
 use harness_core::config::{HarnessConfig, LlmProviderKind, StorageBackend};
 use harness_core::error::{CoreError, Result};
 use harness_core::event::decode_line;
-use harness_core::ids::{AgentId, SessionId};
+use harness_core::event::payload::{CheckpointTransition, EventPayload};
+use harness_core::ids::{ActorId, AgentId, CheckpointId, EventId, SessionId};
 use harness_core::llm::{ChatChunk, LlmAdapter};
-use harness_core::loop_engine::{AgentLoop, TurnUpdate};
+use harness_core::loop_engine::{AgentLoop, TurnOptions, TurnUpdate};
 use harness_core::persist::SessionPersistence;
 use harness_core::session::manager::SessionManager;
+use harness_core::session::Session;
 use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
 use harness_orchestration::{GoalTracker, Phase};
@@ -119,6 +126,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: GoalCmd,
     },
+    /// Checkpoint suspension points (§14.3, §22.1).
+    Checkpoint {
+        #[command(subcommand)]
+        sub: CheckpointCmd,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -211,6 +223,51 @@ enum GoalCmd {
         #[arg(long)]
         resume: String,
     },
+}
+
+#[derive(Subcommand)]
+enum CheckpointCmd {
+    /// Arm a gate on an event that is already in the session log (§22.1).
+    Arm {
+        /// Session id the gate belongs to.
+        #[arg(long)]
+        session: String,
+        /// Existing event id to park after (`checkpoint/set`'s at_event_id).
+        #[arg(long)]
+        at: String,
+        /// Actor id to record as the owner; a fresh one when omitted.
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// List gates that are still armed (§14.3).
+    List {
+        /// Restrict to one session; every session when omitted.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Drop a gate without letting a parked run through (§14.3 `clear`).
+    Clear {
+        /// Checkpoint id (`ckpt_<uuid>` or the bare uuid).
+        id: String,
+    },
+    /// Answer a parked run (§22.1 `next`).
+    Release {
+        /// Checkpoint id to answer.
+        id: String,
+        /// continue | insert | stop.
+        #[arg(long, value_enum, default_value = "continue")]
+        next: ReleaseFlag,
+        /// One extra `user/message@1` to insert (only `insert`).
+        #[arg(long)]
+        text: Option<String>,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum ReleaseFlag {
+    Continue,
+    Insert,
+    Stop,
 }
 
 /// Open the configured store. SQLite in WAL mode is the default backend and
@@ -313,8 +370,25 @@ async fn run(
             // §12: one wiring object feeds the loop (estimator, budget, policy)
             // and the manager (spill resolver) so both read the same directory.
             let wiring = Arc::new(ContextWiring::for_config(&cfg));
-            let mgr = SessionManager::new(build_store(&cfg).await?)
-                .with_compaction_resolver(wiring.resolver());
+            let store = build_store(&cfg).await?;
+            // §14.3: the checkpoint registry rides on the same backend, so the CLI
+            // needs one database — and so an armed gate outlives the process that
+            // armed it, which is what makes `checkpoint arm` mean anything here.
+            let checkpoints = store.checkpoint_store();
+            let mgr = SessionManager::new(store).with_compaction_resolver(wiring.resolver());
+            // §22.1: a gate another process parked on and never answered is written in the
+            // durable log, so this run refuses it instead of appending past a suspension it
+            // does not own. The refusal sits *before* recovery on purpose: a parked run is not
+            // an abandoned one, and closing its turn here would destroy the state the caller
+            // is being told to answer. Over the wire the same condition answers 1011 (§24.2);
+            // the CLI has no wire, so the error variant carries the id.
+            let probe = mgr.open(sid).await?;
+            if let Some(cp) = parked_checkpoint(&probe, checkpoints.as_ref()).await? {
+                eprintln!(
+                    "hint: a run is parked on checkpoint {cp} (§22.1). Answer it with\n      harness-cli checkpoint release {cp} --next continue|insert|stop\n      or drop the gate with `harness-cli checkpoint clear {cp}` once that run is gone."
+                );
+                return Err(CoreError::CheckpointWaiting(cp.to_string()));
+            }
             // §15.2: a turn that was in flight when the last run died is closed
             // as interrupted rather than replayed as if it had finished.
             let report = mgr.recover().await?;
@@ -326,6 +400,74 @@ async fn run(
             }
             let session = mgr.open(sid).await?;
             let prompt = input.join(" ");
+
+            // §22.1 / §15.2 step 5: re-arm the gates this session still has open, so a
+            // checkpoint armed by an earlier run (or by a server on the same store)
+            // parks the run that finally reaches its anchor.
+            let watch = Arc::new(CheckpointWatch::new());
+            let armed = match &checkpoints {
+                Some(reg) => reg.list_armed(Some(sid)).await?,
+                None => Vec::new(),
+            };
+            for cp in &armed {
+                watch.arm(cp.clone());
+            }
+            if !armed.is_empty() {
+                eprintln!(
+                    "note: {} armed checkpoint(s) can park this run — answer them with\n      harness-cli checkpoint release <id> [--next continue|insert|stop] [--text …]\n      from another terminal, or cap the wait with --set session.checkpoint_timeout=30 (§22.1)",
+                    armed.len()
+                );
+            }
+            // Two processes share nothing but the store, so the poller keeps both halves in
+            // step: gates armed after this run started are imported, the park itself is
+            // mirrored onto the row, and a release written elsewhere wakes the turn. The row
+            // has no directive column, so a cross-process release resumes without inserted
+            // text and `stop` arrives as a cleared gate (§22.1).
+            let poller = checkpoints.clone().map(|reg| {
+                let watch = watch.clone();
+                tokio::spawn(async move {
+                    let mut mirrored: Option<CheckpointId> = None;
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if let Ok(fresh) = reg.list_armed(Some(sid)).await {
+                            for cp in fresh {
+                                watch.arm(cp);
+                            }
+                        }
+                        let Some(id) = watch.waiting_on() else {
+                            continue;
+                        };
+                        let Ok(Some(cp)) = reg.get(id).await else {
+                            continue;
+                        };
+                        match cp.status {
+                            CheckpointStatus::Armed => {
+                                if mirrored != Some(id)
+                                    && reg
+                                        .set_checkpoint_status(id, CheckpointStatus::Hit)
+                                        .await
+                                        .is_ok()
+                                {
+                                    mirrored = Some(id);
+                                }
+                            }
+                            CheckpointStatus::Hit => mirrored = Some(id),
+                            CheckpointStatus::Released => {
+                                watch.release(id, ReleaseDirective::Advance { text: None });
+                                mirrored = None;
+                            }
+                            CheckpointStatus::Cleared => {
+                                watch.clear(id);
+                                mirrored = None;
+                            }
+                        }
+                    }
+                })
+            });
+            let turn_opts = || {
+                TurnOptions::default()
+                    .with_checkpoints(watch.clone(), cfg.session.checkpoint_timeout)
+            };
 
             // Mock path: use a scripted tool-using reply so a fresh user still
             // gets a working turn. With the shell enabled the script exercises
@@ -358,7 +500,7 @@ async fn run(
             if cli.no_stream {
                 // One-shot path: nothing is printed until the turn is over.
                 let out = loop_engine
-                    .run_turn(&session, &prompt)
+                    .run_turn_with(&session, &prompt, turn_opts())
                     .await
                     .map_err(|e| CoreError::Config(e.to_string()))?;
                 if cli.json {
@@ -374,7 +516,7 @@ async fn run(
                 // Streaming path: events surface as they are appended and text
                 // deltas as they arrive. The log is untouched by this choice —
                 // the same turn replays identically either way (§19).
-                let mut handle = loop_engine.start_turn(&session, &prompt);
+                let mut handle = loop_engine.start_turn_opts(&session, &prompt, turn_opts());
                 {
                     let stdout = std::io::stdout();
                     let mut w = stdout.lock();
@@ -404,6 +546,9 @@ async fn run(
                 if !cli.json {
                     print::render_stream_tail(&out, &session);
                 }
+            }
+            if let Some(poller) = poller {
+                poller.abort();
             }
         }
         Cmd::Session { sub } => match sub {
@@ -521,6 +666,7 @@ async fn run(
         Cmd::Team { sub } => team_cmd(sub, &cfg).await?,
         Cmd::Workflow { sub } => workflow_cmd(sub, &cfg).await?,
         Cmd::Goal { sub } => goal_cmd(sub, &cfg).await?,
+        Cmd::Checkpoint { sub } => checkpoint_cmd(sub, &cfg).await?,
     }
     Ok(())
 }
@@ -803,6 +949,203 @@ async fn goal_cmd(sub: GoalCmd, cfg: &HarnessConfig) -> Result<()> {
     }
     for g in goals {
         println!("goal {} status={:?}", g.id, g.status);
+    }
+    Ok(())
+}
+
+/// The §14.3 registry sharing the configured event store, so the CLI needs one
+/// database rather than two. `memory` keeps no checkpoint table, and a
+/// process-local registry that dies with the command would look like a working
+/// gate while arming nothing — so this says so instead of pretending.
+async fn checkpoint_registry(
+    cfg: &HarnessConfig,
+) -> Result<(Arc<dyn SessionPersistence>, Arc<dyn CheckpointStore>)> {
+    let store = build_store(cfg).await?;
+    let registry = store.checkpoint_store().ok_or_else(|| {
+        CoreError::Config(
+            "this storage backend keeps no checkpoint table; use the sqlite session store (§22.1)"
+                .to_string(),
+        )
+    })?;
+    Ok((store, registry))
+}
+
+fn parse_session_id(raw: &str) -> Result<SessionId> {
+    raw.parse::<SessionId>()
+        .map_err(|e| CoreError::Config(format!("bad session id: {e}")))
+}
+
+fn parse_checkpoint_id(raw: &str) -> Result<CheckpointId> {
+    raw.parse::<CheckpointId>()
+        .map_err(|e| CoreError::Config(format!("bad checkpoint id: {e}")))
+}
+
+/// The gate this session is parked on, if no release answered it yet (§22.1).
+///
+/// The log is the authority: a `checkpoint/hit@1(hit)` with no later
+/// `released`/`cleared` behind it means a run is still suspended there, whether or
+/// not it lives in this process. The durable row can close the gate on its own —
+/// `harness-cli checkpoint clear` settles a run that died before it could write its
+/// own transition, and leaving that parked forever would make the session unusable.
+pub(crate) async fn parked_checkpoint(
+    session: &Session,
+    registry: Option<&Arc<dyn CheckpointStore>>,
+) -> Result<Option<CheckpointId>> {
+    let mut open: Option<CheckpointId> = None;
+    for ev in session.read_all().await? {
+        let EventPayload::CheckpointHit(hit) = ev.payload else {
+            continue;
+        };
+        match hit.transition {
+            CheckpointTransition::Hit => open = Some(hit.checkpoint_id),
+            CheckpointTransition::Released | CheckpointTransition::Cleared
+                if open == Some(hit.checkpoint_id) =>
+            {
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    let Some(id) = open else { return Ok(None) };
+    if let Some(reg) = registry {
+        if let Some(cp) = reg.get(id).await? {
+            if matches!(
+                cp.status,
+                CheckpointStatus::Released | CheckpointStatus::Cleared
+            ) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(id))
+}
+
+async fn checkpoint_cmd(sub: CheckpointCmd, cfg: &HarnessConfig) -> Result<()> {
+    match sub {
+        CheckpointCmd::Arm { session, at, actor } => {
+            let (store, registry) = checkpoint_registry(cfg).await?;
+            let mgr = SessionManager::new(store);
+            let sid = parse_session_id(&session)?;
+            let at = at
+                .parse::<EventId>()
+                .map_err(|e| CoreError::Config(format!("bad event id: {e}")))?;
+            let session = mgr
+                .get(sid)
+                .await?
+                .ok_or_else(|| CoreError::SessionNotFound(sid.to_string()))?;
+            // §22.1: the anchor must already be persisted, otherwise no turn can ever
+            // recognise it and the gate parks nothing. An id from another session
+            // resolves to nothing here, which is the same refusal the RPC makes.
+            if session.resolve_event(at).await?.is_none() {
+                return Err(CoreError::Config(format!(
+                    "no such event in session {sid}: {at}"
+                )));
+            }
+            let created_by = match actor {
+                Some(raw) => raw
+                    .parse::<ActorId>()
+                    .map_err(|e| CoreError::Config(format!("bad actor: {e}")))?,
+                None => ActorId::new(),
+            };
+            let cp = Checkpoint::armed(sid, at, created_by);
+            registry.arm(&cp).await?;
+            println!(
+                "armed {} on session {} after event {} (actor {})",
+                cp.id, sid, cp.at_event_id, cp.created_by
+            );
+            println!(
+                "the next run that opens this session re-arms from this row and parks there (§15.2 step 5)"
+            );
+        }
+        CheckpointCmd::List { session } => {
+            let (_store, registry) = checkpoint_registry(cfg).await?;
+            let sid = match session {
+                Some(raw) => Some(parse_session_id(&raw)?),
+                None => None,
+            };
+            let rows = registry.list_armed(sid).await?;
+            if rows.is_empty() {
+                println!("no armed checkpoints");
+                return Ok(());
+            }
+            println!(
+                "{:<44} {:<44} {:<44} {:<44} STATUS",
+                "ID", "SESSION", "AT_EVENT", "ACTOR"
+            );
+            for cp in rows {
+                println!(
+                    "{:<44} {:<44} {:<44} {:<44} {}",
+                    cp.id,
+                    cp.session_id,
+                    cp.at_event_id,
+                    cp.created_by,
+                    cp.status.as_str()
+                );
+            }
+        }
+        CheckpointCmd::Clear { id } => {
+            let (_store, registry) = checkpoint_registry(cfg).await?;
+            let cid = parse_checkpoint_id(&id)?;
+            if registry.clear(cid).await? {
+                println!("cleared {cid} — a run parked on it takes the abandon branch, not a resume (§22.1)");
+            } else {
+                println!("no checkpoint {cid}");
+            }
+        }
+        CheckpointCmd::Release { id, next, text } => {
+            let (_store, registry) = checkpoint_registry(cfg).await?;
+            let cid = parse_checkpoint_id(&id)?;
+            let cp = registry
+                .get(cid)
+                .await?
+                .ok_or_else(|| CoreError::CheckpointNotFound(cid.to_string()))?;
+            let insert_text = match next {
+                ReleaseFlag::Insert => text,
+                ReleaseFlag::Continue | ReleaseFlag::Stop => {
+                    if text.is_some() {
+                        eprintln!("warn: --text is only carried by --next insert; ignoring it");
+                    }
+                    None
+                }
+            };
+            let carries_text = insert_text.is_some();
+            let directive = match next {
+                ReleaseFlag::Continue | ReleaseFlag::Insert => {
+                    ReleaseDirective::Advance { text: insert_text }
+                }
+                ReleaseFlag::Stop => ReleaseDirective::Stop,
+            };
+            // The durable row records the answer, so a restart does not re-arm a gate
+            // that was already granted (§15.2 step 5 must not hand out twice). It has
+            // no column for the directive, so `stop` — which ends a live turn as
+            // `stopped` — can only be recorded as a gate that no longer lets it through.
+            let status = match next {
+                ReleaseFlag::Stop => CheckpointStatus::Cleared,
+                _ => CheckpointStatus::Released,
+            };
+            registry.set_checkpoint_status(cid, status).await?;
+            let next_label = match directive.as_next() {
+                harness_core::event::payload::CheckpointNext::Advance => "advance",
+                harness_core::event::payload::CheckpointNext::Hold => "hold",
+            };
+            println!(
+                "checkpoint {cid} -> {} (next={next_label})",
+                status.as_str()
+            );
+            if cp.status == CheckpointStatus::Armed {
+                println!("note: the gate was never hit, so nothing was parked — this only keeps a future run from parking on it");
+            } else {
+                println!("note: no turn is parked inside this process; a `chat` run parked on it picks this up within 200 ms (§22.1)");
+            }
+            if carries_text {
+                // Honest about the one thing the row cannot carry: an instruction needs a
+                // write inside the parked turn, and this process does not own that turn. The
+                // run resumes on its original path without the inserted message.
+                println!(
+                    "note: --text is dropped at the process boundary (the checkpoint row has no directive column); run `chat` in this process to insert an instruction (§22.1)"
+                );
+            }
+        }
     }
     Ok(())
 }

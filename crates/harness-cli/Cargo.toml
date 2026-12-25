@@ -39,4 +39,5 @@ wasm = ["harness-plugin/wasm"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
+futures  = { workspace = true }
 tokio    = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -20,8 +20,73 @@ export const Codes = {
   ScopeDenied: 1003,
   ApprovalRequired: 1004,
   ToolNotFound: 1005,
+  BudgetExceeded: 1006,
   Busy: 1007,
+  IntentVersionStale: 1008,
+  TaskGateUnmet: 1009,
+  ReplayReadonly: 1010,
+  CheckpointWaiting: 1011,
+  AttributionMiss: 1012,
 } as const;
+
+/**
+ * The §24.2 domain value range. Mirrors `harness_core::error::codes` 1001–1012;
+ * consumers switch on this instead of magic numbers (same table the UI uses).
+ */
+export type ApiErrorCode =
+  | typeof Codes.SessionNotFound
+  | typeof Codes.Unauthorized
+  | typeof Codes.ScopeDenied
+  | typeof Codes.ApprovalRequired
+  | typeof Codes.ToolNotFound
+  | typeof Codes.BudgetExceeded
+  | typeof Codes.Busy
+  | typeof Codes.IntentVersionStale
+  | typeof Codes.TaskGateUnmet
+  | typeof Codes.ReplayReadonly
+  | typeof Codes.CheckpointWaiting
+  | typeof Codes.AttributionMiss;
+
+/**
+ * Lifecycle of a `checkpoint/set` anchor (§14.3, §22.1). The server serialises it
+ * with `CheckpointStatus::as_str`, so these four strings are the wire truth.
+ */
+export type CheckpointStatus = "armed" | "hit" | "released" | "cleared";
+
+/** The caller's three-way answer to a parked turn (§22.1). */
+export type ReleaseNext = "continue" | "insert" | "stop";
+
+/**
+ * `next` as echoed back by `checkpoint/release`: the code-side names, where both
+ * `continue` and `insert` map to `advance` and `stop` maps to `hold`.
+ */
+export type ReleaseNextEcho = "advance" | "hold";
+
+/** `checkpoint/set` response (`handlers/checkpoint.rs::set`). */
+export interface CheckpointSetResult {
+  checkpoint_id: string;
+  session_id: string;
+  at_event_id: string;
+  status: CheckpointStatus;
+}
+
+/** `checkpoint/clear` response. */
+export interface CheckpointClearResult {
+  checkpoint_id: string;
+  cleared: boolean;
+  status: CheckpointStatus;
+}
+
+/** `checkpoint/release` response. */
+export interface CheckpointReleaseResult {
+  checkpoint_id: string;
+  released: boolean;
+  status: CheckpointStatus;
+  next: ReleaseNextEcho;
+}
+
+/** The `transition` discriminator of a `checkpoint/hit@1` event (§22.1). */
+export type CheckpointTransition = "hit" | "released" | "cleared";
 
 /** The `kind` discriminator carried by every persisted session event (§17). */
 export type EventKind =
@@ -66,7 +131,10 @@ export interface SessionEvent {
   task_id?: string;
   /** `[intent_id, version]`, mirroring the Rust tuple (§32 attribution). */
   intent_version?: [string, number];
-  /** Payload-specific fields are flattened alongside the envelope. */
+  /**
+   * The payload body, adjacency-tagged by `kind` (§17.3: `#[serde(tag, content)]`),
+   * so every kind-specific field lives here rather than on the envelope.
+   */
   data?: Record<string, unknown>;
   [key: string]: unknown;
 }

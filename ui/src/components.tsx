@@ -4,8 +4,14 @@
  * product-neutral (execution / trace / approval) rather than product-branded.
  */
 import { useState } from "react";
-import type { SessionEvent, SessionMeta, ToolDescriptor } from "@open-harness/sdk";
-import type { ConnectionStatus, PendingApproval } from "./state";
+import type { ReleaseNext, SessionEvent, SessionMeta, ToolDescriptor } from "@open-harness/sdk";
+import {
+  checkpointFromEvent,
+  type CheckpointHitRecord,
+  type ConnectionStatus,
+  type PendingApproval,
+  type WaitingCheckpoint,
+} from "./state";
 
 export function LoginPanel(props: {
   subject: string;
@@ -85,6 +91,10 @@ export function EventStreamPanel(props: {
         {props.events.map((e, i) => (
           <li key={`${e.seq}-${i}`}>
             <code>{String(e.kind)}</code>{" "}
+            {(() => {
+              const hit = checkpointFromEvent(e);
+              return hit ? <span className={`ckpt-badge ckpt-${hit.transition}`}>{hit.transition}</span> : null;
+            })()}{" "}
             <span className="muted">{describeEvent(e)}</span>
           </li>
         ))}
@@ -157,5 +167,83 @@ export function ApprovalPanel(props: {
 function describeEvent(e: SessionEvent): string {
   const data = (e.data ?? {}) as Record<string, unknown>;
   const text = data["text"] ?? data["content"] ?? data["reason"] ?? "";
-  return typeof text === "string" ? text.slice(0, 120) : "";
+  if (typeof text === "string" && text.length > 0) return text.slice(0, 120);
+  // A checkpoint row carries no text (§17.3 payload), so name the anchor it guards
+  // instead of leaving the trace line blank.
+  const hit = checkpointFromEvent(e);
+  if (hit) return `checkpoint ${shortId(hit.checkpointId)} @ ${shortId(hit.atEventId)}`;
+  return "";
+}
+
+function shortId(id: string | undefined): string {
+  if (!id) return "—";
+  const bare = id.replace(/^(ckpt|ses)_/, "");
+  return bare.length > 8 ? bare.slice(0, 8) : bare;
+}
+
+/**
+ * The §22.1 gate panel: while a turn is parked, `session/send` is refused with 1011,
+ * so this is the only way forward — continue, insert one instruction, or stop.
+ * Rendered only when there is a gate waiting, so it never sits idle in the layout.
+ */
+export function CheckpointPanel(props: {
+  waiting: WaitingCheckpoint | null;
+  history: CheckpointHitRecord[];
+  onRelease: (checkpointId: string, next: ReleaseNext, text?: string) => void;
+  onClear: (checkpointId: string) => void;
+}) {
+  const [insertText, setInsertText] = useState("");
+  const { waiting } = props;
+  if (!waiting) return null;
+  const id = waiting.checkpointId;
+  return (
+    <section className="panel checkpoint" aria-label="checkpoint">
+      <h2>Awaiting release</h2>
+      <p className="muted" data-testid="checkpoint-target">
+        Checkpoint {shortId(id)}
+        {waiting.atEventId ? ` after event ${shortId(waiting.atEventId)}` : ""} — further sends
+        return 1011 until you answer.
+      </p>
+      <div className="row">
+        <button onClick={() => props.onRelease(id, "continue")}>Continue</button>
+        <button onClick={() => props.onRelease(id, "stop")}>Stop</button>
+        <button className="ghost" onClick={() => props.onClear(id)}>
+          Clear gate
+        </button>
+      </div>
+      <div className="row">
+        <label htmlFor="ckpt-insert">Insert an instruction</label>
+        <input
+          id="ckpt-insert"
+          value={insertText}
+          onChange={(e) => setInsertText(e.target.value)}
+          placeholder="extra instruction for this turn"
+        />
+        <button
+          onClick={() => {
+            const text = insertText.trim();
+            if (!text) return;
+            props.onRelease(id, "insert", text);
+            setInsertText("");
+          }}
+        >
+          Insert &amp; continue
+        </button>
+      </div>
+      {props.history.length > 0 && (
+        <ul className="ckpt-history">
+          {props.history.slice(-5).map((h) => (
+            <li key={`${h.seq}-${h.checkpointId}-${h.transition}`}>
+              <code>{h.transition}</code>{" "}
+              <span className="muted">
+                {shortId(h.checkpointId)}
+                {h.next ? ` → ${h.next}` : ""}
+                {h.actor ? ` by ${shortId(h.actor)}` : ""}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
 }

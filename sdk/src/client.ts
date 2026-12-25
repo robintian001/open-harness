@@ -10,8 +10,12 @@
  * {@link RpcError} rejection.
  */
 import type {
+  CheckpointClearResult,
+  CheckpointReleaseResult,
+  CheckpointSetResult,
   DeltaEvent,
   InboundFrame,
+  ReleaseNext,
   RpcError,
   SessionEvent,
   SessionMeta,
@@ -279,6 +283,46 @@ export class HarnessClient {
   }
   configGet(): Promise<Record<string, unknown>> {
     return this.request("config/get", {});
+  }
+  /**
+   * `checkpoint/set(session_id, at_event_id[, actor])` — park the turn right after
+   * `at_event_id` has been persisted (§22.1). The anchor must already exist in this
+   * session's log; an unresolvable id is `-32602` (no dedicated code).
+   */
+  checkpointSet(
+    sessionId: string,
+    atEventId: string,
+    actor?: string,
+  ): Promise<CheckpointSetResult> {
+    return this.request("checkpoint/set", {
+      session_id: sessionId,
+      at_event_id: atEventId,
+      ...(actor ? { actor } : {}),
+    });
+  }
+  /**
+   * `checkpoint/clear(checkpoint_id)` — drop the anchor without resuming the run:
+   * the server wakes a parked turn through the conservative `Abandon` branch.
+   */
+  checkpointClear(checkpointId: string): Promise<CheckpointClearResult> {
+    return this.request("checkpoint/clear", { checkpoint_id: checkpointId });
+  }
+  /**
+   * `checkpoint/release(checkpoint_id, next[, text])` — answer a parked turn. While
+   * the gate is unanswered, `session/send` rejects with code 1011
+   * (`Codes.CheckpointWaiting`), so the correct reaction is to call this, not retry.
+   * `insert` additionally queues `text` as one `user/message@1`.
+   */
+  checkpointRelease(
+    checkpointId: string,
+    next: ReleaseNext,
+    text?: string,
+  ): Promise<CheckpointReleaseResult> {
+    return this.request("checkpoint/release", {
+      checkpoint_id: checkpointId,
+      next,
+      ...(text !== undefined ? { text } : {}),
+    });
   }
 
   /** Typed helper: subscribe to the `session/event` stream. */

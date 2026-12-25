@@ -6,7 +6,13 @@
  * `sdkAdapter` is the only place that talks to `@open-harness/sdk`; it just
  * dispatches these actions as frames arrive.
  */
-import type { SessionEvent, SessionMeta, ToolDescriptor } from "@open-harness/sdk";
+import type {
+  CheckpointTransition,
+  ReleaseNextEcho,
+  SessionEvent,
+  SessionMeta,
+  ToolDescriptor,
+} from "@open-harness/sdk";
 
 export type ConnectionStatus = "idle" | "connecting" | "connected" | "error";
 
@@ -15,6 +21,27 @@ export interface PendingApproval {
   sessionId: string;
   tool?: string;
   resolved?: "allow" | "deny";
+}
+
+/** The gate the server is parked on (§22.1): send is refused with 1011 until released. */
+export interface WaitingCheckpoint {
+  checkpointId: string;
+  atEventId?: string;
+}
+
+/** One `checkpoint/hit@1` row, kept so the trace can show the whole gate history. */
+export interface CheckpointHitRecord {
+  checkpointId: string;
+  atEventId: string;
+  transition: CheckpointTransition;
+  next?: ReleaseNextEcho;
+  actor?: string;
+  seq: number;
+}
+
+export interface CheckpointState {
+  waiting: WaitingCheckpoint | null;
+  history: CheckpointHitRecord[];
 }
 
 export interface AppState {
@@ -31,9 +58,12 @@ export interface AppState {
   deltas: Record<string, string>;
   tools: ToolDescriptor[];
   approvals: PendingApproval[];
+  /** Checkpoint gate slice, driven by `checkpoint/hit@1` and by a 1011 reply. */
+  checkpoint: CheckpointState;
 }
 
 export const MAX_EVENTS = 500;
+export const MAX_CHECKPOINT_HITS = 50;
 
 export const initialState: AppState = {
   status: "idle",
@@ -45,6 +75,7 @@ export const initialState: AppState = {
   deltas: {},
   tools: [],
   approvals: [],
+  checkpoint: { waiting: null, history: [] },
 };
 
 export type Action =
@@ -60,6 +91,8 @@ export type Action =
   | { type: "delta/append"; sessionId: string; delta: string }
   | { type: "tools/set"; tools: ToolDescriptor[] }
   | { type: "approval/resolve"; approvalId: string; verdict: "allow" | "deny" }
+  | { type: "checkpoint/wait"; checkpointId: string; atEventId?: string }
+  | { type: "checkpoint/answered"; checkpointId: string }
   | { type: "error"; message: string }
   | { type: "logout" };
 
@@ -73,6 +106,34 @@ function approvalFromEvent(event: SessionEvent): PendingApproval | null {
     approvalId,
     sessionId: event.session_id,
     tool: typeof tool === "string" ? tool : undefined,
+  };
+}
+
+/**
+ * Turn a `checkpoint/hit@1` event into a trace record, if it is one (§22.1).
+ *
+ * The payload union is adjacently tagged (`#[serde(tag = "kind", content = "data")]`)
+ * and flattened onto the envelope, so the fields arrive under `data`; the top level
+ * is read as a fallback for hand-built frames. Mirrors {@link approvalFromEvent}.
+ */
+export function checkpointFromEvent(event: SessionEvent): CheckpointHitRecord | null {
+  if (event.kind !== "checkpoint/hit@1") return null;
+  const data = (event.data ?? {}) as Record<string, unknown>;
+  const pick = (key: string): unknown => data[key] ?? event[key];
+  const checkpointId = pick("checkpoint_id");
+  const transition = pick("transition");
+  if (typeof checkpointId !== "string") return null;
+  if (transition !== "hit" && transition !== "released" && transition !== "cleared") return null;
+  const at = pick("at_event_id");
+  const next = pick("next");
+  const actor = pick("actor");
+  return {
+    checkpointId: normalizeCheckpointId(checkpointId)!,
+    atEventId: typeof at === "string" ? at : "",
+    transition,
+    next: next === "advance" || next === "hold" ? next : undefined,
+    actor: typeof actor === "string" ? actor : undefined,
+    seq: event.seq,
   };
 }
 
@@ -116,7 +177,21 @@ export function reducer(state: AppState, action: Action): AppState {
           ? state.approvals
           : [...state.approvals, approval];
       }
-      return { ...state, events: trimmed, approvals };
+      // The hit event is the state truth: `hit` arms the gate, `released`/`cleared`
+      // take it down even when the answer came from another client (§22.1).
+      const hit = checkpointFromEvent(action.event);
+      let checkpoint = state.checkpoint;
+      if (hit) {
+        const history = [...state.checkpoint.history, hit].slice(-MAX_CHECKPOINT_HITS);
+        const waiting =
+          hit.transition === "hit"
+            ? { checkpointId: hit.checkpointId, atEventId: hit.atEventId || undefined }
+            : state.checkpoint.waiting?.checkpointId === hit.checkpointId
+              ? null
+              : state.checkpoint.waiting;
+        checkpoint = { waiting, history };
+      }
+      return { ...state, events: trimmed, approvals, checkpoint };
     }
     case "delta/append":
       return {
@@ -135,10 +210,38 @@ export function reducer(state: AppState, action: Action): AppState {
           a.approvalId === action.approvalId ? { ...a, resolved: action.verdict } : a,
         ),
       };
+    case "checkpoint/wait": {
+      const checkpointId = normalizeCheckpointId(action.checkpointId)!;
+      return {
+        ...state,
+        // A 1011 is not an error to show as failure; it is the gate asking a question.
+        error: undefined,
+        checkpoint: {
+          ...state.checkpoint,
+          waiting: { checkpointId, atEventId: action.atEventId },
+        },
+      };
+    }
+    case "checkpoint/answered":
+      return {
+        ...state,
+        checkpoint: {
+          ...state.checkpoint,
+          waiting:
+            state.checkpoint.waiting?.checkpointId === normalizeCheckpointId(action.checkpointId)
+              ? null
+              : state.checkpoint.waiting,
+        },
+      };
     case "error":
       return { ...state, error: action.message };
     case "logout":
-      return { ...initialState, subject: state.subject, baseUrl: state.baseUrl, wsUrl: state.wsUrl };
+      return {
+        ...initialState,
+        subject: state.subject,
+        baseUrl: state.baseUrl,
+        wsUrl: state.wsUrl,
+      };
     default:
       return state;
   }
@@ -165,6 +268,19 @@ export function normalizeSessionId(id: string | undefined): string | undefined {
   return id.startsWith("ses_") ? id.slice("ses_".length) : id;
 }
 
+/**
+ * Canonicalise a checkpoint id the same way (§14 ids).
+ *
+ * Needed because the two sources of the gate disagree on form: `checkpoint/hit@1`
+ * carries the bare uuid (inner-`Uuid` serde), while a 1011 message quotes the
+ * `Display` form (`ckpt_<uuid>`). The server's `FromStr` accepts both, so only the
+ * client-side comparison has to be normalised.
+ */
+export function normalizeCheckpointId(id: string | undefined): string | undefined {
+  if (id == null) return id;
+  return id.startsWith("ckpt_") ? id.slice("ckpt_".length) : id;
+}
+
 /** Selector: events for the currently selected session (all when none chosen). */
 export function activeEvents(state: AppState): SessionEvent[] {
   if (!state.activeSessionId) return state.events;
@@ -175,4 +291,9 @@ export function activeEvents(state: AppState): SessionEvent[] {
 /** Selector: approvals not yet decided. */
 export function openApprovals(state: AppState): PendingApproval[] {
   return state.approvals.filter((a) => !a.resolved);
+}
+
+/** Selector: the gate a parked turn is waiting on, if any. */
+export function waitingCheckpoint(state: AppState): WaitingCheckpoint | null {
+  return state.checkpoint.waiting;
 }

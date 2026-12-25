@@ -7,7 +7,8 @@
  * (and lets tests mock the SDK wholesale).
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
-import { HarnessClient, fetchToken } from "@open-harness/sdk";
+import { Codes, HarnessClient, fetchToken } from "@open-harness/sdk";
+import type { ReleaseNext, RpcError } from "@open-harness/sdk";
 
 import {
   activeEvents,
@@ -27,6 +28,29 @@ export interface HarnessApi {
   selectSession: (id?: string) => void;
   sendText: (text: string) => Promise<void>;
   respondApproval: (approvalId: string, verdict: "allow" | "deny") => Promise<void>;
+  releaseCheckpoint: (checkpointId: string, next: ReleaseNext, text?: string) => Promise<void>;
+  clearCheckpoint: (checkpointId: string) => Promise<void>;
+}
+
+/**
+ * A JSON-RPC rejection is a bare {@link RpcError} object, not an `Error` subclass
+ * (the SDK rejects with `frame.error`), so read `code` defensively.
+ */
+function rpcCodeOf(e: unknown): number | undefined {
+  const code = (e as RpcError | null | undefined)?.code;
+  return typeof code === "number" ? code : undefined;
+}
+
+/**
+ * Human text for a rejection: a JSON-RPC error is a plain object, so `String(e)`
+ * alone would print `[object Object]` where the server already said what went wrong.
+ */
+function rpcMessageOf(e: unknown): string {
+  const err = e as RpcError | null | undefined;
+  if (err && typeof err.code === "number" && typeof err.message === "string") {
+    return `${err.message} (code ${err.code})`;
+  }
+  return String(e);
 }
 
 export function useHarness(): HarnessApi {
@@ -109,7 +133,67 @@ export function useHarness(): HarnessApi {
     const client = clientRef.current;
     const id = activeRef.current;
     if (!client || !id) return;
-    await client.sessionSend(id, text);
+    try {
+      await client.sessionSend(id, text);
+    } catch (e) {
+      // 1011 is a question, not a failure: the turn is parked on a checkpoint, so the
+      // right move is the release panel — retrying `session/send` would never help
+      // (§19 checkpoint contract). The server puts the checkpoint id in the message.
+      if (rpcCodeOf(e) === Codes.CheckpointWaiting) {
+        const raw = String((e as RpcError | undefined)?.message ?? "").trim();
+        const checkpointId = /^ckpt_[0-9a-fA-F-]{36}$/.test(raw) ? raw : latestOpenCheckpoint();
+        if (checkpointId) {
+          dispatch({ type: "checkpoint/wait", checkpointId });
+          return;
+        }
+        dispatch({
+          type: "error",
+          message: "session is parked on a checkpoint, but the reply carried no id",
+        });
+        return;
+      }
+      dispatch({ type: "error", message: rpcMessageOf(e) });
+    }
+  }, []);
+
+  // Fallback when a 1011 message has no usable id: the newest hit that was never
+  // answered. Read through a ref so the callback does not re-bind per event.
+  const checkpointRef = useRef(state.checkpoint);
+  checkpointRef.current = state.checkpoint;
+  const latestOpenCheckpoint = useCallback((): string | undefined => {
+    const { history, waiting } = checkpointRef.current;
+    if (waiting) return waiting.checkpointId;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i]!.transition === "hit") return history[i]!.checkpointId;
+    }
+    return undefined;
+  }, []);
+
+  const releaseCheckpoint = useCallback(
+    async (checkpointId: string, next: ReleaseNext, text?: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      try {
+        await client.checkpointRelease(checkpointId, next, text);
+        // The `checkpoint/hit@1(released)` event also clears it, but a release that
+        // answers a 1011-only gate (no event seen yet) would otherwise stick.
+        dispatch({ type: "checkpoint/answered", checkpointId });
+      } catch (e) {
+        dispatch({ type: "error", message: `checkpoint release failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [],
+  );
+
+  const clearCheckpoint = useCallback(async (checkpointId: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    try {
+      await client.checkpointClear(checkpointId);
+      dispatch({ type: "checkpoint/answered", checkpointId });
+    } catch (e) {
+      dispatch({ type: "error", message: `checkpoint clear failed: ${rpcMessageOf(e)}` });
+    }
   }, []);
 
   const respondApproval = useCallback(async (approvalId: string, verdict: "allow" | "deny") => {
@@ -139,8 +223,22 @@ export function useHarness(): HarnessApi {
       selectSession,
       sendText,
       respondApproval,
+      releaseCheckpoint,
+      clearCheckpoint,
     }),
-    [state, login, connect, disconnect, refresh, startSession, selectSession, sendText, respondApproval],
+    [
+      state,
+      login,
+      connect,
+      disconnect,
+      refresh,
+      startSession,
+      selectSession,
+      sendText,
+      respondApproval,
+      releaseCheckpoint,
+      clearCheckpoint,
+    ],
   );
 }
 

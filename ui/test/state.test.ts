@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   activeEvents,
+  checkpointFromEvent,
   initialState,
   MAX_EVENTS,
+  normalizeCheckpointId,
   normalizeSessionId,
   openApprovals,
   reducer,
   toWsUrl,
+  waitingCheckpoint,
   type AppState,
 } from "../src/state";
 import type { SessionEvent } from "@open-harness/sdk";
@@ -118,5 +121,89 @@ describe("toWsUrl", () => {
   it("maps http→ws and https→wss, stripping a trailing slash", () => {
     expect(toWsUrl("http://x:1/")).toBe("ws://x:1/ws");
     expect(toWsUrl("https://y")).toBe("wss://y/ws");
+  });
+});
+
+describe("checkpoint slice (§22.1, M6 PR-A)", () => {
+  const CP = "3f6a1d2c-0000-4000-8000-000000000001";
+  const ANCHOR = "3f6a1d2c-0000-4000-8000-000000000002";
+
+  // The wire form nests the payload under `data` (§17.3 adjacent tagging).
+  const hitEvent = (transition: string, checkpointId = CP) =>
+    ev({
+      seq: 7,
+      kind: "checkpoint/hit@1",
+      data: {
+        checkpoint_id: checkpointId,
+        at_event_id: ANCHOR,
+        transition,
+        actor: "actor-local",
+        ...(transition === "hit" ? {} : { next: transition === "released" ? "advance" : "hold" }),
+      },
+    });
+
+  it("a 1011 reply arms the waiting gate, normalising the ckpt_ prefix", () => {
+    let s = reducer(initialState, { type: "error", message: "stale" });
+    s = reducer(s, { type: "checkpoint/wait", checkpointId: `ckpt_${CP}` });
+    expect(waitingCheckpoint(s)).toEqual({ checkpointId: CP, atEventId: undefined });
+    // 1011 is a question, not a failure — it must not leave an error banner up.
+    expect(s.error).toBeUndefined();
+  });
+
+  it("a hit notification feeds the timeline and arms the same gate", () => {
+    const s = reducer(initialState, { type: "event/append", event: hitEvent("hit") });
+    expect(s.checkpoint.history).toHaveLength(1);
+    expect(s.checkpoint.history[0]).toMatchObject({
+      checkpointId: CP,
+      atEventId: ANCHOR,
+      transition: "hit",
+      seq: 7,
+    });
+    expect(waitingCheckpoint(s)).toEqual({ checkpointId: CP, atEventId: ANCHOR });
+  });
+
+  it("reads a top-level hand-built frame too, and ignores other kinds", () => {
+    const flat = ev({
+      seq: 8,
+      kind: "checkpoint/hit@1",
+      checkpoint_id: `ckpt_${CP}`,
+      at_event_id: ANCHOR,
+      transition: "cleared",
+    });
+    expect(checkpointFromEvent(flat)).toMatchObject({ checkpointId: CP, transition: "cleared" });
+    expect(checkpointFromEvent(ev({ kind: "turn/end@1" }))).toBeNull();
+    // An unknown transition is not a state truth we act on.
+    expect(
+      checkpointFromEvent(ev({ kind: "checkpoint/hit@1", checkpoint_id: CP, transition: "exploded" })),
+    ).toBeNull();
+  });
+
+  it("released/cleared transitions take the gate down, and only theirs", () => {
+    let s = reducer(initialState, { type: "event/append", event: hitEvent("hit") });
+    const other = reducer(s, { type: "event/append", event: hitEvent("released", `ckpt_${ANCHOR}`) });
+    // A different checkpoint being answered leaves this gate standing.
+    expect(waitingCheckpoint(other)?.checkpointId).toBe(CP);
+    const answered = reducer(s, { type: "event/append", event: hitEvent("released") });
+    expect(waitingCheckpoint(answered)).toBeNull();
+    expect(answered.checkpoint.history.map((h) => h.transition)).toEqual(["hit", "released"]);
+  });
+
+  it("checkpoint/answered clears waiting, and logout resets the slice", () => {
+    let s = reducer(initialState, { type: "checkpoint/wait", checkpointId: CP });
+    // A release that answers a 1011-only gate: id arrives in the prefixed form.
+    s = reducer(s, { type: "checkpoint/answered", checkpointId: `ckpt_${CP}` });
+    expect(waitingCheckpoint(s)).toBeNull();
+    let t = reducer(initialState, { type: "event/append", event: hitEvent("hit") });
+    t = reducer(t, { type: "logout" });
+    expect(t.checkpoint).toEqual({ waiting: null, history: [] });
+  });
+
+  it("caps the hit timeline", () => {
+    let s: AppState = initialState;
+    for (let i = 0; i < 60; i += 1) {
+      s = reducer(s, { type: "event/append", event: hitEvent("hit") });
+    }
+    expect(s.checkpoint.history.length).toBeLessThanOrEqual(50);
+    expect(normalizeCheckpointId(`ckpt_${CP}`)).toBe(CP);
   });
 });

@@ -17,9 +17,17 @@ export type { FetchLike, FetchTokenOptions } from "./auth.js";
 
 export { Codes } from "./types.js";
 export type {
+  ApiErrorCode,
+  CheckpointClearResult,
+  CheckpointReleaseResult,
+  CheckpointSetResult,
+  CheckpointStatus,
+  CheckpointTransition,
   DeltaEvent,
   EventKind,
   InboundFrame,
+  ReleaseNext,
+  ReleaseNextEcho,
   RpcError,
   SessionEvent,
   SessionMeta,
