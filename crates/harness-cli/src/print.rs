@@ -198,6 +198,18 @@ fn summarize(payload: &EventPayload) -> String {
             p.reason.as_str(),
             truncate(p.content.as_text().unwrap_or(""), 60)
         ),
+        // §32: the attribution record. `old=` empty means a pure insertion, `new=`
+        // empty a pure deletion, which is exactly what a reader needs to see to know
+        // whether the lines below it moved.
+        EventPayload::FileChange(p) => format!(
+            "file/change@1     file={} new={}..{} old={}..{} change={}",
+            p.file.as_str(),
+            p.new_range.start,
+            p.new_range.end,
+            p.old_range.start,
+            p.old_range.end,
+            p.change_id,
+        ),
         EventPayload::SessionEndSeed(p) => format!(
             "session/end-seed@1  {} last_seq={}{}",
             p.seed_ref.reason.as_str(),

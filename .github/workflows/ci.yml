@@ -108,6 +108,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release -p harness-persist --test projection -- --nocapture
+      # §20 / §32 (M6 PR-D): attribution lookup < 5 ms over 10^5 blocks and a cold
+      # rebuild < 3 s. Release build only — the budget is meaningless in debug.
+      - run: cargo test --release -p harness-persist --test attribution attribution_budgets -- --nocapture
 
   deny:
     name: cargo-deny

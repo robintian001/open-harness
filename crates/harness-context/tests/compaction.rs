@@ -40,6 +40,7 @@ impl ToolInvoker for NoTools {
             truncated: false,
             duration_ms: 0,
             error: None,
+            changes: Vec::new(),
         }
     }
 }

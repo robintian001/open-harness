@@ -6,13 +6,15 @@
 //! `request/header`, `request/context`, plus `compaction/apply` (§17.3, which
 //! the projection fold must understand from the moment cached projections
 //! exist). Governance / orchestration events (`approval/*`, `subagent/*`,
-//! `update/*`, `file/change@1`, `gate/result@1` …) land in later milestones
-//! per §31.3.
+//! `update/*`, `gate/result@1` …) land in later milestones per §31.3;
+//! `file/change@1` (§32) landed with M6 PR-D.
 
+use crate::attribution::{ChangeFile, LineRange};
 use crate::error::ErrorInfo;
 use crate::ids::{
-    ActorId, AgentId, ApprovalId, CheckpointId, CompactionId, ContentRef, EventId, GoalId,
-    IntentId, IntentVersion, MessageId, ModelId, StepId, TaskId, ToolCallId, TurnId, WorkflowId,
+    ActorId, AgentId, ApprovalId, ChangeId, CheckpointId, CompactionId, ContentRef, EventId,
+    GoalId, IntentId, IntentVersion, MessageId, ModelId, StepId, TaskId, ToolCallId, TurnId,
+    WorkflowId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -565,6 +567,30 @@ pub struct GoalStatePayload {
     pub reason: Option<String>,
 }
 
+/// `file/change@1` (§17.3, §32): one hunk of a change a tool made to a file.
+///
+/// The event is the attribution source of truth — the §32 index is a projection of
+/// it — so the payload states the ranges the index needs and nothing it cannot
+/// recompute: the workspace-relative `file`, the old and new line spans, and the
+/// `supersedes` link that carries a line through later drift. The change's owner is
+/// the envelope's (§17.1 `task_id` / `intent_version`), which is why those two are
+/// optional here: a caller that states them must agree with the envelope, and the
+/// `ChangeBlock::from_event` read prefers the envelope's answer.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct FileChangePayload {
+    pub change_id: ChangeId,
+    pub file: ChangeFile,
+    pub old_range: LineRange,
+    pub new_range: LineRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_version: Option<IntentVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<ChangeId>,
+}
+
 /// Discriminated union of every event payload, tagged on-wire by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", content = "data")]
@@ -617,6 +643,8 @@ pub enum EventPayload {
     SessionEndSeed(EndSeedPayload),
     #[serde(rename = "goal/state@1")]
     GoalState(GoalStatePayload),
+    #[serde(rename = "file/change@1")]
+    FileChange(FileChangePayload),
 }
 
 /// Convenience for `(IntentId, IntentVersion)` stored in envelope when set.
@@ -655,6 +683,7 @@ impl EventPayload {
         "system/message@1",
         "session/end-seed@1",
         "goal/state@1",
+        "file/change@1",
     ];
 
     /// The stable wire `kind` tag for this payload (§17.2), e.g.
@@ -686,6 +715,7 @@ impl EventPayload {
             EventPayload::SystemMessage(_) => "system/message@1",
             EventPayload::SessionEndSeed(_) => "session/end-seed@1",
             EventPayload::GoalState(_) => "goal/state@1",
+            EventPayload::FileChange(_) => "file/change@1",
         }
     }
 }

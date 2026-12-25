@@ -141,7 +141,11 @@ impl ServerBuilder {
                 // tenant, not to `local/default`; the manager's default covers the
                 // scope-less paths, and `[auth].scope_tree` decides whether a parent
                 // tenant also sees its descendants (§27).
-                .with_tenancy(default_scope.clone(), cfg.auth.scope_tree),
+                .with_tenancy(default_scope.clone(), cfg.auth.scope_tree)
+                // §32: `[attribution]` budgets reach every session this manager opens,
+                // so the index limits are a server setting rather than a default each
+                // embedder has to remember to apply.
+                .with_attribution(cfg.attribution.clone()),
         );
 
         // Approval gate mirrors the config default policy; timeout maps to Deny
@@ -159,7 +163,11 @@ impl ServerBuilder {
             .with_retry(cfg.retry.clone())
             .with_sandbox(sandbox)
             .with_approval(approval.clone())
-            .with_event_bus(bus.clone());
+            .with_event_bus(bus.clone())
+            // §23 stage 6: the pipeline computes the hunks; the loop turns them into
+            // `file/change@1`. Off, tools report no changes and every attribution
+            // read answers 1012 rather than guessing (§32).
+            .with_attribution(cfg.attribution.enabled);
         let invoker = Arc::new(RegistryInvoker::with_pipeline(registry.clone(), pipeline));
         // Every appended event funnels through the bus, so one subscriber there is
         // the whole `harness.events.append_total` / tool / compaction accounting

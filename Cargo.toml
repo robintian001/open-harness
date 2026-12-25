@@ -102,6 +102,10 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 # checksums for envelope framing
 crc32fast = "1"
 
+# §32 attribution (M6 PR-D): line diffing for the `post_process` stage. Already in
+# the tree through `insta`, so declaring it adds no new source to `cargo deny`.
+similar = "2.7"
+
 # misc
 url = { version = "2", features = ["serde"] }
 

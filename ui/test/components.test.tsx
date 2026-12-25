@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { ApprovalPanel, CheckpointPanel, EventStreamPanel, LoginPanel, ToolsPanel } from "../src/components";
+import {
+  ApprovalPanel,
+  AttributionPanel,
+  CheckpointPanel,
+  EventStreamPanel,
+  LoginPanel,
+  ToolsPanel,
+} from "../src/components";
 import type { SessionEvent } from "@open-harness/sdk";
 
 describe("LoginPanel", () => {
@@ -181,5 +188,137 @@ describe("EventStreamPanel checkpoint badge", () => {
     expect(screen.getByText("checkpoint/hit@1")).toBeInTheDocument();
     expect(screen.getByText("hit")).toBeInTheDocument();
     expect(screen.getByText(/checkpoint 3f6a1d2c @ aaaabbbb/)).toBeInTheDocument();
+  });
+});
+
+describe("AttributionPanel and the who-changed jump (§32)", () => {
+  const change = {
+    seq: 7,
+    ts: 0,
+    session_id: "s1",
+    scope: "local/default",
+    branch: "main",
+    kind: "file/change@1",
+    event_id: "evt-7",
+    data: {
+      change_id: "6f6a1d0c-0000-4000-8000-000000000001",
+      file: "src/app.rs",
+      old_range: { start: 1, end: 0 },
+      new_range: { start: 1, end: 4 },
+    },
+  } as unknown as SessionEvent;
+
+  it("offers the question on a change row and asks about the first line it wrote", () => {
+    const onAsk = vi.fn();
+    render(
+      <EventStreamPanel
+        events={[change]}
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend
+        onAsk={onAsk}
+      />,
+    );
+    const btn = screen.getByTestId("who-changed");
+    expect(btn).toHaveTextContent("who changed src/app.rs:1");
+    fireEvent.click(btn);
+    expect(onAsk).toHaveBeenCalledWith("src/app.rs", 1);
+  });
+
+  it("does not offer it on a row that is not a change", () => {
+    render(
+      <EventStreamPanel
+        events={[{ ...change, kind: "tool/result@1" } as unknown as SessionEvent]}
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend
+        onAsk={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("who-changed")).toBeNull();
+  });
+
+  it("marks the row a jump landed on", () => {
+    render(
+      <EventStreamPanel
+        events={[change]}
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend
+        focusSeq={7}
+      />,
+    );
+    expect(screen.getByTestId("event-7").className).toContain("focus");
+  });
+
+  it("shows the chain and jumps to the event it names", () => {
+    const onFocus = vi.fn();
+    render(
+      <AttributionPanel
+        answer={{
+          file: "src/app.rs",
+          line: 2,
+          chain: [
+            {
+              change_id: "6f6a1d0c-0000-4000-8000-000000000001",
+              file: "src/app.rs",
+              old_range: { start: 1, end: 1 },
+              new_range: { start: 1, end: 4 },
+              event_id: "evt-7",
+              event_seq: 7,
+              intent_version: 3,
+              supersedes: "6f6a1d0c-0000-4000-8000-000000000002",
+            },
+          ],
+        }}
+        changes={[]}
+        onFocus={onFocus}
+        onClear={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("attribution-target")).toHaveTextContent("src/app.rs:2");
+    const row = screen.getByTestId("attribution-chain");
+    // The chain row states the range, the intent version and the predecessor: that is the
+    // whole §32 answer, and `1–4` is a span rather than the insertion marker.
+    expect(row).toHaveTextContent("1–4");
+    expect(row).toHaveTextContent("intent v3");
+    fireEvent.click(screen.getByTestId("jump-to-event"));
+    expect(onFocus).toHaveBeenCalledWith(7);
+  });
+
+  it("says 1012 as an answer, and stays away until there is something to say", () => {
+    const { rerender } = render(
+      <AttributionPanel
+        answer={{ file: "a.rs", line: 999, chain: [], miss: 1012 }}
+        changes={[]}
+        onFocus={vi.fn()}
+        onClear={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("attribution-target")).toHaveTextContent("no change in this session owns that line (1012)");
+    expect(screen.queryByTestId("attribution-chain")).toBeNull();
+    rerender(<AttributionPanel answer={null} changes={[]} onFocus={vi.fn()} onClear={vi.fn()} />);
+    expect(screen.queryByRole("heading", { name: /attribution/i })).toBeNull();
+    // Landed changes with no lookup yet: the panel exists, and says what to do next.
+    rerender(
+      <AttributionPanel
+        answer={null}
+        changes={[
+          {
+            changeId: "c1",
+            file: "a.rs",
+            oldRange: { start: 1, end: 0 },
+            newRange: { start: 1, end: 2 },
+            seq: 3,
+          },
+        ]}
+        onFocus={vi.fn()}
+        onClear={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("attribution-pending")).toHaveTextContent("1 change landed");
   });
 });

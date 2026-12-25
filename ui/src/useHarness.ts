@@ -16,6 +16,7 @@ import {
   openApprovals,
   reducer,
   type AppState,
+  type AttributionAnswer,
 } from "./state";
 
 export interface HarnessApi {
@@ -30,6 +31,10 @@ export interface HarnessApi {
   respondApproval: (approvalId: string, verdict: "allow" | "deny") => Promise<void>;
   releaseCheckpoint: (checkpointId: string, next: ReleaseNext, text?: string) => Promise<void>;
   clearCheckpoint: (checkpointId: string) => Promise<void>;
+  /** §32: ask which change owns `file:line`, and jump the trace to it. */
+  askWhoChanged: (file: string, line: number) => Promise<void>;
+  focusEvent: (seq: number | null) => void;
+  clearAttribution: () => void;
 }
 
 /**
@@ -203,6 +208,40 @@ export function useHarness(): HarnessApi {
     dispatch({ type: "approval/resolve", approvalId, verdict });
   }, []);
 
+  /**
+   * §32 / §19: "who changed this line". 1012 is an answer, not a failure — it says the
+   * line is not ours — so it goes to the panel like a hit goes to the gate, while any
+   * other code (1003, 1001, -32601) is a real error and stays one.
+   */
+  const askWhoChanged = useCallback(async (file: string, line: number) => {
+    const client = clientRef.current;
+    const id = activeRef.current;
+    if (!client || !id) return;
+    try {
+      const got = await client.attributionLookup(id, file, line);
+      const answer: AttributionAnswer = { file, line, chain: got.chain ?? [] };
+      dispatch({ type: "attribution/answer", answer });
+      // The jump is the point of the whole call: the reply's `event_seq` addresses the
+      // trace row, so the user lands on the run that wrote the line (§19).
+      const seq = got.chain[0]?.event_seq;
+      dispatch({ type: "attribution/focus", seq: typeof seq === "number" ? seq : null });
+    } catch (e) {
+      if (rpcCodeOf(e) === Codes.AttributionMiss) {
+        dispatch({ type: "attribution/answer", answer: { file, line, chain: [], miss: 1012 } });
+        return;
+      }
+      dispatch({ type: "error", message: `attribution lookup failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  const focusEvent = useCallback((seq: number | null) => {
+    dispatch({ type: "attribution/focus", seq });
+  }, []);
+
+  const clearAttribution = useCallback(() => {
+    dispatch({ type: "attribution/clear" });
+  }, []);
+
   const disconnect = useCallback(() => {
     clientRef.current?.close();
     clientRef.current = null;
@@ -225,6 +264,9 @@ export function useHarness(): HarnessApi {
       respondApproval,
       releaseCheckpoint,
       clearCheckpoint,
+      askWhoChanged,
+      focusEvent,
+      clearAttribution,
     }),
     [
       state,
@@ -238,6 +280,9 @@ export function useHarness(): HarnessApi {
       respondApproval,
       releaseCheckpoint,
       clearCheckpoint,
+      askWhoChanged,
+      focusEvent,
+      clearAttribution,
     ],
   );
 }

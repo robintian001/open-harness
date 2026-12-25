@@ -60,6 +60,35 @@ impl MockAdapter {
         Self::new(vec![turn1, turn2])
     }
 
+    /// Convenience for the §32 attribution path: the first turn writes a file
+    /// through `fs.write` (so the pipeline's `post_process` stage has a diff to
+    /// report), the second answers. Only useful with the write tool enabled and a
+    /// workspace the sandbox permits.
+    pub fn fs_write_scenario(path: impl Into<String>, content: impl Into<String>) -> Self {
+        let path = path.into();
+        let content = content.into();
+        let tc = ToolCallId::new();
+        let args = serde_json::json!({ "path": path, "content": content });
+        let turn1 = vec![
+            ChatChunk::TextDelta("我来写入文件。".into()),
+            ChatChunk::ToolCallStart {
+                tool_call_id: tc,
+                name: "fs.write".into(),
+            },
+            ChatChunk::ToolCallArgsDelta {
+                tool_call_id: tc,
+                delta: args.to_string(),
+            },
+            ChatChunk::ToolCallEnd { tool_call_id: tc },
+            ChatChunk::Done,
+        ];
+        let turn2 = vec![
+            ChatChunk::TextDelta(format!("已写入 {path}。")),
+            ChatChunk::Done,
+        ];
+        Self::new(vec![turn1, turn2])
+    }
+
     /// Convenience for the §7-2 acceptance path: list the workspace, count the
     /// lines of one file through the sandboxed shell, then answer. Only useful
     /// when `bash` is enabled, since the second turn would otherwise be denied

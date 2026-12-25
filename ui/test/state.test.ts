@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   activeEvents,
+  attributionFocus,
+  changeFromEvent,
   checkpointFromEvent,
   initialState,
   MAX_EVENTS,
   normalizeCheckpointId,
   normalizeSessionId,
   openApprovals,
+  recentChanges,
   reducer,
   toWsUrl,
   waitingCheckpoint,
@@ -205,5 +208,90 @@ describe("checkpoint slice (§22.1, M6 PR-A)", () => {
     }
     expect(s.checkpoint.history.length).toBeLessThanOrEqual(50);
     expect(normalizeCheckpointId(`ckpt_${CP}`)).toBe(CP);
+  });
+});
+
+describe("attribution (§32, M6 PR-D)", () => {
+  const CHG = "6f6a1d0c-0000-4000-8000-000000000001";
+
+  function changeEvent(over: Record<string, unknown> = {}) {
+    return ev({
+      kind: "file/change@1",
+      seq: 7,
+      event_id: "evt-7",
+      data: {
+        change_id: CHG,
+        file: "src/app.rs",
+        old_range: { start: 1, end: 0 },
+        new_range: { start: 1, end: 4 },
+        ...over,
+      },
+    });
+  }
+
+  it("reads a file/change@1 payload off data, and off the envelope as a fallback", () => {
+    const fromData = changeFromEvent(changeEvent());
+    expect(fromData).toMatchObject({
+      changeId: CHG,
+      file: "src/app.rs",
+      seq: 7,
+      eventId: "evt-7",
+      newRange: { start: 1, end: 4 },
+    });
+    // An empty old range is a value, not a missing field: a creation had nothing there.
+    expect(fromData!.oldRange).toEqual({ start: 1, end: 0 });
+
+    const flat = ev({ kind: "file/change@1", seq: 3, change_id: CHG, file: "a.txt" });
+    expect(changeFromEvent(flat)).toMatchObject({ changeId: CHG, file: "a.txt", seq: 3 });
+    expect(changeFromEvent(ev({ kind: "tool/result@1" }))).toBeNull();
+    // A change row with no id cannot be joined back to the index, so it is not a record.
+    expect(changeFromEvent(ev({ kind: "file/change@1", file: "a.txt" }))).toBeNull();
+  });
+
+  it("accumulates landed changes from the stream and lists them newest first", () => {
+    let s = reducer(initialState, { type: "event/append", event: changeEvent() });
+    s = reducer(s, { type: "event/append", event: changeEvent({ change_id: "second" }) });
+    s = reducer(s, { type: "event/append", event: ev({ kind: "turn/end@1" }) });
+    expect(s.attribution.changes.map((c) => c.changeId)).toEqual([CHG, "second"]);
+    expect(recentChanges(s).map((c) => c.changeId)).toEqual(["second", CHG]);
+    // A non-change event leaves the slice alone rather than clearing it.
+    expect(attributionFocus(s)).toBeNull();
+  });
+
+  it("caps the change list like the other timelines", () => {
+    let s: AppState = initialState;
+    for (let i = 0; i < 220; i += 1) {
+      s = reducer(s, { type: "event/append", event: changeEvent({ change_id: `c${i}` }) });
+    }
+    expect(s.attribution.changes.length).toBeLessThanOrEqual(200);
+    expect(recentChanges(s)[0]!.changeId).toBe("c219");
+  });
+
+  it("keeps an answer, a jump and a dismissal as separate states", () => {
+    let s = reducer(initialState, { type: "error", message: "boom" });
+    s = reducer(s, { type: "event/append", event: changeEvent() });
+    s = reducer(s, {
+      type: "attribution/answer",
+      answer: { file: "a.rs", line: 12, chain: [{ change_id: CHG, file: "a.rs", old_range: { start: 1, end: 1 }, new_range: { start: 1, end: 2 }, event_id: "e", event_seq: 7 }] },
+    });
+    // An answer is an answer: it is not a failure to keep showing.
+    expect(s.error).toBeUndefined();
+    expect(s.attribution.answer?.chain).toHaveLength(1);
+    s = reducer(s, { type: "attribution/focus", seq: 7 });
+    expect(attributionFocus(s)).toBe(7);
+    s = reducer(s, { type: "attribution/clear" });
+    expect(s.attribution.answer).toBeNull();
+    expect(attributionFocus(s)).toBeNull();
+    // The changes that landed are history; dismissing the answer does not erase them.
+    expect(s.attribution.changes.map((c) => c.changeId)).toEqual([CHG]);
+  });
+
+  it("records a 1012 as an answer with no chain", () => {
+    const s = reducer(initialState, {
+      type: "attribution/answer",
+      answer: { file: "a.rs", line: 999, chain: [], miss: 1012 },
+    });
+    expect(s.attribution.answer).toMatchObject({ miss: 1012, chain: [] });
+    expect(s.error).toBeUndefined();
   });
 });

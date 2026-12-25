@@ -31,6 +31,10 @@ pub struct SessionManager {
     /// `[auth].scope_tree`: whether an ancestor scope may reach its descendants
     /// (§27). Off keeps the M3/M5 exact-match rule.
     scope_tree: bool,
+    /// §32 / §29 `[attribution]`: the budgets handed to every session opened here, so
+    /// the lookup budget and the per-file cap are an operator decision rather than a
+    /// compiled-in constant.
+    attribution: crate::config::AttributionConfig,
     open: tokio::sync::Mutex<HashMap<SessionId, Arc<Session>>>,
 }
 
@@ -42,6 +46,7 @@ impl SessionManager {
             bus: Arc::new(EventBus::with_default_capacity()),
             default_scope: ScopeId::default_local(),
             scope_tree: false,
+            attribution: crate::config::AttributionConfig::default(),
             open: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -55,6 +60,7 @@ impl SessionManager {
             bus,
             default_scope: ScopeId::default_local(),
             scope_tree: false,
+            attribution: crate::config::AttributionConfig::default(),
             open: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -87,6 +93,19 @@ impl SessionManager {
         self.default_scope = default_scope;
         self.scope_tree = scope_tree;
         self
+    }
+
+    /// §32: give sessions opened here these attribution budgets. Like
+    /// [`SessionManager::with_compaction_resolver`], it applies to sessions opened
+    /// afterwards, which for a server means all of them.
+    pub fn with_attribution(mut self, cfg: crate::config::AttributionConfig) -> Self {
+        self.attribution = cfg;
+        self
+    }
+
+    /// The attribution budgets this manager hands out (§32).
+    pub fn attribution(&self) -> &crate::config::AttributionConfig {
+        &self.attribution
     }
 
     /// Tenant used when a caller does not name one.
@@ -131,19 +150,37 @@ impl SessionManager {
             return Ok(existing);
         }
 
-        let scope = match self.store.meta(id).await? {
+        let existing = self.store.meta(id).await?;
+        let scope = match &existing {
             Some(meta) => {
                 self.reachable(conn, &meta.scope)?;
-                meta.scope
+                meta.scope.clone()
             }
             // Unknown id: it belongs to the tenant that asked for it.
             None => conn.clone(),
         };
+        let reopening = existing.is_some();
 
         let mut session =
             Session::open_with_bus(self.store.clone(), id, scope, self.bus.clone()).await?;
         if let Some(resolver) = self.compaction.clone() {
             session = session.with_compaction_resolver(resolver);
+        }
+        // §32: the budgets are applied before anything is recorded, so the per-file cap
+        // the operator asked for is the cap the first block already sits under.
+        session = session.with_attribution_config(self.attribution.clone());
+        // §15.2 step 3: a session this process is reopening rather than creating gets
+        // its attribution index back from the checkpoint watermark, so `attribution/lookup`
+        // is answered from the live projection instead of re-reading the table per query.
+        // Failing here is logged and ignored: the read path still falls back to the
+        // persisted rows, so attribution can never make a session unopenable.
+        if reopening && self.attribution.enabled {
+            if let Err(e) = session.rebuild_attribution().await {
+                tracing::warn!(
+                    session = %id,
+                    "attribution rebuild at open failed (§15.2 step 3): {e}"
+                );
+            }
         }
         let session = Arc::new(session);
         self.open.lock().await.insert(id, session.clone());
@@ -431,5 +468,58 @@ mod tests {
             ["org", "org/team-a", "org/team-b"]
         );
         assert_eq!(treed.list().await.unwrap().len(), 4);
+    }
+
+    /// §15.2 step 3, wired: a session reopened by a manager that never saw its turns
+    /// comes back with a warm attribution index, so `attribution/lookup` is answered
+    /// from the live projection rather than only by the cold-table fallback.
+    #[tokio::test]
+    async fn reopening_a_session_restores_its_attribution_index() {
+        use crate::attribution::{ChangeHunk, LineRange};
+        use crate::event::EventPayload;
+        use std::path::Path;
+
+        let store = Arc::new(InMemoryPersistence::new());
+        let id = SessionId::new();
+        let session = SessionManager::new(store.clone())
+            .open_in(id, &ScopeId::default_local())
+            .await
+            .unwrap();
+        let mut payloads = session.plan_changes(&[ChangeHunk {
+            file: std::path::PathBuf::from("src/reopened.rs"),
+            old_range: LineRange::new(1, 1),
+            new_range: LineRange::new(1, 2),
+        }]);
+        assert_eq!(
+            payloads.len(),
+            1,
+            "an enabled recorder must plan one payload"
+        );
+        let ev = session
+            .append(EventPayload::FileChange(payloads.pop().unwrap()))
+            .await
+            .unwrap();
+        session.record_file_change(&ev).await.unwrap();
+        assert_eq!(session.changes().len(), 1);
+        drop(session);
+
+        // A second manager over the same backend: this process never ran the tool.
+        let reopened = SessionManager::new(store)
+            .open_in(id, &ScopeId::default_local())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.changes().len(),
+            1,
+            "open did not rebuild the index from the watermark (§15.2 step 3)"
+        );
+        assert_eq!(
+            reopened
+                .attribution_lookup(Path::new("src/reopened.rs"), 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

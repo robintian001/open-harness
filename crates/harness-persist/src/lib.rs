@@ -13,12 +13,15 @@
 //!   * `jsonl` — export / import with torn-tail repair
 //!   * `audit` — §18 append-only, hash-chained audit channel
 
+/// §32 change-block table: the durable projection of `file/change@1`.
+pub mod attribution;
 pub mod audit;
 pub mod jsonl;
 pub mod memory;
 pub mod schema;
 pub mod sqlite;
 
+pub use attribution::SqliteAttributionStore;
 pub use audit::{AuditChainStatus, AuditLog, AuditRecord, GENESIS_HASH};
 pub use harness_core::audit::{kinds, AuditEntry, AuditSink, MemoryAuditSink, NullAuditSink};
 pub use harness_core::persist::now_ms;
@@ -484,6 +487,7 @@ mod tests {
                 truncated: false,
                 duration_ms: 1,
                 error: None,
+                changes: Vec::new(),
             }
         }
     }

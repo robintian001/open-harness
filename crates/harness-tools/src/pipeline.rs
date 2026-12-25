@@ -1,4 +1,4 @@
-//! Tool execution pipeline (§23, all seven stages).
+//! Tool execution pipeline (§23, all eight stages).
 //!
 //!   dispatch → validate → capability → [approval] → sandbox_prepare →
 //!   execute → post_process → record
@@ -9,6 +9,12 @@
 //! produced, because a half-read file or a partial build log is still
 //! information the model should see.
 //!
+//! `post_process` also owns the §32 attribution diff: the workspace states on both
+//! sides of `execute` are compared there and handed up as [`ChangeHunk`]s, because
+//! that is the last moment both versions of a file exist together. The pipeline
+//! never writes an event — the loop appends `file/change@1` under the
+//! `tool/result@1` these hunks travelled with.
+//!
 //! The pipeline is per call and cheap to unit test; the loop engine awaits it
 //! once per `tool/call@1` and appends the record as `tool/result@1`.
 
@@ -17,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harness_core::attribution::ChangeHunk;
 use harness_core::config::{RetryConfig, SandboxConfig, ToolConfig};
 use harness_core::event::payload::{
     ApprovalActor, ApprovalDecisionPayload, ApprovalRequestPayload, ApprovalVerdict, EventPayload,
@@ -87,6 +94,10 @@ pub struct ToolRecord {
     pub attempts: u32,
     /// Stage the call stopped at, `Record` when it went all the way through.
     pub stage: PipelineStage,
+    /// §32: the line ranges this call rewrote, computed in `post_process`. Empty when
+    /// attribution is off, when the tool declares no targets and writes nothing, or
+    /// when the touched content was outside the diff limits.
+    pub changes: Vec<ChangeHunk>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +196,12 @@ pub struct Pipeline {
     /// Live bus the approval stage publishes `approval/request` /
     /// `approval/decision` events onto so a frontend can react (§5.1, §24).
     pub event_bus: Option<Arc<EventBus>>,
+    /// §32: whether `post_process` diffs the call's targets. Off by default so a
+    /// pipeline that nobody configured for attribution never pays for a second read of
+    /// the workspace; `[attribution].enabled` turns it on.
+    pub attribution: bool,
+    /// §32: how much of the workspace a snapshot may read.
+    pub diff_limits: crate::diff::DiffLimits,
 }
 
 impl Pipeline {
@@ -224,6 +241,18 @@ impl Pipeline {
     /// Route approval events onto a shared [`EventBus`] (§5.1).
     pub fn with_event_bus(mut self, bus: Arc<EventBus>) -> Self {
         self.event_bus = Some(bus);
+        self
+    }
+
+    /// Turn the §32 `post_process` diff on or off (§29 `[attribution].enabled`).
+    pub fn with_attribution(mut self, enabled: bool) -> Self {
+        self.attribution = enabled;
+        self
+    }
+
+    /// Bound the workspace the attribution diff is allowed to read (§32 cost note).
+    pub fn with_diff_limits(mut self, limits: crate::diff::DiffLimits) -> Self {
+        self.diff_limits = limits;
         self
     }
 
@@ -422,6 +451,17 @@ pub async fn run(
         event_bus: pipeline.event_bus.as_deref(),
     };
 
+    // §32: take the before-state before `execute`, not in `post_process`, so that a
+    // retried call is one change rather than several and a tool that wrote the file
+    // twice still reports the span the call is responsible for.
+    let watch = crate::diff::Watch::plan(
+        tool.as_ref(),
+        &ctx,
+        &arguments,
+        &pipeline.diff_limits,
+        pipeline.attribution,
+    );
+
     // 6. execute, with the §7-2 retry policy applied to transient tool failures.
     let started = Instant::now();
     let mut attempts: u32 = 0;
@@ -444,6 +484,9 @@ pub async fn run(
 
     // 7. post_process + 8. record.
     let cap = pipeline.sandbox_cfg.max_output_bytes.max(1);
+    // A call that failed halfway still moved lines, and §32 attributes what actually
+    // changed rather than what the tool meant to do, so the diff is taken on both paths.
+    let changes = watch.finish(&pipeline.diff_limits);
     match result {
         Ok(output) => {
             let output = prune(output, cap);
@@ -455,6 +498,7 @@ pub async fn run(
                 error: None,
                 attempts,
                 stage: PipelineStage::Record,
+                changes,
             })
         }
         Err(e) => {
@@ -469,6 +513,7 @@ pub async fn run(
                 error: Some(detail),
                 attempts,
                 stage: PipelineStage::Execute,
+                changes,
             })
         }
     }
@@ -752,6 +797,78 @@ mod tests {
             ),
             "post_process must flag the cut"
         );
+    }
+
+    /// §32 / §23 stage 6: the diff belongs to `post_process`, and what comes out is a
+    /// line range in the file the call wrote — not the whole file, not a guess.
+    #[tokio::test]
+    async fn post_process_hands_up_the_lines_a_write_moved() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "one\ntwo\n").unwrap();
+        let r = registry_with(vec![Arc::new(FsWriteTool::new())]);
+        let p = Pipeline::new(dir.path()).with_attribution(true);
+        let rec = run(
+            &r,
+            &p,
+            &ToolName::new("fs.write"),
+            json!({"path": "notes.txt", "content": "one\nTWO\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.status, ToolStatus::Ok, "{:?}", rec.error);
+        assert_eq!(rec.changes.len(), 1, "{:?}", rec.changes);
+        assert_eq!(rec.changes[0].file, PathBuf::from("notes.txt"));
+        assert_eq!(
+            rec.changes[0].new_range,
+            harness_core::attribution::LineRange::new(2, 2)
+        );
+    }
+
+    /// A shell cannot declare its targets, so the tree snapshot is what makes its writes
+    /// attributable (§32 names `fs.write` and `bash` as the two producers).
+    #[tokio::test]
+    async fn a_shell_that_writes_inside_the_workspace_is_attributed() {
+        let dir = tempdir().unwrap();
+        let r = registry_with(vec![Arc::new(crate::builtin::BashTool::new())]);
+        let sandbox = Arc::new(harness_sandbox::LocalSandbox::new(dir.path()));
+        let p = Pipeline::new(dir.path())
+            .with_capabilities(&[ToolConfig::new("bash", true)])
+            .with_sandbox(sandbox)
+            .with_attribution(true);
+        let rec = run(
+            &r,
+            &p,
+            &ToolName::new("bash"),
+            json!({"command": "printf 'a\\nb\\n' > made.txt"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.status, ToolStatus::Ok, "{:?}", rec.error);
+        assert!(
+            rec.changes
+                .iter()
+                .any(|c| c.file.as_path() == Path::new("made.txt")),
+            "the shell's write must be attributed: {:?}",
+            rec.changes
+        );
+    }
+
+    /// With attribution off the stage reads nothing, so the default pipeline pays no
+    /// second look at the workspace (§29).
+    #[tokio::test]
+    async fn a_pipeline_without_attribution_claims_no_changes() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "one\n").unwrap();
+        let r = registry_with(vec![Arc::new(FsWriteTool::new())]);
+        let rec = run(
+            &r,
+            &r_p(&dir),
+            &ToolName::new("fs.write"),
+            json!({"path": "notes.txt", "content": "two\n"}),
+        )
+        .await
+        .unwrap();
+        assert!(rec.changes.is_empty(), "{:?}", rec.changes);
     }
 
     #[tokio::test]

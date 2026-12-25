@@ -2,6 +2,7 @@
 //!
 //! See `docs/harness-rust-architecture.md` §3, §5.4, §15, §17, §22.
 
+pub mod attribution;
 pub mod audit;
 pub mod chat;
 pub mod checkpoint;
@@ -18,6 +19,10 @@ pub mod observability;
 pub mod persist;
 pub mod session;
 
+pub use attribution::{
+    AttributionCheckpoint, AttributionError, AttributionIndex, AttributionRecorder,
+    AttributionStore, ChangeBlock, ChangeFile, ChangeHunk, InMemoryAttributionStore, LineRange,
+};
 pub use audit::{AuditEntry, AuditSink, MemoryAuditSink, NullAuditSink};
 pub use chat::{ChatMessage, Role};
 pub use checkpoint::{
@@ -25,8 +30,8 @@ pub use checkpoint::{
     ReleaseDirective,
 };
 pub use config::{
-    ApprovalPolicy, CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig, LlmProviderKind,
-    SecurityConfig, SessionConfig, ToolConfig,
+    ApprovalPolicy, AttributionConfig, CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig,
+    LlmProviderKind, SecurityConfig, SessionConfig, ToolConfig,
 };
 pub use context::{
     estimate_history_tokens, Budget, CharRatioEstimator, Compaction, CompactionPlan,
@@ -39,9 +44,9 @@ pub use event::{
 pub use event_bus::{EventBus, ScopeSubscriber};
 pub use hooks::{Hook, HookContext, HookOutcome, HookPoint, HookRegistry};
 pub use ids::{
-    ActorId, AgentId, ApprovalId, AuditId, BranchId, CheckpointId, CompactionId, ContentRef,
-    EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ScopeId, SeedRef,
-    SessionId, StepId, TaskId, ToolCallId, TurnId, WorkflowId,
+    ActorId, AgentId, ApprovalId, AuditId, BranchId, ChangeId, CheckpointId, CompactionId,
+    ContentRef, EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ScopeId,
+    SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId, WorkflowId,
 };
 pub use observability::{NoUsageSink, UsageSink};
 pub use persist::{

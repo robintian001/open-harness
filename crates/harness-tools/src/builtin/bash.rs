@@ -178,6 +178,15 @@ impl Tool for BashTool {
         // is in the text so the model can react to it (§23).
         Ok(ToolOutput::text(text, out.truncated))
     }
+
+    /// §32: a shell can rewrite anything under the workspace, so it cannot declare its
+    /// targets and the pipeline compares a bounded tree snapshot around the call
+    /// instead. A command whose writes land outside the mounted workspace — a sandbox
+    /// with its own filesystem, or a path under `$HOME` — yields no hunks, which is the
+    /// honest answer rather than a guess.
+    fn writes_anywhere(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(all(test, unix))]

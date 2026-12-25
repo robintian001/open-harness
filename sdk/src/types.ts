@@ -4,8 +4,8 @@
  * These mirror the Rust server exactly: the request/response envelope from
  * `harness-server/src/rpc.rs`, the method table from `handlers/mod.rs`, the two
  * notification streams (`session/event`, `session/delta`) and the §17 event
- * `kind` vocabulary (the 22 payload kinds, unchanged since M1 — new kinds are
- * additive only, so this union grows but never breaks).
+ * `kind` vocabulary (25 kinds as of M6 PR-D — new kinds are additive only, so this
+ * union grows but never breaks).
  */
 
 /** Standard JSON-RPC 2.0 error codes plus the harness domain codes (§24.1/§24.2). */
@@ -123,6 +123,9 @@ export const EVENT_KINDS = [
   "system/message@1",
   "session/end-seed@1",
   "goal/state@1",
+  // §32 (M6 PR-D): one attributed change to one file, emitted by the pipeline's
+  // `post_process` stage (§23 stage 6) whenever a tool touched the workspace.
+  "file/change@1",
 ] as const;
 
 /** The `kind` discriminator carried by every persisted session event (§17). */
@@ -179,6 +182,73 @@ export interface ToolCallResult {
 export interface DeltaEvent {
   session_id: string;
   delta: string;
+}
+
+/**
+ * A 1-based inclusive span of lines in one view of a file (§32).
+ *
+ * `end === start - 1` is the *empty* range: a pure insertion's `old_range`, or a pure
+ * deletion's `new_range`. It is a value, not an absence, which is why the helpers below
+ * exist instead of an `Option`/`null` the consumer has to guess at.
+ */
+export interface LineRange {
+  start: number;
+  end: number;
+}
+
+/** The `file/change@1` body (`FileChangePayload`, §17.3/§32). */
+export interface FileChangeData {
+  change_id: string;
+  file: string;
+  old_range: LineRange;
+  new_range: LineRange;
+  task_id?: string;
+  /** `IntentVersion` on the wire: the ordinal, not `v7`. */
+  intent_version?: number;
+  supersedes?: string;
+}
+
+/**
+ * One entry of an attribution chain: the block, plus the `event_seq` its event landed at
+ * so a consumer can jump straight into the timeline (§19 attribution-jump contract).
+ * Ids are byte-identical to the ones in `file/change@1` — no `chg_` prefix on the wire.
+ */
+export interface AttributionChange {
+  change_id: string;
+  file: string;
+  old_range: LineRange;
+  new_range: LineRange;
+  event_id: string;
+  event_seq?: number | null;
+  task_id?: string | null;
+  intent_version?: number | null;
+  supersedes?: string | null;
+}
+
+/** `attribution/lookup(session_id, file, line)` response (§24.1). */
+export interface AttributionLookupResult {
+  session_id: string;
+  file: string;
+  line: number;
+  /** Newest first; each entry may point at the change it superseded. */
+  chain: AttributionChange[];
+}
+
+/** `attribution/history(session_id, task_id|event_id[, limit])` response. */
+export interface AttributionHistoryResult {
+  session_id: string;
+  count: number;
+  changes: AttributionChange[];
+}
+
+/** §32: is this the empty marker (nothing was / is at these lines)? */
+export function rangeIsEmpty(range: LineRange): boolean {
+  return range.end < range.start;
+}
+
+/** §32: does the range own `line`? An empty range never owns any line. */
+export function rangeCovers(range: LineRange, line: number): boolean {
+  return !rangeIsEmpty(range) && line >= range.start && line <= range.end;
 }
 
 export interface RpcError {

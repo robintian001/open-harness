@@ -118,6 +118,16 @@ pub enum CoreError {
     /// attribution, §34 replay). Mapped to invalid-params, not a new code.
     #[error("event not found: {0}")]
     EventNotFound(String),
+    /// No change block covers that `(file, line)` (§32 attribution). Maps to
+    /// `ATTRIBUTION_MISS` (1012, §24.2) — a real answer to "who changed this
+    /// line", not a failure to answer it, which is why it has its own code.
+    #[error("attribution miss: {0}")]
+    AttributionMiss(String),
+    /// The attribution index rejected a block: an inverted range, or a
+    /// `supersedes` link to a change this session never recorded (§32). Not an
+    /// RPC code of its own; the server reports it as a bad request.
+    #[error("attribution error: {0}")]
+    Attribution(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

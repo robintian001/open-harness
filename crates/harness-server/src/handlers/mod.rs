@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod approval;
+pub mod attribution;
 pub mod checkpoint;
 pub mod event;
 pub mod session;
@@ -131,6 +132,10 @@ async fn route(
         "checkpoint/set" => checkpoint::set(state, scope, params).await,
         "checkpoint/clear" => checkpoint::clear(state, scope, params).await,
         "checkpoint/release" => checkpoint::release(state, scope, params).await,
+        // §24.1 attribution group: the inverse table behind "who changed this line"
+        // (§32). Reads, so they are audit-silent unless the tenant check refuses them.
+        "attribution/lookup" => attribution::lookup(state, scope, params).await,
+        "attribution/history" => attribution::history(state, scope, params).await,
         "health/ping" => admin::ping().await,
         "config/get" => admin::config(state).await,
         _ => Err(ErrorObject::new(

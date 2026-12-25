@@ -121,6 +121,10 @@ newtype_uuid_id!(ActorId, "actor");
 // §18 audit row identity. Not part of any event: the audit chain is its own
 // append-only record, referenced by nothing the replay path reads.
 newtype_uuid_id!(AuditId, "aud");
+// §32 attribution: one changed block (a diff hunk or a whole write). Minted by
+// the `post_process` stage and carried by `file/change@1`, so a `(file, line)`
+// lookup can name the change even after later edits moved the lines around.
+newtype_uuid_id!(ChangeId, "chg");
 
 newtype_str_id!(ModelId);
 newtype_str_id!(BranchId);

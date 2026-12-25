@@ -107,6 +107,9 @@ impl ToolInvoker for RegistryInvoker {
                 ),
                 duration_ms: rec.duration_ms,
                 error: rec.error,
+                // §32: the hunks the `post_process` stage measured ride up to the loop,
+                // which is the only place with a session to append them to.
+                changes: rec.changes,
             },
             Err(e) => {
                 // A refusal never reached the tool, so the stage is part of the
@@ -118,6 +121,8 @@ impl ToolInvoker for RegistryInvoker {
                     truncated: false,
                     duration_ms: 0,
                     error: Some(e.to_string()),
+                    // A refusal never reached the tool, so nothing was written.
+                    changes: Vec::new(),
                 }
             }
         }

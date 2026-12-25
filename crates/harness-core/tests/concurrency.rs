@@ -109,6 +109,7 @@ impl ToolInvoker for NoTools {
             truncated: false,
             duration_ms: 0,
             error: Some("unreachable".into()),
+            changes: Vec::new(),
         }
     }
 }
@@ -156,6 +157,7 @@ impl ToolInvoker for SlowTools {
             truncated: false,
             duration_ms: ms as u32,
             error: None,
+            changes: Vec::new(),
         }
     }
 }

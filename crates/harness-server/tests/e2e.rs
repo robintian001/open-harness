@@ -1978,3 +1978,338 @@ async fn the_audit_chain_records_actions_and_cross_tenant_refusals() {
     let all = audit.verify_all().await.unwrap();
     assert!(all.iter().all(|s| s.ok), "{all:?}");
 }
+
+// --- PR-D (§32): the attribution jump contract ------------------------------
+
+/// §19 "归因跳转契约测试" + "索引重建测试", over the wire.
+///
+/// The contract is the whole chain a consumer needs: a `(file, line)` answers with the
+/// change that owns it, that change names the event that recorded it, the event's `seq`
+/// is resolvable so a UI can jump to it, and the same change is reachable backwards from
+/// the event. A line nobody owns answers 1012 rather than an empty list, because an
+/// empty list is also what a disabled index would say.
+#[tokio::test]
+async fn attribution_jump_contract() {
+    let ws = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let cfg = HarnessConfig {
+        workspace: ws.path().to_path_buf(),
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    };
+    // A durable store, because the rebuild half of the contract is about what survives
+    // the process that wrote the change (§15.2 step 3).
+    let store = Arc::new(
+        SqlitePersistence::open(db.path().join("sessions.db"))
+            .await
+            .unwrap(),
+    );
+    let state = ServerBuilder::new(cfg)
+        .store(store.clone())
+        .adapter(Arc::new(MockAdapter::fs_write_scenario(
+            "notes.txt",
+            "one\ntwo\nthree\n",
+        )))
+        .token(Some("attr".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "attr").await;
+    let mut pending: Vec<Json> = Vec::new();
+
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "写三行笔记"}),
+        &mut pending,
+    )
+    .await;
+    let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+
+    // Step 1 of the chain: the write landed a `file/change@1` on the stream (§17.3).
+    let change = pending
+        .iter()
+        .find(|f| f["params"]["kind"] == "file/change@1")
+        .cloned()
+        .expect("an fs.write turn records file/change@1 (§32)");
+    let change_id = change["params"]["data"]["change_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let event_id = change["params"]["event_id"].as_str().unwrap().to_string();
+    let event_seq = change["params"]["seq"].as_u64().unwrap();
+    assert_eq!(change["params"]["data"]["file"], "notes.txt");
+
+    // Step 2: the line answers with that change, and names the event it came from.
+    let jump = c
+        .request(
+            "attribution/lookup",
+            json!({"session_id": &sid, "file": "notes.txt", "line": 2}),
+            &mut pending,
+        )
+        .await;
+    assert!(
+        jump["result"].is_object(),
+        "a line the run wrote must answer: {jump}"
+    );
+    let chain = jump["result"]["chain"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(chain.len(), 1, "{jump}");
+    assert_eq!(chain[0]["change_id"], change_id);
+    assert_eq!(chain[0]["event_id"], event_id);
+    // The `seq` is what makes the reply jumpable: the timeline is addressed by seq, so
+    // a consumer needs no second round trip to open the event (§19).
+    assert_eq!(
+        chain[0]["event_seq"].as_u64(),
+        Some(event_seq),
+        "the change's event resolves to the seq it landed at: {jump}"
+    );
+    // A freshly created file owns lines 1..=3 and had nothing before, so the old span is
+    // the empty marker (§32): `start == end + 1`.
+    let old_start = chain[0]["old_range"]["start"].as_u64().unwrap_or(u64::MAX);
+    let old_end = chain[0]["old_range"]["end"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        old_end < old_start,
+        "a creation has an empty old range: {}",
+        chain[0]["old_range"]
+    );
+    assert_eq!(chain[0]["new_range"]["start"].as_u64(), Some(1));
+    assert_eq!(chain[0]["new_range"]["end"].as_u64(), Some(3));
+
+    // Step 3: backwards from the event, the same change is listed (§24.1 history).
+    let back = c
+        .request(
+            "attribution/history",
+            json!({"session_id": &sid, "event_id": &event_id}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(back["result"]["count"].as_u64(), Some(1), "{back}");
+    assert_eq!(back["result"]["changes"][0]["change_id"], change_id);
+
+    // And the session's whole history is the durable list, not just this one change.
+    let all = c
+        .request(
+            "attribution/history",
+            json!({"session_id": &sid, "limit": 20}),
+            &mut pending,
+        )
+        .await;
+    assert!(all["result"]["count"].as_u64().unwrap_or(0) >= 1, "{all}");
+
+    // Step 4: a line nobody touched is 1012, and a foreign session is still 1003/1002.
+    let miss = c
+        .request(
+            "attribution/lookup",
+            json!({"session_id": &sid, "file": "notes.txt", "line": 99}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        miss["error"]["code"].as_i64(),
+        Some(codes::ATTRIBUTION_MISS),
+        "an unowned line answers 1012: {miss}"
+    );
+    let bad = c
+        .request("attribution/lookup", json!({}), &mut pending)
+        .await;
+    assert_eq!(
+        bad["error"]["code"].as_i64(),
+        Some(jsonrpc_codes::INVALID_PARAMS),
+        "{bad}"
+    );
+}
+
+/// §32's rebuild half, over the wire: the rows in `change_blocks` answer a query a live
+/// index cannot — a session reopened by a *different* process (here: a second server on
+/// the same database, which has nothing indexed in memory).
+#[tokio::test]
+async fn attribution_rows_answer_a_cold_reader() {
+    let ws = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("sessions.db");
+    let cfg = || HarnessConfig {
+        workspace: ws.path().to_path_buf(),
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    };
+    let store = Arc::new(SqlitePersistence::open(&path).await.unwrap());
+    let first = ServerBuilder::new(cfg())
+        .store(store.clone())
+        .adapter(Arc::new(MockAdapter::fs_write_scenario(
+            "cold.txt",
+            "alpha\nbeta\n",
+        )))
+        .token(Some("cold1".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(first).await;
+    let mut c = authed_client(addr, "cold1").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "写两行"}),
+        &mut pending,
+    )
+    .await;
+    let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+    drop(c);
+
+    // A second server over the same file: no live index, only the table.
+    let store2 = Arc::new(SqlitePersistence::open(&path).await.unwrap());
+    let second = ServerBuilder::new(cfg())
+        .store(store2)
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("cold2".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr2 = spawn_server(second).await;
+    let mut c2 = authed_client(addr2, "cold2").await;
+    let mut pending2 = Vec::new();
+    let jump = c2
+        .request(
+            "attribution/lookup",
+            json!({"session_id": &sid, "file": "cold.txt", "line": 1}),
+            &mut pending2,
+        )
+        .await;
+    assert!(
+        jump["result"]["chain"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "the durable rows must answer a cold reader: {jump}"
+    );
+}
+
+/// §24.1: the attribution group is routed — the table has grown from the 15 methods PR-A
+/// left to 17 — and it is tenant-gated like every other read (§27). Attribution states
+/// which team touched which line, so a foreign tenant reading it is exactly the leak §16
+/// exists to stop.
+#[tokio::test]
+async fn attribution_group_is_routed_and_refuses_foreign_tenants() {
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = HarnessConfig {
+        workspace: ws.path().to_path_buf(),
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    };
+    let state = ServerBuilder::new(cfg)
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::fs_write_scenario(
+            "routed.txt",
+            "a\nb\n",
+        )))
+        .token(Some("atr".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "atr").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "写两行"}),
+        &mut pending,
+    )
+    .await;
+    let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+    // The owning tenant does get an answer, so the refusals below are not vacuous.
+    let own = c
+        .request(
+            "attribution/lookup",
+            json!({"session_id": &sid, "file": "routed.txt", "line": 1}),
+            &mut pending,
+        )
+        .await;
+    assert!(
+        own["result"]["chain"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "the owning tenant must get an answer: {own}"
+    );
+
+    // Registered: the honest answer to "no params at all" is invalid params, and -32601
+    // would mean the group was never wired in.
+    for method in ["attribution/lookup", "attribution/history"] {
+        let reply = c.request(method, json!({}), &mut pending).await;
+        assert_ne!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::METHOD_NOT_FOUND),
+            "{method} is registered (§24.1)"
+        );
+        assert_eq!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::INVALID_PARAMS),
+            "{method}: {reply}"
+        );
+    }
+
+    // A second connection whose handshake names a foreign tenant (§16).
+    let mut other = Client::connect(addr).await;
+    let mut op = Vec::new();
+    let handshake = other
+        .request(
+            "auth",
+            json!({"token": "atr", "scope": "org/other"}),
+            &mut op,
+        )
+        .await;
+    assert_eq!(handshake["result"]["auth"], "ok", "{handshake}");
+    let denied = other
+        .request(
+            "attribution/lookup",
+            json!({"session_id": &sid, "file": "routed.txt", "line": 1}),
+            &mut op,
+        )
+        .await;
+    assert_eq!(
+        denied["error"]["code"],
+        codes::SCOPE_DENIED,
+        "one tenant cannot read another's attribution: {denied}"
+    );
+    let denied_history = other
+        .request("attribution/history", json!({"session_id": &sid}), &mut op)
+        .await;
+    assert_eq!(
+        denied_history["error"]["code"],
+        codes::SCOPE_DENIED,
+        "{denied_history}"
+    );
+}

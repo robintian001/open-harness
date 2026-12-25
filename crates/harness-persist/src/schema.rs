@@ -125,6 +125,54 @@ CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit rows are append-only (18)'); END;
 "#;
 
+/// §32 attribution index: the durable projection of every `file/change@1`.
+///
+/// One row per change block, keyed on `change_id` rather than on
+/// `(session_id, file, new_range_start)` as §32 first sketched it: two blocks that
+/// both start at line 10 are the whole point of the `supersedes` chain — a rewrite
+/// of the same region — and a range key would delete the earlier owner out of the
+/// table, leaving a chain the rebuild cannot reproduce from the log. The range stays
+/// indexed instead (`idx_change_file`), which is what `attribution/lookup` filters on.
+///
+/// `scope` is denormalised from the session so a tenant read is a `WHERE` clause and
+/// not a join (§27); `branch` is written so a replay branch's blocks (§34) can never
+/// answer a query about `main`. A deletion is *marked*, not erased: `supersedes`
+/// links of later blocks still name these rows, and a rebuild reads them back.
+const V9_ATTRIBUTION: &str = r#"
+CREATE TABLE IF NOT EXISTS change_blocks(
+  change_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  branch TEXT NOT NULL DEFAULT 'main',
+  scope TEXT NOT NULL,
+  file TEXT NOT NULL,
+  old_start INTEGER NOT NULL,
+  old_end INTEGER NOT NULL,
+  new_start INTEGER NOT NULL,
+  new_end INTEGER NOT NULL,
+  event_id TEXT NOT NULL,
+  task_id TEXT,
+  intent_version INTEGER,
+  supersedes TEXT,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  recorded_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_change_file ON change_blocks(session_id, file, new_start);
+CREATE INDEX IF NOT EXISTS idx_change_event ON change_blocks(session_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_change_task ON change_blocks(session_id, task_id);
+"#;
+
+/// §32 recovery watermark: the last event the index had folded in when it was last
+/// flushed, so a restart replays the tail of the log instead of all of it
+/// (§15.2 step 3). Rebuilding from here must land on the same index a full replay
+/// builds, which is asserted in `tests/attribution.rs`.
+const V10_ATTRIBUTION_CHECKPOINT: &str = r#"
+CREATE TABLE IF NOT EXISTS attribution_checkpoint(
+  session_id TEXT PRIMARY KEY,
+  last_event_id TEXT NOT NULL,
+  rebuilt_at INTEGER NOT NULL
+);
+"#;
+
 /// Every migration, newest last. Adding a statement here is the whole cost of
 /// a schema change; `migrate` applies only what a database has not seen.
 pub const MIGRATIONS: &[&str] = &[
@@ -136,6 +184,8 @@ pub const MIGRATIONS: &[&str] = &[
     V2_EVENTS_ENVELOPE,
     V3_CHECKPOINTS,
     V8_AUDIT,
+    V9_ATTRIBUTION,
+    V10_ATTRIBUTION_CHECKPOINT,
 ];
 
 /// The step that adds `events.event_id`, i.e. the one [`PostMigration`] backfills
@@ -376,6 +426,8 @@ mod tests {
             "replay_snapshots",
             "checkpoints",
             "audit",
+            "change_blocks",
+            "attribution_checkpoint",
             "schema_version",
         ] {
             let exists: i64 = sqlx::query(
@@ -423,6 +475,49 @@ mod tests {
             .try_get::<i64, _>("c")
             .unwrap();
             assert_eq!(exists, 1, "missing trigger {trigger}");
+        }
+    }
+
+    /// §32: the rebuild watermark is what lets a restart replay the tail instead of
+    /// the whole log, so its table has to exist before any recorder writes one.
+    #[tokio::test]
+    async fn migrate_creates_the_attribution_tables() {
+        let p = pool().await;
+        migrate(&p).await.unwrap();
+        for table in ["change_blocks", "attribution_checkpoint"] {
+            let exists: i64 = sqlx::query(
+                "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&p)
+            .await
+            .unwrap()
+            .try_get::<i64, _>("c")
+            .unwrap();
+            assert_eq!(exists, 1, "missing table {table}");
+            // `PRAGMA index_list` is the only way to see the auto-index behind a
+            // `PRIMARY KEY`, which is what makes a watermark one row per session.
+            let indexed: i64 = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) AS c FROM pragma_index_list('{table}')"
+            )))
+            .fetch_one(&p)
+            .await
+            .unwrap()
+            .try_get::<i64, _>("c")
+            .unwrap();
+            assert!(indexed >= 1, "{table} has no index");
+        }
+        for index in ["idx_change_file", "idx_change_event", "idx_change_task"] {
+            let exists: i64 = sqlx::query(
+                "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='index' AND name = ?",
+            )
+            .bind(index)
+            .fetch_one(&p)
+            .await
+            .unwrap()
+            .try_get::<i64, _>("c")
+            .unwrap();
+            assert_eq!(exists, 1, "missing index {index}");
         }
     }
 

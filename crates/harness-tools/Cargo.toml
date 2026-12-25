@@ -22,6 +22,8 @@ uuid         = { workspace = true }
 schemars     = { workspace = true }
 thiserror    = { workspace = true }
 tracing      = { workspace = true }
+# §32: line diffing for the `post_process` attribution pass.
+similar      = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

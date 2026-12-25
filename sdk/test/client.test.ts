@@ -4,7 +4,7 @@
  * routing, the auth handshake, JSON-RPC error mapping and `fetchToken`.
  */
 import { describe, expect, it, vi } from "vitest";
-import { HarnessClient, fetchToken, Codes, EVENT_KINDS } from "../src/index.js";
+import { HarnessClient, fetchToken, Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty } from "../src/index.js";
 import type { SocketLike } from "../src/index.js";
 
 /** A controllable fake socket that records outbound frames. */
@@ -246,17 +246,112 @@ describe("checkpoint method surface (§22.1, M6 PR-A)", () => {
   });
 });
 
-describe("event kind surface (§17.2, M6 PR-C)", () => {
-  it("carries the two kinds the harness speaks with its own voice", () => {
+describe("event kind surface (§17.2/§17.3, M6 PR-C + PR-D)", () => {
+  it("carries every kind the harness speaks with its own voice", () => {
     // `system/message@1` is how a compaction notice, a budget warning or a
     // crash-recovery statement reaches the transcript; `session/end-seed@1` is the
     // boundary a derived history stops at and the trailer of every export.
     expect(EVENT_KINDS).toContain("system/message@1");
     expect(EVENT_KINDS).toContain("session/end-seed@1");
+    // §32: the attribution record, written by the pipeline's post_process stage.
+    expect(EVENT_KINDS).toContain("file/change@1");
     // The list mirrors `EventPayload::KINDS` in harness-core — §36.4 diffs the two
     // files, and the count is the early warning for a kind added on one side only.
-    expect(EVENT_KINDS).toHaveLength(24);
+    expect(EVENT_KINDS).toHaveLength(25);
     expect(new Set(EVENT_KINDS).size).toBe(EVENT_KINDS.length);
+  });
+});
+
+describe("attribution surface (§32, M6 PR-D)", () => {
+  it("attributionLookup sends {session_id, file, line} and returns the chain", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.attributionLookup("s1", "src/main.rs", 42);
+    const req = sock.lastRequest();
+    expect(req.method).toBe("attribution/lookup");
+    expect(req.params).toEqual({ session_id: "s1", file: "src/main.rs", line: 42 });
+    const chain = [
+      {
+        change_id: "chg-bare-uuid",
+        file: "src/main.rs",
+        old_range: { start: 40, end: 41 },
+        new_range: { start: 40, end: 44 },
+        event_id: "evt-1",
+        event_seq: 17,
+        task_id: null,
+        intent_version: 3,
+        supersedes: null,
+      },
+    ];
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { session_id: "s1", file: "src/main.rs", line: 42, chain },
+    });
+    const got = await p;
+    expect(got.chain).toHaveLength(1);
+    // `event_seq` is what makes the reply jumpable without a second round trip (§19).
+    expect(got.chain[0]!.event_seq).toBe(17);
+    expect(rangeCovers(got.chain[0]!.new_range, 42)).toBe(true);
+  });
+
+  it("attributionHistory maps the camelCase filters onto the wire's snake_case", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const byTask = client.attributionHistory("s1", { taskId: "t1", limit: 5 });
+    expect(sock.lastRequest().method).toBe("attribution/history");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", task_id: "t1", limit: 5 });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { session_id: "s1", count: 0, changes: [] },
+    });
+    await expect(byTask).resolves.toMatchObject({ count: 0 });
+
+    const byEvent = client.attributionHistory("s1", { eventId: "e1" });
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", event_id: "e1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { session_id: "s1", count: 1, changes: [{ change_id: "c1" }] },
+    });
+    await expect(byEvent).resolves.toMatchObject({ count: 1 });
+
+    // No filter at all is the session's whole history, and no stray keys appear.
+    const all = client.attributionHistory("s1");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1" });
+    sock.receive({ jsonrpc: "2.0", id: sock.lastRequest().id, result: { count: 0 } });
+    await expect(all).resolves.toEqual({ count: 0 });
+  });
+
+  it("classifies a 1012 reply as ATTRIBUTION_MISS, not an empty chain", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.attributionLookup("s1", "README.md", 999);
+    const req = sock.lastRequest();
+    expect(Codes.AttributionMiss).toBe(1012);
+    sock.receive({ jsonrpc: "2.0", id: req.id, error: { code: 1012, message: "no block owns that line" } });
+    const err = await p.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.AttributionMiss);
+    // 1012 says "this line is not ours"; a disabled index says nothing, so the two must
+    // not collapse into the same UI state (§24.2).
+    expect(err?.code).not.toBe(Codes.ToolNotFound);
+  });
+
+  it("treats §32's empty range as a marker rather than a line span", () => {
+    // A pure insertion has an old range with nothing in it; rendering it as line 5 → 4
+    // would be worse than rendering nothing.
+    expect(rangeIsEmpty({ start: 5, end: 4 })).toBe(true);
+    expect(rangeCovers({ start: 5, end: 4 }, 5)).toBe(false);
+    expect(rangeIsEmpty({ start: 1, end: 3 })).toBe(false);
+    expect(rangeCovers({ start: 1, end: 3 }, 3)).toBe(true);
+    expect(rangeCovers({ start: 1, end: 3 }, 4)).toBe(false);
   });
 });
 

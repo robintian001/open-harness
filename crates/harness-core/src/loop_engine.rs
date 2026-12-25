@@ -91,6 +91,11 @@ pub struct InvokeOutcome {
     pub truncated: bool,
     pub duration_ms: u32,
     pub error: Option<String>,
+    /// §32: the line ranges the call rewrote, measured by the §23 `post_process` stage.
+    /// An invoker that cannot see the workspace (a mock, a remote host) leaves this
+    /// empty, which means "nothing is claimed about this call's writes" rather than
+    /// "the call wrote nothing".
+    pub changes: Vec<crate::attribution::ChangeHunk>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,17 +419,16 @@ impl<'a> TurnRecorder<'a> {
     /// the caller read back, so arming always races the turn. Testing the pending
     /// anchor at the next write is what keeps a checkpoint armed a moment after its
     /// anchor landed able to hold the run (§22.1 / D6).
-    async fn emit(&mut self, payload: EventPayload) -> Result<(), LoopError> {
+    async fn emit(&mut self, payload: EventPayload) -> Result<Option<SessionEvent>, LoopError> {
         self.park_if_armed().await?;
         // A checkpoint that resolved to stop / cleared while we were parked owns the
         // rest of the turn: the loop drains the halt at its next boundary and closes
         // the turn, so nothing further belongs on the log (§22.1).
         if self.halt.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let parent = self.anchors.parent_for(&payload);
-        self.emit_raw(payload, parent).await?;
-        Ok(())
+        self.emit_raw(payload, parent).await.map(Some)
     }
 
     /// Write the event without consulting the checkpoints, so the
@@ -448,6 +452,34 @@ impl<'a> TurnRecorder<'a> {
         self.events.push(ev.clone());
         self.updates.publish(TurnUpdate::Event(ev.clone())).await;
         Ok(ev)
+    }
+
+    /// §32: turn the hunks a call produced into `file/change@1` events under the
+    /// `tool/result@1` that carried them, and hand each landed event to the session's
+    /// attribution index.
+    ///
+    /// The order matters for the rebuild invariant: the event is the fact, the index is
+    /// a projection of it (§17), so an index or table write that fails is logged and
+    /// skipped rather than unwriting the log or failing the turn.
+    async fn record_changes(&mut self, outcome: &InvokeOutcome) -> Result<(), LoopError> {
+        if outcome.changes.is_empty() {
+            return Ok(());
+        }
+        for payload in self.session.plan_changes(&outcome.changes) {
+            let file = payload.file.as_str().to_string();
+            let Some(ev) = self.emit(EventPayload::FileChange(payload)).await? else {
+                // The turn is halted; nothing more of this call belongs on the log.
+                return Ok(());
+            };
+            if let Err(e) = self.session.record_file_change(&ev).await {
+                tracing::warn!(
+                    session = %self.session.id(),
+                    file = %file,
+                    "attribution index refused a landed change (§32): {e}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// §22.1 / D6: an armed checkpoint naming the last event in the log suspends
@@ -1242,6 +1274,7 @@ impl AgentLoop {
                                     truncated: false,
                                     duration_ms: 0,
                                     error: Some(format!("unknown tool: {name}")),
+                                    changes: Vec::new(),
                                 },
                             );
                         }
@@ -1317,6 +1350,7 @@ impl AgentLoop {
                                         truncated: false,
                                         duration_ms: 0,
                                         error: Some(msg),
+                                        changes: Vec::new(),
                                     },
                                 )
                             }
@@ -1325,6 +1359,10 @@ impl AgentLoop {
                             .run_post_execute(names.get(&tool_call_id), tool_call_id, outcome)
                             .await;
                         rec.emit(tool_result_event(tool_call_id, &outcome)).await?;
+                        // §32: the change hunks travel with the result they came from,
+                        // so "who changed this line" resolves through the same event
+                        // chain the tool call is already part of.
+                        rec.record_changes(&outcome).await?;
                     }
                 }
             }
@@ -1871,6 +1909,7 @@ mod tests {
                 truncated: false,
                 duration_ms: 1,
                 error: None,
+                changes: Vec::new(),
             }
         }
     }
@@ -2002,6 +2041,109 @@ mod tests {
 
     fn kinds(ev: &[SessionEvent]) -> Vec<&'static str> {
         ev.iter().map(|e| e.payload.kind()).collect()
+    }
+
+    /// An invoker whose call rewrote line 2 of `src/note.rs` (§32's producer side, which
+    /// `harness-tools` fills from its `post_process` diff).
+    struct WritingTools;
+    #[async_trait]
+    impl ToolInvoker for WritingTools {
+        fn tool_specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "fs.write".into(),
+                description: "write".into(),
+                parameters: JsonValue::Object(JsonMap::new()),
+            }]
+        }
+        fn has_tool(&self, name: &str) -> bool {
+            name == "fs.write"
+        }
+        async fn invoke(&self, _name: &str, _args: JsonValue) -> InvokeOutcome {
+            InvokeOutcome {
+                status: InvokeStatus::Ok,
+                content: "wrote".into(),
+                truncated: false,
+                duration_ms: 1,
+                error: None,
+                changes: vec![crate::attribution::ChangeHunk {
+                    file: std::path::PathBuf::from("src/note.rs"),
+                    old_range: crate::attribution::LineRange::new(2, 2),
+                    new_range: crate::attribution::LineRange::new(2, 3),
+                }],
+            }
+        }
+    }
+
+    /// §32: the hunks a call reports become `file/change@1` events directly under the
+    /// `tool/result@1` that carried them, and the session's index answers for the lines
+    /// they own — which is the whole "who changed this line" chain in one turn.
+    #[tokio::test]
+    async fn a_write_lands_a_file_change_event_and_an_index_entry() {
+        let session = session().await;
+        let tcid = ToolCallId::new();
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![
+                vec![
+                    ChatChunk::ToolCallStart {
+                        tool_call_id: tcid,
+                        name: "fs.write".into(),
+                    },
+                    ChatChunk::ToolCallArgsDelta {
+                        tool_call_id: tcid,
+                        delta: "{\"path\":\"src/note.rs\"}".into(),
+                    },
+                    ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                    ChatChunk::Done,
+                ],
+                vec![ChatChunk::TextDelta("done".into()), ChatChunk::Done],
+            ]),
+        });
+        let loop_engine = AgentLoop::new(llm, Arc::new(WritingTools), &LlmConfig::default());
+        let out = loop_engine.run_turn(&session, "edit it").await.unwrap();
+        assert_eq!(out.status, TurnStatus::Completed);
+
+        let changes: Vec<_> = out
+            .events
+            .iter()
+            .filter(|e| matches!(e.payload, EventPayload::FileChange(_)))
+            .collect();
+        assert_eq!(changes.len(), 1, "{:?}", kinds(&out.events));
+        let result_at = out
+            .events
+            .iter()
+            .position(|e| matches!(e.payload, EventPayload::ToolResult(_)))
+            .expect("a tool result");
+        let change_at = out
+            .events
+            .iter()
+            .position(|e| matches!(e.payload, EventPayload::FileChange(_)))
+            .expect("a file change");
+        assert_eq!(change_at, result_at + 1, "the change follows its result");
+        // §17.1: it is not an orphan — its parent is the result it came from.
+        let ev = &out.events[change_at];
+        assert_eq!(ev.parent_event_id, out.events[result_at].event_id, "{ev:?}");
+
+        let chain = session
+            .attribution_lookup(std::path::Path::new("src/note.rs"), 2)
+            .await
+            .unwrap();
+        assert_eq!(chain.len(), 1, "current → original: {chain:?}");
+        assert_eq!(chain[0].event_id, ev.event_id.unwrap());
+        assert_eq!(chain[0].new_range, crate::attribution::LineRange::new(2, 3));
+        // The line the change added is attributed too, and a line nobody wrote is the
+        // 1012 case (§24.2) rather than an empty answer.
+        assert!(session
+            .attribution_lookup(std::path::Path::new("src/note.rs"), 3)
+            .await
+            .is_ok());
+        let miss = session
+            .attribution_lookup(std::path::Path::new("src/note.rs"), 9)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(miss, crate::error::CoreError::AttributionMiss(_)),
+            "{miss}"
+        );
     }
 
     /// §17.2 `system/message@1` with reason `policy`: the step cap is a configured
@@ -2619,6 +2761,7 @@ mod tests {
                 truncated: false,
                 duration_ms: 500,
                 error: None,
+                changes: Vec::new(),
             }
         }
     }

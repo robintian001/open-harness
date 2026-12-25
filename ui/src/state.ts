@@ -7,7 +7,9 @@
  * dispatches these actions as frames arrive.
  */
 import type {
+  AttributionChange,
   CheckpointTransition,
+  LineRange,
   ReleaseNextEcho,
   SessionEvent,
   SessionMeta,
@@ -44,6 +46,43 @@ export interface CheckpointState {
   history: CheckpointHitRecord[];
 }
 
+/**
+ * One landed `file/change@1`, read off the stream (§32).
+ *
+ * This half of attribution needs no round trip: the event is already in the trace, and
+ * it is what makes "ask who changed this line" an option at all. The server-side chain
+ * (`lookup` below) is the part that has to be queried, because a line written before a
+ * restart is only in `change_blocks` (§15.2 step 3).
+ */
+export interface FileChangeRecord {
+  changeId: string;
+  file: string;
+  oldRange: LineRange;
+  newRange: LineRange;
+  eventId?: string;
+  seq: number;
+  taskId?: string;
+  intentVersion?: number;
+  supersedes?: string;
+}
+
+/** The answer to one `attribution/lookup`, kept so it outlives the click (§19). */
+export interface AttributionAnswer {
+  file: string;
+  line: number;
+  chain: AttributionChange[];
+  /** Set when the server answered 1012: "this line is not ours", not "nothing found". */
+  miss?: number;
+}
+
+export interface AttributionState {
+  /** Every change this client has seen land, oldest first. */
+  changes: FileChangeRecord[];
+  answer: AttributionAnswer | null;
+  /** The trace row the user jumped to; the stream highlights it (§19). */
+  focusSeq: number | null;
+}
+
 export interface AppState {
   status: ConnectionStatus;
   error?: string;
@@ -60,10 +99,13 @@ export interface AppState {
   approvals: PendingApproval[];
   /** Checkpoint gate slice, driven by `checkpoint/hit@1` and by a 1011 reply. */
   checkpoint: CheckpointState;
+  /** §32 attribution slice: what landed, who owns a line, which row is jumped to. */
+  attribution: AttributionState;
 }
 
 export const MAX_EVENTS = 500;
 export const MAX_CHECKPOINT_HITS = 50;
+export const MAX_CHANGES = 200;
 
 export const initialState: AppState = {
   status: "idle",
@@ -76,6 +118,7 @@ export const initialState: AppState = {
   tools: [],
   approvals: [],
   checkpoint: { waiting: null, history: [] },
+  attribution: { changes: [], answer: null, focusSeq: null },
 };
 
 export type Action =
@@ -93,6 +136,9 @@ export type Action =
   | { type: "approval/resolve"; approvalId: string; verdict: "allow" | "deny" }
   | { type: "checkpoint/wait"; checkpointId: string; atEventId?: string }
   | { type: "checkpoint/answered"; checkpointId: string }
+  | { type: "attribution/answer"; answer: AttributionAnswer }
+  | { type: "attribution/focus"; seq: number | null }
+  | { type: "attribution/clear" }
   | { type: "error"; message: string }
   | { type: "logout" };
 
@@ -134,6 +180,47 @@ export function checkpointFromEvent(event: SessionEvent): CheckpointHitRecord | 
     next: next === "advance" || next === "hold" ? next : undefined,
     actor: typeof actor === "string" ? actor : undefined,
     seq: event.seq,
+  };
+}
+
+/** Read one field from a payload that may sit under `data` or on the envelope. */
+function pickField(event: SessionEvent, key: string): unknown {
+  const data = (event.data ?? {}) as Record<string, unknown>;
+  return data[key] ?? event[key];
+}
+
+function rangeOf(value: unknown, fallback: LineRange): LineRange {
+  const r = value as { start?: unknown; end?: unknown } | undefined;
+  const start = typeof r?.start === "number" ? r.start : NaN;
+  const end = typeof r?.end === "number" ? r.end : NaN;
+  return Number.isInteger(start) && Number.isInteger(end) ? { start, end } : fallback;
+}
+
+/**
+ * Turn a `file/change@1` event into an attribution record, if it is one (§32).
+ *
+ * Unlike a checkpoint id, no normalisation is needed here: the server writes change ids
+ * through `Serialize` (bare uuid) on both the event and the `attribution/*` replies, so
+ * the two sides are byte-identical and can be compared directly (§19).
+ */
+export function changeFromEvent(event: SessionEvent): FileChangeRecord | null {
+  if (event.kind !== "file/change@1") return null;
+  const changeId = pickField(event, "change_id");
+  const file = pickField(event, "file");
+  if (typeof changeId !== "string" || typeof file !== "string") return null;
+  const task = pickField(event, "task_id") ?? event.task_id;
+  const intent = pickField(event, "intent_version");
+  const supersedes = pickField(event, "supersedes");
+  return {
+    changeId,
+    file,
+    oldRange: rangeOf(pickField(event, "old_range"), { start: 1, end: 0 }),
+    newRange: rangeOf(pickField(event, "new_range"), { start: 1, end: 0 }),
+    eventId: typeof event.event_id === "string" ? event.event_id : undefined,
+    seq: event.seq,
+    taskId: typeof task === "string" ? task : undefined,
+    intentVersion: typeof intent === "number" ? intent : undefined,
+    supersedes: typeof supersedes === "string" ? supersedes : undefined,
   };
 }
 
@@ -191,7 +278,15 @@ export function reducer(state: AppState, action: Action): AppState {
               : state.checkpoint.waiting;
         checkpoint = { waiting, history };
       }
-      return { ...state, events: trimmed, approvals, checkpoint };
+      // §32: a landed change is also part of the state, not just of the trace, so the
+      // tool-result panel can offer "who changed this line" without re-reading events.
+      const change = changeFromEvent(action.event);
+      let attribution = state.attribution;
+      if (change) {
+        const changes = [...state.attribution.changes, change].slice(-MAX_CHANGES);
+        attribution = { ...state.attribution, changes };
+      }
+      return { ...state, events: trimmed, approvals, checkpoint, attribution };
     }
     case "delta/append":
       return {
@@ -232,6 +327,20 @@ export function reducer(state: AppState, action: Action): AppState {
               ? null
               : state.checkpoint.waiting,
         },
+      };
+    case "attribution/answer":
+      return {
+        ...state,
+        // Like 1011, a 1012 is an answer and not a failure: the line is simply not ours.
+        error: undefined,
+        attribution: { ...state.attribution, answer: action.answer },
+      };
+    case "attribution/focus":
+      return { ...state, attribution: { ...state.attribution, focusSeq: action.seq } };
+    case "attribution/clear":
+      return {
+        ...state,
+        attribution: { ...state.attribution, answer: null, focusSeq: null },
       };
     case "error":
       return { ...state, error: action.message };
@@ -296,4 +405,14 @@ export function openApprovals(state: AppState): PendingApproval[] {
 /** Selector: the gate a parked turn is waiting on, if any. */
 export function waitingCheckpoint(state: AppState): WaitingCheckpoint | null {
   return state.checkpoint.waiting;
+}
+
+/** Selector: the changes this client has seen land, newest first (for the panel). */
+export function recentChanges(state: AppState): FileChangeRecord[] {
+  return [...state.attribution.changes].reverse();
+}
+
+/** Selector: the row the trace should highlight after a jump, if any. */
+export function attributionFocus(state: AppState): number | null {
+  return state.attribution.focusSeq;
 }

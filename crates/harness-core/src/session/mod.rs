@@ -20,18 +20,21 @@
 
 pub mod manager;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::attribution::{AttributionIndex, AttributionRecorder, ChangeBlock, ChangeHunk};
 use crate::chat::{context_hash, ChatMessage};
+use crate::config::AttributionConfig;
 use crate::context::{estimate_history_tokens, UsageTracker};
 use crate::error::{CoreError, Result};
 use crate::event::payload::{
     AssistantMessagePayload, CompactionApplyPayload, Content, EndSeedPayload, EndSeedReason,
-    EventPayload, IntentVersionRef, SeedRef, SystemMessagePayload, SystemMessageReason,
-    ToolResultPayload, UserMessagePayload,
+    EventPayload, FileChangePayload, IntentVersionRef, SeedRef, SystemMessagePayload,
+    SystemMessageReason, ToolResultPayload, UserMessagePayload,
 };
 use crate::event::{frame, SessionEvent};
 use crate::event_bus::EventBus;
@@ -59,6 +62,10 @@ pub struct Session {
     /// the handle rather than on `TurnOptions` because the manager caches
     /// `Arc<Session>`, so every connection to a session shares one context.
     attribution: std::sync::Mutex<Option<(Option<TaskId>, Option<IntentVersionRef>)>>,
+    /// §32: the change blocks this session's tools produced, indexed live so a
+    /// `(file, line)` query costs no disk and answers 1012 honestly when nothing
+    /// owns the line. Mirrored into the store when the backend has the table.
+    changes: AttributionRecorder,
 }
 
 impl Session {
@@ -69,6 +76,7 @@ impl Session {
         scope: ScopeId,
     ) -> Result<Self> {
         store.ensure_session(id, scope.clone()).await?;
+        let changes = Self::bind_attribution(id, &scope, &store);
         Ok(Self {
             id,
             scope,
@@ -78,6 +86,7 @@ impl Session {
             active_cancel: std::sync::Mutex::new(None),
             bus: Arc::new(EventBus::with_default_capacity()),
             attribution: std::sync::Mutex::new(None),
+            changes,
         })
     }
 
@@ -90,6 +99,7 @@ impl Session {
         bus: Arc<EventBus>,
     ) -> Result<Self> {
         store.ensure_session(id, scope.clone()).await?;
+        let changes = Self::bind_attribution(id, &scope, &store);
         Ok(Self {
             id,
             scope,
@@ -99,7 +109,24 @@ impl Session {
             active_cancel: std::sync::Mutex::new(None),
             bus,
             attribution: std::sync::Mutex::new(None),
+            changes,
         })
+    }
+
+    /// §32: wire the attribution recorder to whatever change table the backend also
+    /// holds, so one store is the whole truth for a session. A backend without the
+    /// table keeps a process-local index, which is still correct: the event log can
+    /// rebuild it (§15.2 step 3), and the rows are a projection of that log.
+    fn bind_attribution(
+        id: SessionId,
+        scope: &ScopeId,
+        store: &Arc<dyn SessionPersistence>,
+    ) -> AttributionRecorder {
+        let cfg = AttributionConfig::default();
+        match store.attribution_store() {
+            Some(table) => AttributionRecorder::with_store(cfg, id, scope.clone(), table),
+            None => AttributionRecorder::new(cfg, id, scope.clone()),
+        }
     }
 
     /// Open a session behind an `Arc`, which is what
@@ -203,6 +230,95 @@ impl Session {
             },
             None => EventDraft::default(),
         }
+    }
+
+    /// §32: the live attribution recorder — the change blocks this session's tools
+    /// produced, plus the budgets `[attribution]` gives it.
+    pub fn changes(&self) -> &AttributionRecorder {
+        &self.changes
+    }
+
+    /// Replace the attribution budgets on a freshly opened session (§29
+    /// `[attribution]`). Blocks recorded before the call are re-indexed under the new
+    /// per-file cap, so an embedder that narrows it does not keep stale rows.
+    pub fn with_attribution_config(mut self, cfg: AttributionConfig) -> Self {
+        self.changes = self.changes.with_config(cfg);
+        self
+    }
+
+    /// §23 `post_process` → §32: the `file/change@1` payloads for the hunks a tool
+    /// produced, with each `change_id` minted and each `supersedes` link resolved
+    /// against the index as it stands. Nothing is written: the caller appends, and the
+    /// loop hands the landed event back to [`Session::record_file_change`].
+    pub fn plan_changes(&self, hunks: &[ChangeHunk]) -> Vec<FileChangePayload> {
+        self.changes.plan_changes(hunks)
+    }
+
+    /// Index and persist a `file/change@1` that has landed (§32). Any other kind
+    /// returns `None`, so a caller can feed it every event of a turn.
+    pub async fn record_file_change(&self, ev: &SessionEvent) -> Result<Option<ChangeBlock>> {
+        self.changes.record_event(ev).await
+    }
+
+    /// `(file, line)` → the change chain, current → original (§32).
+    ///
+    /// The live index answers first. When it has nothing — a session reopened after a
+    /// restart, or a caller querying a file another process wrote — the persisted
+    /// rows are replayed into a throwaway index and asked again, so the answer depends
+    /// on the recorded history rather than on which process happens to hold the
+    /// session. A line nobody owns is [`CoreError::AttributionMiss`] (1012, §24.2),
+    /// spelled by exactly one function (`AttributionRecorder::lookup_or_miss`) so the
+    /// two rounds cannot drift into two different 1012 messages.
+    pub async fn attribution_lookup(&self, file: &Path, line: u32) -> Result<Vec<ChangeBlock>> {
+        let chain = self.changes.lookup(file, line);
+        if !chain.is_empty() {
+            return Ok(chain);
+        }
+        if let Some(store) = self.changes.store_handle() {
+            let rows = store.blocks_for_file(self.id, file).await?;
+            let rebuilt = AttributionIndex::from_blocks(rows, None);
+            let chain: Vec<ChangeBlock> = rebuilt.lookup(file, line).into_iter().cloned().collect();
+            if !chain.is_empty() {
+                return Ok(chain);
+            }
+        }
+        self.changes.lookup_or_miss(file, line)
+    }
+
+    /// Change blocks for a task or an event, newest first (§24 `attribution/history`).
+    ///
+    /// A task filter prefers the durable rows, since asking "what did this task
+    /// touch" across a restart is exactly the case the live index cannot see; an event
+    /// filter stays in memory, where the chain walk belongs.
+    pub async fn attribution_history(
+        &self,
+        task: Option<TaskId>,
+        event: Option<EventId>,
+        limit: usize,
+    ) -> Result<Vec<ChangeBlock>> {
+        let live = self.changes.history(task, event, limit);
+        if !live.is_empty() || event.is_some() {
+            return Ok(live);
+        }
+        match self.changes.store_handle() {
+            Some(store) => Ok(store.history(self.id, task, None, limit as u32).await?),
+            None => Ok(live),
+        }
+    }
+
+    /// Rebuild this session's index from its log (§15.2 step 3). Called at open by
+    /// [`SessionManager::open_in`] for a session that already existed, and available to
+    /// an embedder that wants `attribution/lookup` answered from the live index rather
+    /// than from the persisted rows.
+    ///
+    /// Reads only the events past the watermark: the rows below it are loaded by
+    /// [`AttributionRecorder::hydrate`] from the table, which is what keeps a reopen
+    /// proportional to what changed since the last flush rather than to the session's
+    /// total history.
+    pub async fn rebuild_attribution(&self) -> Result<usize> {
+        let from = self.changes.watermark_seq().await?;
+        let events = self.store.read(self.id, from, None).await?;
+        self.changes.hydrate(&events).await
     }
 
     /// Every persisted event, oldest first.

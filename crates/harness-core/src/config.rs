@@ -594,6 +594,45 @@ pub struct HarnessConfig {
     /// pre-§18 TOML, which is exactly the `enabled = false` / no-endpoint default.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// §32 / §29: the attribution index budgets. Absent in a pre-§32 TOML, which is
+    /// the on-by-default index with the documented budgets — attribution is a
+    /// projection of the log, so a config that never mentions it still gets 1012
+    /// answers rather than a disabled feature.
+    #[serde(default)]
+    pub attribution: AttributionConfig,
+}
+
+/// §32 / §29: the attribution index's own limits.
+///
+/// The budgets are the §20 contract in configuration form: a `(file, line)` query is
+/// meant to answer inside `lookup_budget_ms`, a session's per-file block list is
+/// capped so a hot file cannot grow the index without bound, and the checkpoint
+/// cadence decides how much of the log a restart has to re-read (§15.2 step 3).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct AttributionConfig {
+    /// Record `file/change@1` and keep the index. Off, every attribution read answers
+    /// 1012 rather than guessing.
+    pub enabled: bool,
+    /// Write an `attribution_checkpoint` row every N recorded blocks.
+    pub checkpoint_every_n_records: u32,
+    /// Blocks held per file; the oldest unreferenced ones fall out first (§32).
+    pub max_blocks_per_file: u32,
+    /// Chain-walk budget for one lookup, in whole milliseconds. `0` disables it.
+    pub lookup_budget_ms: u64,
+}
+
+impl Default for AttributionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // 500 keeps a checkpoint row well inside the §20 cold-rebuild budget at
+            // the 10⁵-block scale the benchmark runs at.
+            checkpoint_every_n_records: 500,
+            max_blocks_per_file: 4096,
+            lookup_budget_ms: 5,
+        }
+    }
 }
 
 /// §18 / §29: the observability switchboard.
@@ -682,6 +721,7 @@ impl Default for HarnessConfig {
             intent: IntentConfig::default(),
             auth: AuthConfig::default(),
             telemetry: TelemetryConfig::default(),
+            attribution: AttributionConfig::default(),
         }
     }
 }

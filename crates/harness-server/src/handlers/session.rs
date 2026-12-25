@@ -244,6 +244,9 @@ pub(crate) fn core_err(e: CoreError) -> ErrorObject {
             jsonrpc_codes::INVALID_PARAMS,
             format!("no such checkpoint: {s}"),
         ),
+        // §32 / §24.2: "nobody owns this line" is an answer, not a failure, so it has
+        // its own code instead of being folded into 1002 or an empty list.
+        CoreError::AttributionMiss(s) => ErrorObject::new(codes::ATTRIBUTION_MISS, s),
         CoreError::EventNotFound(s) => {
             ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, format!("no such event: {s}"))
         }

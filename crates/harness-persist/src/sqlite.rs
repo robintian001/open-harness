@@ -610,6 +610,13 @@ impl SessionPersistence for SqlitePersistence {
     fn audit_sink(&self) -> Option<Arc<dyn harness_core::audit::AuditSink>> {
         Some(Arc::new(self.audit_log()))
     }
+
+    /// §32: the change-block table is in the same database as the `file/change@1`
+    /// events it projects, so a watermark and the events past it are always read from
+    /// one consistent snapshot (§15.2 step 3).
+    fn attribution_store(&self) -> Option<Arc<dyn harness_core::attribution::AttributionStore>> {
+        Some(Arc::new(self.attribution_index()))
+    }
 }
 
 /// §14.3 / §22.1: armed checkpoints live in the same database as the log they
@@ -711,6 +718,11 @@ impl SqlitePersistence {
     /// verifies on its own.
     pub fn audit_log(&self) -> crate::audit::AuditLog {
         crate::audit::AuditLog::new(self.pool.clone())
+    }
+
+    /// §32: the change-block table over the same database.
+    pub fn attribution_index(&self) -> crate::attribution::SqliteAttributionStore {
+        crate::attribution::SqliteAttributionStore::from_pool(self.pool.clone())
     }
 }
 

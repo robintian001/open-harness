@@ -7,12 +7,14 @@ use std::sync::Arc;
 use harness_core::config::HarnessConfig;
 
 pub mod builtin;
+pub mod diff;
 pub mod invoker;
 pub mod pipeline;
 pub mod registry;
 pub mod tool;
 
 pub use builtin::{BashTool, FsListTool, FsReadTool, FsWriteTool};
+pub use diff::{diff_snapshots, hunks_between, DiffLimits, Watch};
 pub use invoker::RegistryInvoker;
 pub use pipeline::{
     run as run_pipeline, Capability, Pipeline, PipelineError, PipelineStage, ToolRecord, ToolStatus,

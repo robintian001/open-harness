@@ -15,9 +15,12 @@ export type {
 export { fetchToken } from "./auth.js";
 export type { FetchLike, FetchTokenOptions } from "./auth.js";
 
-export { Codes, EVENT_KINDS } from "./types.js";
+export { Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty } from "./types.js";
 export type {
   ApiErrorCode,
+  AttributionChange,
+  AttributionHistoryResult,
+  AttributionLookupResult,
   CheckpointClearResult,
   CheckpointReleaseResult,
   CheckpointSetResult,
@@ -25,7 +28,9 @@ export type {
   CheckpointTransition,
   DeltaEvent,
   EventKind,
+  FileChangeData,
   InboundFrame,
+  LineRange,
   ReleaseNext,
   ReleaseNextEcho,
   RpcError,

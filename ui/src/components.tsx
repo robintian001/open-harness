@@ -5,10 +5,14 @@
  */
 import { useState } from "react";
 import type { ReleaseNext, SessionEvent, SessionMeta, ToolDescriptor } from "@open-harness/sdk";
+import { rangeIsEmpty } from "@open-harness/sdk";
 import {
+  changeFromEvent,
   checkpointFromEvent,
+  type AttributionAnswer,
   type CheckpointHitRecord,
   type ConnectionStatus,
+  type FileChangeRecord,
   type PendingApproval,
   type WaitingCheckpoint,
 } from "./state";
@@ -83,21 +87,41 @@ export function EventStreamPanel(props: {
   onDraftChange: (v: string) => void;
   onSend: () => void;
   canSend: boolean;
+  /** The trace row a completed attribution jump pointed at (§19). */
+  focusSeq?: number | null;
+  /** Ask the server who owns the first line this change wrote (§32). */
+  onAsk?: (file: string, line: number) => void;
 }) {
   return (
     <section className="panel events" aria-label="event-stream">
       <h2>Execution trace</h2>
       <ol className="event-list">
-        {props.events.map((e, i) => (
-          <li key={`${e.seq}-${i}`}>
-            <code>{String(e.kind)}</code>{" "}
-            {(() => {
-              const hit = checkpointFromEvent(e);
-              return hit ? <span className={`ckpt-badge ckpt-${hit.transition}`}>{hit.transition}</span> : null;
-            })()}{" "}
-            <span className="muted">{describeEvent(e)}</span>
-          </li>
-        ))}
+        {props.events.map((e, i) => {
+          const change = changeFromEvent(e);
+          return (
+            <li
+              key={`${e.seq}-${i}`}
+              className={props.focusSeq === e.seq ? "focus" : undefined}
+              data-testid={`event-${e.seq}`}
+            >
+              <code>{String(e.kind)}</code>{" "}
+              {(() => {
+                const hit = checkpointFromEvent(e);
+                return hit ? <span className={`ckpt-badge ckpt-${hit.transition}`}>{hit.transition}</span> : null;
+              })()}{" "}
+              <span className="muted">{describeEvent(e)}</span>
+              {change && props.onAsk && (
+                <button
+                  className="link"
+                  data-testid="who-changed"
+                  onClick={() => props.onAsk!(change.file, change.newRange.start)}
+                >
+                  who changed {change.file}:{change.newRange.start}
+                </button>
+              )}
+            </li>
+          );
+        })}
         {props.events.length === 0 && <li className="muted">no events yet</li>}
       </ol>
       {props.draft && (
@@ -177,8 +201,13 @@ function describeEvent(e: SessionEvent): string {
 
 function shortId(id: string | undefined): string {
   if (!id) return "—";
-  const bare = id.replace(/^(ckpt|ses)_/, "");
+  const bare = id.replace(/^(ckpt|ses|chg|tsk)_/, "");
   return bare.length > 8 ? bare.slice(0, 8) : bare;
+}
+
+/** §32: `1–4`, or `＋3` for the empty insertion marker, which has no lines of its own. */
+function rangeLabel(r: FileChangeRecord["newRange"]): string {
+  return rangeIsEmpty(r) ? `＋${r.start}` : `${r.start}–${r.end}`;
 }
 
 /**
@@ -243,6 +272,77 @@ export function CheckpointPanel(props: {
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The §32 answer panel: "who changed this line", and the jump that answer makes
+ * possible. It appears once something has landed or been asked, and never sits empty in
+ * the layout — the trace's own `file/change@1` rows are where the question is asked from.
+ *
+ * The three states §24.2 distinguishes all render differently, and collapsing them is the
+ * bug this panel exists to avoid: an owner (`chain`), an unowned line (1012) and a server
+ * that never looked (no answer at all) are three different sentences to the user.
+ */
+export function AttributionPanel(props: {
+  answer: AttributionAnswer | null;
+  changes: FileChangeRecord[];
+  onFocus: (seq: number | null) => void;
+  onClear: () => void;
+}) {
+  const { answer } = props;
+  if (!answer && props.changes.length === 0) return null;
+  return (
+    <section className="panel attribution" aria-label="attribution">
+      <h2>Attribution</h2>
+      {answer && (
+        <>
+          <p className="muted" data-testid="attribution-target">
+            <code>
+              {answer.file}:{answer.line}
+            </code>
+            {answer.miss === 1012
+              ? " — no change in this session owns that line (1012)"
+              : ` — ${answer.chain.length} change${answer.chain.length === 1 ? "" : "s"}`}
+          </p>
+          {answer.chain.length > 0 && (
+            <ul data-testid="attribution-chain">
+              {answer.chain.map((c, i) => (
+                <li key={`${c.change_id}-${i}`}>
+                  <code>{shortId(c.change_id)}</code>{" "}
+                  <span className="muted">
+                    {rangeLabel(c.new_range)}
+                    {c.task_id ? ` · task ${shortId(c.task_id)}` : ""}
+                    {c.intent_version !== null && c.intent_version !== undefined
+                      ? ` · intent v${c.intent_version}`
+                      : ""}
+                    {c.supersedes ? ` ← ${shortId(c.supersedes)}` : ""}
+                  </span>{" "}
+                  {typeof c.event_seq === "number" && (
+                    <button
+                      className="link"
+                      data-testid="jump-to-event"
+                      onClick={() => props.onFocus(c.event_seq ?? null)}
+                    >
+                      jump to seq {c.event_seq}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          <button className="ghost" onClick={props.onClear}>
+            Dismiss
+          </button>
+        </>
+      )}
+      {!answer && props.changes.length > 0 && (
+        <p className="muted" data-testid="attribution-pending">
+          {props.changes.length} change{props.changes.length === 1 ? "" : "s"} landed — ask a
+          line in the trace.
+        </p>
       )}
     </section>
   );

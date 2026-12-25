@@ -6,7 +6,7 @@
 //! blast radius is the workspace itself, which is what the harness owns.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -137,6 +137,25 @@ impl Tool for FsWriteTool {
             ),
             false,
         ))
+    }
+
+    /// §32: the one file this call writes, in the spelling the caller used.
+    ///
+    /// A path `run` would refuse (`..`, absolute) is not declared either, so an
+    /// attempted escape is reported as changing nothing rather than watched for.
+    fn touched_paths(&self, args: &JsonValue, _ctx: &ToolContext<'_>) -> Vec<PathBuf> {
+        let Some(raw) = args.get("path").and_then(JsonValue::as_str) else {
+            return Vec::new();
+        };
+        let rel = Path::new(raw);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Vec::new();
+        }
+        vec![rel.to_path_buf()]
     }
 }
 

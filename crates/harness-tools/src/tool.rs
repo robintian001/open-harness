@@ -157,4 +157,21 @@ pub type ToolResult = Result<ToolOutput, ToolError>;
 pub trait Tool: Send + Sync {
     fn schema(&self) -> ToolSchema;
     async fn run(&self, ctx: &ToolContext<'_>, args: JsonValue) -> ToolResult;
+
+    /// §32: the workspace-relative paths this call is expected to write, when the tool
+    /// can say. The `post_process` stage snapshots exactly these on both sides of
+    /// `execute` and diffs them, so declaring a path is what makes `fs.write`
+    /// attributable without reading the whole tree. The default is "nothing", which is
+    /// also the honest answer for a read-only tool.
+    fn touched_paths(&self, _args: &JsonValue, _ctx: &ToolContext<'_>) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// §32: true when the call may write anywhere in the workspace and therefore cannot
+    /// declare its targets, so the pipeline has to compare a bounded tree snapshot
+    /// instead ([`crate::diff::snapshot_workspace`]). A tool that only reads must stay
+    /// `false`, or every call pays for two walks.
+    fn writes_anywhere(&self) -> bool {
+        false
+    }
 }

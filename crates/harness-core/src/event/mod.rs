@@ -13,14 +13,14 @@ pub use payload::{
     all_kinds, ApprovalActor, ApprovalDecisionPayload, ApprovalRequestPayload, ApprovalVerdict,
     AssistantAttemptPayload, AssistantMessagePayload, AttachmentRef, AttemptStatus,
     CheckpointHitPayload, CheckpointNext, CheckpointTransition, CompactionApplyPayload,
-    CompactionStrategy, Content, EndSeedPayload, EndSeedReason, EventPayload, FinishReason,
-    GoalStatePayload, GoalStatus, IntentSource, IntentVersionPayload, IntentVersionRef,
-    PhaseStatus, RequestContextPayload, RequestHeaderPayload, SeedRef, StepEndPayload,
-    StepStartPayload, StepStatus, SubagentHost, SubagentMode, SubagentResultPayload,
-    SubagentSpawnPayload, SubagentStatus, SystemMessagePayload, SystemMessageReason,
-    TaskStatePayload, TaskStatus, TeamAssignPayload, ToolCallPayload, ToolCallRef,
-    ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus,
-    UserMessagePayload, WorkflowPhasePayload,
+    CompactionStrategy, Content, EndSeedPayload, EndSeedReason, EventPayload, FileChangePayload,
+    FinishReason, GoalStatePayload, GoalStatus, IntentSource, IntentVersionPayload,
+    IntentVersionRef, PhaseStatus, RequestContextPayload, RequestHeaderPayload, SeedRef,
+    StepEndPayload, StepStartPayload, StepStatus, SubagentHost, SubagentMode,
+    SubagentResultPayload, SubagentSpawnPayload, SubagentStatus, SystemMessagePayload,
+    SystemMessageReason, TaskStatePayload, TaskStatus, TeamAssignPayload, ToolCallPayload,
+    ToolCallRef, ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload,
+    TurnStatus, UserMessagePayload, WorkflowPhasePayload,
 };
 
 use crate::ids::{BranchId, EventId, IntentId, IntentVersion, ScopeId, SessionId, TaskId};

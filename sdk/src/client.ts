@@ -10,6 +10,8 @@
  * {@link RpcError} rejection.
  */
 import type {
+  AttributionHistoryResult,
+  AttributionLookupResult,
   CheckpointClearResult,
   CheckpointReleaseResult,
   CheckpointSetResult,
@@ -322,6 +324,45 @@ export class HarnessClient {
       checkpoint_id: checkpointId,
       next,
       ...(text !== undefined ? { text } : {}),
+    });
+  }
+
+  /**
+   * `attribution/lookup(session_id, file, line)` — who changed this line (§32). The
+   * chain is newest first and follows `supersedes` back, so the last entry is the change
+   * that first put these lines here. A line nobody owns rejects with 1012
+   * (`Codes.AttributionMiss`); an *empty* chain instead means the server has the index
+   * disabled, which the caller should not render as "the user edited this".
+   *
+   * `file` is workspace-relative, the same spelling `file/change@1` carries.
+   */
+  attributionLookup(
+    sessionId: string,
+    file: string,
+    line: number,
+  ): Promise<AttributionLookupResult> {
+    return this.request("attribution/lookup", {
+      session_id: sessionId,
+      file,
+      line,
+    });
+  }
+  /**
+   * `attribution/history(session_id[, taskId|eventId][, limit])` — the changes that
+   * match, newest first. With neither filter it is the session's whole change history;
+   * passing both ANDs them, as on the server. The backend defaults `limit` to 50 and
+   * clamps it to 500 (§24.1).
+   */
+  attributionHistory(
+    sessionId: string,
+    filter?: { taskId?: string; eventId?: string; limit?: number },
+  ): Promise<AttributionHistoryResult> {
+    const { taskId, eventId, limit } = filter ?? {};
+    return this.request("attribution/history", {
+      session_id: sessionId,
+      ...(taskId ? { task_id: taskId } : {}),
+      ...(eventId ? { event_id: eventId } : {}),
+      ...(limit !== undefined ? { limit } : {}),
     });
   }
 

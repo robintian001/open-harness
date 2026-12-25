@@ -243,6 +243,14 @@ pub trait SessionPersistence: Send + Sync {
         None
     }
 
+    /// §32: the change-block table sharing this backend, so an attribution query can
+    /// read persisted history without a second database. `None` = this store keeps no
+    /// attribution rows, and the caller answers from the live index alone (a rebuild
+    /// then reads the event log, which is the same fact source).
+    fn attribution_store(&self) -> Option<Arc<dyn crate::attribution::AttributionStore>> {
+        None
+    }
+
     /// Events with `seq > after_seq` in ascending order, capped at `limit`.
     async fn read(
         &self,
@@ -302,6 +310,10 @@ pub trait SessionPersistence: Send + Sync {
 #[derive(Debug, Default)]
 pub struct InMemoryPersistence {
     inner: Mutex<MemoryInner>,
+    /// §32: the reference store shares the event store's lifetime, so a session built
+    /// on the memory backend gets an attribution index that is as durable (and as
+    /// ephemeral) as its log.
+    attribution: Arc<crate::attribution::InMemoryAttributionStore>,
 }
 
 #[derive(Debug, Default)]
@@ -314,6 +326,11 @@ struct MemoryInner {
 impl InMemoryPersistence {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The §32 change-block table behind this store, for test assertions.
+    pub fn attribution_rows(&self) -> Arc<crate::attribution::InMemoryAttributionStore> {
+        self.attribution.clone()
     }
 
     /// Total events persisted across all sessions (test assertion helper).
@@ -484,6 +501,10 @@ impl SessionPersistence for InMemoryPersistence {
 
     fn location(&self) -> String {
         "in-memory".to_string()
+    }
+
+    fn attribution_store(&self) -> Option<Arc<dyn crate::attribution::AttributionStore>> {
+        Some(self.attribution.clone())
     }
 }
 

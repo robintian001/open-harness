@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useHarness } from "./useHarness";
-import { activeEvents, openApprovals, waitingCheckpoint } from "./state";
+import { activeEvents, attributionFocus, openApprovals, recentChanges, waitingCheckpoint } from "./state";
 import {
   ApprovalPanel,
+  AttributionPanel,
   CheckpointPanel,
   EventStreamPanel,
   LoginPanel,
@@ -22,6 +23,9 @@ export default function App() {
     respondApproval,
     releaseCheckpoint,
     clearCheckpoint,
+    askWhoChanged,
+    focusEvent,
+    clearAttribution,
   } = useHarness();
   const [draft, setDraft] = useState("");
 
@@ -74,6 +78,8 @@ export default function App() {
           onDraftChange={setDraft}
           onSend={() => void onSend()}
           canSend={canSend}
+          focusSeq={attributionFocus(state)}
+          onAsk={(file, line) => void askWhoChanged(file, line)}
         />
         <ToolsPanel tools={state.tools} />
         <ApprovalPanel approvals={openApprovals(state)} onRespond={(id, v) => void respondApproval(id, v)} />
@@ -82,6 +88,12 @@ export default function App() {
           history={state.checkpoint.history}
           onRelease={(id, next, text) => void releaseCheckpoint(id, next, text)}
           onClear={(id) => void clearCheckpoint(id)}
+        />
+        <AttributionPanel
+          answer={state.attribution.answer}
+          changes={recentChanges(state)}
+          onFocus={(seq) => focusEvent(seq)}
+          onClear={() => clearAttribution()}
         />
       </div>
     </main>
