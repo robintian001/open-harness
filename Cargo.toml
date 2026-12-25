@@ -10,6 +10,7 @@ members = [
     "crates/harness-security",
     "crates/harness-server",
     "crates/harness-plugin",
+    "crates/harness-orchestration",
     "crates/harness-cli",
 ]
 

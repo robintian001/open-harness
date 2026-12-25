@@ -1,0 +1,27 @@
+[package]
+name         = "harness-orchestration"
+version.workspace   = true
+edition.workspace   = true
+rust-version.workspace = true
+license.workspace   = true
+repository.workspace = true
+authors.workspace   = true
+publish.workspace   = true
+description         = "Multi-agent orchestration: sub-agents, teams, tasks, workflows, goals (§14, §30)."
+
+[dependencies]
+harness-core  = { workspace = true }
+
+async-trait = { workspace = true }
+futures     = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+tokio       = { workspace = true }
+tokio-util  = { workspace = true }
+tracing     = { workspace = true }
+
+[dev-dependencies]
+harness-llm   = { workspace = true }
+harness-tools = { workspace = true }
+tempfile      = { workspace = true }
