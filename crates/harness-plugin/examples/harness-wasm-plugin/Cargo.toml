@@ -1,0 +1,21 @@
+[package]
+name = "echo-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A wasm component is a shared library; `cargo component build` targets it.
+[lib]
+crate-type = ["cdylib"]
+
+# Detach from the host workspace: this guest is built only by the `wasm-plugin`
+# CI job (or `rebuild_fixture`), never by `cargo build --workspace`.
+[workspace]
+
+[dependencies]
+wit-bindgen = "0.42"
+
+[package.metadata.component]
+# Must match the WIT package in wit/harness-plugin.wit.
+package = "harness:plugin"
+target = { path = "wit" }

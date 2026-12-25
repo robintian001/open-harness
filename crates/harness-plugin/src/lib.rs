@@ -18,6 +18,12 @@ pub mod manifest;
 pub mod plugin_tool;
 pub mod static_plugin;
 
+#[cfg(feature = "wasm")]
+pub mod wasm;
+
+#[cfg(feature = "wasm")]
+pub use wasm::WasmPlugin;
+
 pub use capability::{validate, CapabilityGrant};
 pub use error::{PluginError, Result};
 pub use manifest::PluginManifest;

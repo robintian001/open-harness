@@ -1,0 +1,64 @@
+// Harness plugin component interface (§30, M4 PR-3).
+//
+// Ownership:
+//   * `host` is an interface implemented by the HOST and imported by the
+//     component. A plugin calls it to read credentials, emit events, log, and —
+//     during `setup` — to register its tools and subscribe to events (the
+//     "registration" seam). The host checks every call against the plugin's
+//     validated capability grant ("undeclared means denied").
+//   * `manifest` / `setup` / `run-tool` / `on-event` are exported by the GUEST
+//     and called by the host.
+//
+// All payloads cross the boundary as JSON strings so the ABI is stable across
+// wasmtime revisions; capability validation lives in
+// harness-plugin/src/capability.rs and is enforced by the host wrappers here.
+
+package harness:plugin@0.1.0;
+
+/// Host services a plugin may call, each gated by its capability grant.
+interface host {
+  /// Read a credential value. Returns `err("denied")` when the scope is not in
+  /// the plugin's grant, without ever touching the store.
+  read-credential: func(scope: string, key: string) -> result<option<list<u8>>, string>;
+
+  /// Publish a session event onto the bus. Returns `err` for any `kind` the
+  /// plugin did not subscribe to.
+  emit-event: func(kind: string, payload-json: string) -> result<_, string>;
+
+  /// Structured log line. The host forwards to `tracing` and applies secret
+  /// masking before it reaches any sink (§13).
+  log: func(level: string, message: string);
+
+  /// Declare a tool during `setup`. `parameters-json` is a JSON Schema for the
+  /// argument object. Returns `err` if the tool was not in the declared set.
+  register-tool: func(
+    name: string,
+    description: string,
+    parameters-json: string,
+    dangerous: bool,
+    network: bool,
+  ) -> result<_, string>;
+
+  /// Subscribe to an event `kind` (e.g. "tool/call@1") during `setup`. Returns
+  /// `err` if the kind was not declared.
+  subscribe: func(kind: string) -> result<_, string>;
+}
+
+/// The component a plugin must produce: `host` in, plugin lifecycle out.
+world harness-plugin {
+  import host;
+
+  /// JSON manifest with declared capabilities (§5.3).
+  export manifest: func() -> string;
+
+  /// Declare tools / subscriptions (via `host.register-tool` / `host.subscribe`).
+  export setup: func();
+
+  /// Invoke a registered tool by name with JSON arguments; returns JSON output.
+  /// A guest trap is isolated by the host into an execution error, never a crash
+  /// of the surrounding agent loop (§30 error isolation).
+  export run-tool: func(name: string, args-json: string) -> result<string, string>;
+
+  /// Deliver an event the plugin subscribed to (JSON-encoded session event).
+  export on-event: func(kind: string, event-json: string);
+}

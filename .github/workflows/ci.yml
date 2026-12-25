@@ -84,6 +84,26 @@ jobs:
         with:
           command: check bans licenses sources advisories
 
+  # The wasmtime component host is feature-gated (`wasm`) so the default suite
+  # never links it (§30, M4 PR-3). This job rebuilds the reference guest fixture
+  # from source (proving the committed echo_plugin.wasm is reproducible) and runs
+  # the live component tests: grant boundary, tool pipeline, error isolation.
+  wasm-plugin:
+    name: wasm plugin host (§30)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: install cargo-component
+        run: cargo install cargo-component --locked
+      - name: rebuild the guest fixture
+        run: cargo test -p harness-plugin --features wasm --test wasm -- --ignored rebuild_fixture
+      - name: run wasm host tests against the rebuilt fixture
+        run: cargo test -p harness-plugin --features wasm --test wasm
+
   # Architecture doc §35.2 rule: harness source must remain product-neutral.
   # Any literal `ADE` / `ade_` under crates/** fails the build.
   product-neutral:

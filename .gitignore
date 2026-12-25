@@ -1,5 +1,8 @@
 /target/
 **/*.rs.bk
+# wasm guest example: cargo-component regenerates these on every build
+/crates/harness-plugin/examples/*/src/bindings.rs
+/crates/harness-plugin/examples/*/target/
 /.harness/
 # scratch dirs used for manual CLI verification runs
 /.tmp-*/

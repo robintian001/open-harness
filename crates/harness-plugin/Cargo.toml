@@ -15,7 +15,7 @@ description         = "Replaceable plugin host: static registration + capability
 # pull the wasmtime tree.
 default = ["static"]
 static  = []
-wasm    = ["dep:wasmtime", "dep:wasmtime-wasi"]
+wasm    = ["dep:wasmtime"]
 
 [dependencies]
 harness-core    = { workspace = true }
@@ -33,8 +33,9 @@ uuid        = { workspace = true }
 ctor        = { workspace = true }
 
 # wasmtime component host — only compiled behind the `wasm` feature (§30, PR-3).
-wasmtime      = { version = "27", optional = true, default-features = false, features = ["component-model", "runtime", "std"] }
-wasmtime-wasi = { version = "27", optional = true }
+# Default features pull the optimizing runtime + component model; nothing in the
+# default (static-only) build links any of this.
+wasmtime = { version = "52", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
