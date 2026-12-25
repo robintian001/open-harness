@@ -4,7 +4,7 @@
  * routing, the auth handshake, JSON-RPC error mapping and `fetchToken`.
  */
 import { describe, expect, it, vi } from "vitest";
-import { HarnessClient, fetchToken, Codes } from "../src/index.js";
+import { HarnessClient, fetchToken, Codes, EVENT_KINDS } from "../src/index.js";
 import type { SocketLike } from "../src/index.js";
 
 /** A controllable fake socket that records outbound frames. */
@@ -243,6 +243,20 @@ describe("checkpoint method surface (§22.1, M6 PR-A)", () => {
     expect(err?.code).toBe(Codes.CheckpointWaiting);
     // 1011 is distinct from 1007 BUSY: the right reaction is release, not retry.
     expect(err?.code).not.toBe(Codes.Busy);
+  });
+});
+
+describe("event kind surface (§17.2, M6 PR-C)", () => {
+  it("carries the two kinds the harness speaks with its own voice", () => {
+    // `system/message@1` is how a compaction notice, a budget warning or a
+    // crash-recovery statement reaches the transcript; `session/end-seed@1` is the
+    // boundary a derived history stops at and the trailer of every export.
+    expect(EVENT_KINDS).toContain("system/message@1");
+    expect(EVENT_KINDS).toContain("session/end-seed@1");
+    // The list mirrors `EventPayload::KINDS` in harness-core — §36.4 diffs the two
+    // files, and the count is the early warning for a kind added on one side only.
+    expect(EVENT_KINDS).toHaveLength(24);
+    expect(new Set(EVENT_KINDS).size).toBe(EVENT_KINDS.length);
   });
 });
 

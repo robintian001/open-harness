@@ -50,7 +50,8 @@ pub use persist::{
 };
 pub use session::manager::SessionManager;
 pub use session::{
-    events_to_history, events_to_history_provenance, CompactionResolver, Session, TurnGuard,
+    events_to_history, events_to_history_provenance, is_end_seed, split_end_seed,
+    CompactionResolver, Session, TurnGuard,
 };
 
 /// M1 name for the session handle, kept so early consumers compile while they

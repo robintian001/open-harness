@@ -31,9 +31,11 @@ use sqlx::Row;
 use harness_core::chat::ChatMessage;
 use harness_core::checkpoint::{Checkpoint, CheckpointStatus, CheckpointStore};
 use harness_core::error::{CoreError, Result};
-use harness_core::event::payload::EventPayload;
+use harness_core::event::payload::{
+    Content, EventPayload, SystemMessagePayload, SystemMessageReason,
+};
 use harness_core::event::{frame, EventBuilder, SessionEvent};
-use harness_core::ids::{BranchId, CheckpointId, EventId, IntentId, ScopeId, SessionId};
+use harness_core::ids::{BranchId, CheckpointId, EventId, IntentId, MessageId, ScopeId, SessionId};
 use harness_core::persist::{
     find_dangling_turns, now_ms, EventDraft, Projection, RecoveryReport, SessionMeta,
     SessionPersistence, SessionStatus,
@@ -539,6 +541,12 @@ impl SessionPersistence for SqlitePersistence {
                 continue;
             }
             report.interrupted_turns += 1;
+            // One patch per dangling turn carries an `assistant/attempt@1` and a
+            // `turn/end@1`, so the turns closed are the ends, not the rows.
+            let closed_turns = repairs
+                .iter()
+                .filter(|e| matches!(e.payload, EventPayload::TurnEnd(_)))
+                .count();
             for repair in repairs {
                 let payload = repair.payload.clone();
                 let draft = EventDraft::from_event(&repair);
@@ -547,6 +555,26 @@ impl SessionPersistence for SqlitePersistence {
                 self.append(session, &repair.scope, payload, &draft).await?;
             }
             self.set_status(session, SessionStatus::Interrupted).await?;
+            // §17.2: the repair is also stated on the system channel. A reader of this
+            // log cannot tell an interrupted turn from one the model stopped on its
+            // own, so without this line the gap in the conversation is unexplainable
+            // to the next request — and §15.2 step 4 would be a silent edit of the
+            // history rather than a durable, visible one.
+            self.append(
+                session,
+                &meta.scope,
+                EventPayload::SystemMessage(SystemMessagePayload {
+                    message_id: MessageId::new(),
+                    content: Content::text(format!(
+                        "Recovered from an unclean shutdown: {} turn(s) closed as interrupted. \
+                         Work in progress may be incomplete; verify before continuing.",
+                        closed_turns
+                    )),
+                    reason: SystemMessageReason::Policy,
+                }),
+                &EventDraft::default(),
+            )
+            .await?;
         }
         // Step 2: the projection cache is only trustworthy against an intact
         // log, so every cached view is dropped and rebuilt on next read.

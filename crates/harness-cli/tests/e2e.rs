@@ -10,11 +10,12 @@ use std::process::Command;
 use std::sync::Arc;
 
 use harness_core::config::HarnessConfig;
+use harness_core::event::payload::EndSeedReason;
 use harness_core::event::{decode_line, EventPayload, SessionEvent};
 use harness_core::ids::{ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
 use harness_core::persist::SessionPersistence;
-use harness_core::session::Session;
+use harness_core::session::{history_hash, split_end_seed, Session};
 use harness_llm::MockAdapter;
 use harness_persist::{import_jsonl_file, InMemoryPersistence, SqlitePersistence};
 use harness_tools::{default_registry, RegistryInvoker};
@@ -53,30 +54,9 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     let kinds: Vec<&'static str> = out
         .events
         .iter()
-        .map(|e| match &e.payload {
-            EventPayload::UserMessage(_) => "user/message@1",
-            EventPayload::TurnStart(_) => "turn/start@1",
-            EventPayload::StepStart(_) => "step/start@1",
-            EventPayload::RequestContext(_) => "request/context@1",
-            EventPayload::RequestHeader(_) => "request/header@1",
-            EventPayload::AssistantMessage(_) => "assistant/message@1",
-            EventPayload::ToolCall(_) => "tool/call@1",
-            EventPayload::ToolResult(_) => "tool/result@1",
-            EventPayload::StepEnd(_) => "step/end@1",
-            EventPayload::TurnEnd(_) => "turn/end@1",
-            EventPayload::AssistantAttempt(_) => "assistant/attempt@1",
-            EventPayload::CompactionApply(_) => "compaction/apply@1",
-            EventPayload::ApprovalRequest(_) => "approval/request@1",
-            EventPayload::ApprovalDecision(_) => "approval/decision@1",
-            EventPayload::SubagentSpawn(_) => "subagent/spawn@1",
-            EventPayload::SubagentResult(_) => "subagent/result@1",
-            EventPayload::TeamAssign(_) => "team/assign@1",
-            EventPayload::WorkflowPhase(_) => "workflow/phase@1",
-            EventPayload::TaskState(_) => "task/state@1",
-            EventPayload::IntentVersioned(_) => "intent/version@1",
-            EventPayload::CheckpointHit(_) => "checkpoint/hit@1",
-            EventPayload::GoalState(_) => "goal/state@1",
-        })
+        // The payload union states its own wire kind (§17.2), which is what keeps this
+        // list from drifting the next time a kind lands.
+        .map(|e| e.payload.kind())
         .collect();
 
     // The M1 shape is a strict prefix of this sequence; step 2 re-enters
@@ -123,11 +103,30 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
     while let Some(ev) = decode_line(&mut reader).unwrap() {
         back.push(ev);
     }
+    // §17.2: an export is the log *plus* one seal frame that describes the file, so
+    // the round-trip comparison is against the log and the seal is checked apart.
+    let (back, seal) = split_end_seed(back);
     assert_eq!(back.len(), out.events.len());
     for (a, b) in back.iter().zip(out.events.iter()) {
         assert_eq!(a.seq, b.seq);
         assert_eq!(a, b);
     }
+    let seal = seal.expect("an export carries its own end seed");
+    let EventPayload::SessionEndSeed(seed) = &seal.payload else {
+        panic!("the trailing frame of an export must be the end seed");
+    };
+    assert_eq!(seed.seed_ref.reason, EndSeedReason::Exported);
+    assert_eq!(seed.seed_ref.last_seq, out.events.len() as u64);
+    // The seal addresses the frame just past the log it describes (§17.1).
+    assert_eq!(seal.seq, seed.seed_ref.last_seq + 1);
+    // `context_hash` is the derived history of the file, which a reader can only
+    // check against the live session if the two paths really agree (§19).
+    assert_eq!(
+        seed.seed_ref.context_hash.as_deref(),
+        Some(history_hash(&session.derive_history().await.unwrap()).as_str())
+    );
+    // Sealing an export must not close the session — the log stays open (§17.2).
+    assert!(!session.is_closed().await.unwrap());
 
     // The derived history is a replay of the log, not a hand-built list:
     // user input, assistant tool call, tool result, final assistant text.
@@ -231,15 +230,24 @@ fn cli_binary_chat_smoke() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("exported line is JSON"))
         .collect();
-    assert_eq!(events.len(), 15, "export must replay the whole turn");
+    // 15 turn events + the §17.2 seal frame.
+    assert_eq!(
+        events.len(),
+        16,
+        "export must replay the whole turn and seal it"
+    );
     assert_eq!(
         events
             .iter()
             .map(|e| e["seq"].as_u64().unwrap())
             .collect::<Vec<u64>>(),
-        (1..=15u64).collect::<Vec<u64>>(),
+        (1..=16u64).collect::<Vec<u64>>(),
         "exported seq must be dense and ordered"
     );
+    assert_eq!(events[14]["kind"], "turn/end@1");
+    assert_eq!(events[15]["kind"], "session/end-seed@1");
+    assert_eq!(events[15]["data"]["seed_ref"]["reason"], "exported");
+    assert_eq!(events[15]["data"]["seed_ref"]["last_seq"], 15);
 }
 
 /// §7-2: the default streaming path prints each event the moment it lands, but
@@ -393,11 +401,25 @@ async fn cli_session_cancel_closes_an_abandoned_turn() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("exported line is JSON"))
         .collect();
-    assert_eq!(events.len(), 4, "repairs must be persisted: {events:?}");
+    // §17.2: four repaired frames, the crash-recovery notice the store appended,
+    // and the export's own seal.
+    assert_eq!(events.len(), 6, "repairs must be persisted: {events:?}");
     assert_eq!(events[2]["kind"], "assistant/attempt@1");
     assert_eq!(events[2]["data"]["status"], "cancelled");
     assert_eq!(events[3]["kind"], "turn/end@1");
     assert_eq!(events[3]["data"]["status"], "interrupted");
+    assert_eq!(events[4]["kind"], "system/message@1");
+    assert_eq!(events[4]["data"]["reason"], "policy");
+    let recovery_note = events[4]["data"]["content"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        recovery_note.contains("Recovered from an unclean shutdown: 1 turn(s)"),
+        "the recovery notice must say what was repaired: {recovery_note}"
+    );
+    assert_eq!(events[5]["kind"], "session/end-seed@1");
+    assert_eq!(events[5]["data"]["seed_ref"]["reason"], "exported");
+    assert_eq!(events[5]["data"]["seed_ref"]["last_seq"], 5);
 }
 
 /// §5.4: `session export --out FILE` archives the frame stream, and that file is
@@ -480,6 +502,13 @@ async fn cli_exported_file_imports_back_event_for_event() {
         .unwrap();
     assert_eq!(report.imported as usize, stored.len(), "{}", note.trim());
     assert_eq!(report.dropped_bytes, 0, "the archive was intact");
+    // §17.4: nothing was lifted (the archive is current) and the seal frame is
+    // counted as a seal, not as an imported event.
+    assert_eq!(report.migrated, 0, "a current archive needs no migration");
+    assert_eq!(
+        report.sealed, 1,
+        "the archive's end seed must be recognised"
+    );
     let imported = fresh
         .read(sid.parse::<SessionId>().unwrap(), 0, None)
         .await

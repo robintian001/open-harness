@@ -162,6 +162,45 @@ pub struct UserMessagePayload {
     pub attachments: Vec<AttachmentRef>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemMessageReason {
+    /// A tool output carried as a system message, for providers without a native
+    /// tool role (§17.2; the enum position is reserved, the harness has no
+    /// producer for it yet — tool results ride `tool/result@1`).
+    ToolResult,
+    /// A segment the harness injects into the prompt: a compaction notice, a
+    /// restored-context banner (§12, §15.2).
+    PromptSegment,
+    /// A governance notice the operator, not the model, is the primary reader:
+    /// a budget warning, a crash-recovery statement (§12, §15.2).
+    Policy,
+}
+
+impl SystemMessageReason {
+    /// The wire spelling (§17.2 keeps its reason vocabulary in snake_case), for
+    /// renderers that must not depend on `{:?}` of an enum they do not own.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SystemMessageReason::ToolResult => "tool_result",
+            SystemMessageReason::PromptSegment => "prompt_segment",
+            SystemMessageReason::Policy => "policy",
+        }
+    }
+}
+
+/// `system/message@1` (§17.2): the carrier for text the harness itself puts into
+/// the conversation. Before this kind existed these messages were smuggled
+/// through `assistant/*` or dropped into the log as plain tracing, which made a
+/// replay unable to tell a model statement from a harness statement.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct SystemMessagePayload {
+    pub message_id: MessageId,
+    pub content: Content,
+    pub reason: SystemMessageReason,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub struct AssistantMessagePayload {
@@ -462,6 +501,49 @@ pub struct CheckpointHitPayload {
     pub next: Option<CheckpointNext>,
 }
 
+/// Why a session log was seeded shut (§17.2 `session/end-seed@1`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndSeedReason {
+    /// An export took its terminal frame; the durable log keeps running.
+    Exported,
+    /// `Session::close` ended the log; a replay stops here (§15.2).
+    Closed,
+}
+
+impl EndSeedReason {
+    /// Wire spelling, as above.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EndSeedReason::Exported => "exported",
+            EndSeedReason::Closed => "closed",
+        }
+    }
+}
+
+/// The reference §17.2's `session/end-seed@1` carries. It names *where the
+/// derived history ended* rather than copying it, so a reader can check its own
+/// fold against `context_hash` before trusting the seed (§19 snapshot
+/// consistency, §15.3).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct SeedRef {
+    /// Seq of the last event the seed's history covers (the seed itself is next).
+    pub last_seq: u64,
+    pub reason: EndSeedReason,
+    /// Hex digest over the derived history at `last_seq`; `None` when the writer
+    /// had no resolver for compaction summaries and therefore could not derive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_hash: Option<String>,
+}
+
+/// `session/end-seed@1` (§17.2): the seed a re-import or a replay stops at.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct EndSeedPayload {
+    pub seed_ref: SeedRef,
+}
+
 /// Goal lifecycle states (§14 goal state machine).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -529,6 +611,10 @@ pub enum EventPayload {
     IntentVersioned(IntentVersionPayload),
     #[serde(rename = "checkpoint/hit@1")]
     CheckpointHit(CheckpointHitPayload),
+    #[serde(rename = "system/message@1")]
+    SystemMessage(SystemMessagePayload),
+    #[serde(rename = "session/end-seed@1")]
+    SessionEndSeed(EndSeedPayload),
     #[serde(rename = "goal/state@1")]
     GoalState(GoalStatePayload),
 }
@@ -537,6 +623,40 @@ pub enum EventPayload {
 pub type IntentVersionRef = (IntentId, IntentVersion);
 
 impl EventPayload {
+    /// Every `kind` this build publishes on the wire (§17.2 / §17.3), at the
+    /// version producers actually write.
+    ///
+    /// Hand-maintained beside [`EventPayload::kind`] and pinned against the
+    /// schema-derived variant set by `payload::the_kind_list_matches_the_union`,
+    /// so a variant cannot join the union without joining §17.4's migration
+    /// table too.
+    pub const KINDS: &'static [&'static str] = &[
+        "turn/start@1",
+        "turn/end@1",
+        "step/start@1",
+        "step/end@1",
+        "user/message@1",
+        "assistant/message@1",
+        "assistant/attempt@1",
+        "tool/call@1",
+        "tool/result@1",
+        "request/header@1",
+        "request/context@1",
+        "compaction/apply@1",
+        "approval/request@1",
+        "approval/decision@1",
+        "subagent/spawn@1",
+        "subagent/result@1",
+        "team/assign@1",
+        "workflow/phase@1",
+        "task/state@1",
+        "intent/version@1",
+        "checkpoint/hit@1",
+        "system/message@1",
+        "session/end-seed@1",
+        "goal/state@1",
+    ];
+
     /// The stable wire `kind` tag for this payload (§17.2), e.g.
     /// `"turn/start@1"`. Lets in-process consumers (hooks, plugin dispatch)
     /// filter on the kind string without serializing the whole event.
@@ -563,9 +683,17 @@ impl EventPayload {
             EventPayload::TaskState(_) => "task/state@1",
             EventPayload::IntentVersioned(_) => "intent/version@1",
             EventPayload::CheckpointHit(_) => "checkpoint/hit@1",
+            EventPayload::SystemMessage(_) => "system/message@1",
+            EventPayload::SessionEndSeed(_) => "session/end-seed@1",
             EventPayload::GoalState(_) => "goal/state@1",
         }
     }
+}
+
+/// The published kind list as an owned iterator (§17.4's migration table reads it
+/// this way so it stays one hop from [`EventPayload::KINDS`]).
+pub fn all_kinds() -> Vec<&'static str> {
+    EventPayload::KINDS.to_vec()
 }
 
 #[cfg(test)]
@@ -700,5 +828,103 @@ mod tests {
     fn plugin_id_prefix_is_plug() {
         // Sanity that the new ids the events reference carry the right prefix.
         assert!(PluginId::new().to_string().starts_with("plug_"));
+    }
+
+    /// §17.2: the system channel is a message, so it carries a message id and the
+    /// §17.2 reason vocabulary (`tool_result` / `prompt_segment` / `policy`).
+    #[test]
+    fn system_message_roundtrips() {
+        roundtrip_kind(
+            EventPayload::SystemMessage(SystemMessagePayload {
+                message_id: MessageId::new(),
+                content: Content::text("session recovered from an unclean shutdown"),
+                reason: SystemMessageReason::Policy,
+            }),
+            "system/message@1",
+        );
+        let v = serde_json::to_value(SystemMessageReason::PromptSegment).unwrap();
+        assert_eq!(v, json!("prompt_segment"));
+    }
+
+    /// §17.2: the end seed is the derive stop marker, so its `last_seq` must survive
+    /// a round trip exactly.
+    #[test]
+    fn end_seed_roundtrips() {
+        roundtrip_kind(
+            EventPayload::SessionEndSeed(EndSeedPayload {
+                seed_ref: SeedRef {
+                    last_seq: 4127,
+                    reason: EndSeedReason::Exported,
+                    context_hash: Some("sha256:2f".into()),
+                },
+            }),
+            "session/end-seed@1",
+        );
+        roundtrip_kind(
+            EventPayload::SessionEndSeed(EndSeedPayload {
+                seed_ref: SeedRef {
+                    last_seq: 8,
+                    reason: EndSeedReason::Closed,
+                    context_hash: None,
+                },
+            }),
+            "session/end-seed@1",
+        );
+    }
+
+    /// `EventPayload::KINDS` is the input to §17.4's migration table, so it has to be
+    /// the union's own variant list and not a copy that rotted. The schema is derived
+    /// from the enum by `JsonSchema`, which makes it an independent witness: adding a
+    /// variant without a `KINDS` entry (or the reverse) fails here rather than in the
+    /// field.
+    #[test]
+    fn the_kind_list_matches_the_union() {
+        let schema = serde_json::to_value(schemars::schema_for!(EventPayload)).unwrap();
+        let mut derived: std::collections::BTreeSet<String> = Default::default();
+        collect_kinds(&schema, &mut derived);
+        let declared: std::collections::BTreeSet<String> = EventPayload::KINDS
+            .iter()
+            .map(|k| (*k).to_string())
+            .collect();
+        assert_eq!(
+            declared.len(),
+            EventPayload::KINDS.len(),
+            "KINDS has a duplicate"
+        );
+        assert_eq!(
+            derived, declared,
+            "§17.2/§17.3 kind list drifted from the EventPayload union"
+        );
+    }
+
+    /// Pull every `a/b@n`-shaped string out of the generated schema: schemars spells an
+    /// internally tagged enum's discriminator as a `const` (and, depending on the
+    /// version, an `enum`), so a recursive scan is the shape-stable way to read it.
+    fn collect_kinds(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+        const KIND_SHAPE: fn(&str) -> bool = |s: &str| {
+            let Some((name, version)) = s.rsplit_once('@') else {
+                return false;
+            };
+            name.contains('/')
+                && !name.contains('@')
+                && version.chars().all(|c| c.is_ascii_digit())
+                && !version.is_empty()
+        };
+        match v {
+            serde_json::Value::String(s) if KIND_SHAPE(s) => {
+                out.insert(s.clone());
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_kinds(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for item in map.values() {
+                    collect_kinds(item, out);
+                }
+            }
+            _ => {}
+        }
     }
 }

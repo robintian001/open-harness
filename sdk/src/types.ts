@@ -88,30 +88,45 @@ export interface CheckpointReleaseResult {
 /** The `transition` discriminator of a `checkpoint/hit@1` event (§22.1). */
 export type CheckpointTransition = "hit" | "released" | "cleared";
 
+/**
+ * Every event `kind` the server can put on the wire (§17.2/§17.3).
+ *
+ * This list is the mirror of `EventPayload::KINDS` in
+ * `crates/harness-core/src/event/payload.rs`; §36.4 carries the command that diffs the
+ * two. A kind the server publishes and this list lacks still typechecks — `SessionEvent.kind`
+ * is `EventKind | string` — but the timeline would render it unlabelled.
+ */
+export const EVENT_KINDS = [
+  "turn/start@1",
+  "turn/end@1",
+  "step/start@1",
+  "step/end@1",
+  "user/message@1",
+  "assistant/message@1",
+  "assistant/attempt@1",
+  "tool/call@1",
+  "tool/result@1",
+  "request/header@1",
+  "request/context@1",
+  "compaction/apply@1",
+  "approval/request@1",
+  "approval/decision@1",
+  "subagent/spawn@1",
+  "subagent/result@1",
+  "team/assign@1",
+  "workflow/phase@1",
+  "task/state@1",
+  "intent/version@1",
+  "checkpoint/hit@1",
+  // §17.2 (M6 PR-C): the harness's own channel, and the boundary a derived history
+  // stops at. `session/end-seed@1` also closes every `session/export` stream.
+  "system/message@1",
+  "session/end-seed@1",
+  "goal/state@1",
+] as const;
+
 /** The `kind` discriminator carried by every persisted session event (§17). */
-export type EventKind =
-  | "turn/start@1"
-  | "turn/end@1"
-  | "step/start@1"
-  | "step/end@1"
-  | "user/message@1"
-  | "assistant/message@1"
-  | "assistant/attempt@1"
-  | "tool/call@1"
-  | "tool/result@1"
-  | "request/header@1"
-  | "request/context@1"
-  | "compaction/apply@1"
-  | "approval/request@1"
-  | "approval/decision@1"
-  | "subagent/spawn@1"
-  | "subagent/result@1"
-  | "team/assign@1"
-  | "workflow/phase@1"
-  | "task/state@1"
-  | "intent/version@1"
-  | "checkpoint/hit@1"
-  | "goal/state@1";
+export type EventKind = (typeof EVENT_KINDS)[number];
 
 /** A decoded event frame pushed on the `session/event` notification (§17). */
 export interface SessionEvent {

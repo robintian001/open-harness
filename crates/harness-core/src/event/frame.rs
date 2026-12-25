@@ -21,15 +21,24 @@ pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 
 /// Encode one event into a fresh byte buffer suitable for `write_all`.
 pub fn encode_line(event: &SessionEvent) -> Result<Vec<u8>, FrameError> {
-    let json = serde_json::to_vec(event)?;
+    encode_json(&serde_json::to_vec(event)?)
+}
+
+/// Frame an already-serialised JSON body.
+///
+/// The mirror of [`decode_raw_line`]: §17.4's migration chain handles bodies the
+/// current `SessionEvent` deserialiser refuses — that refusal is the whole point of a
+/// version step — so the framing half of the codec has to be reachable without the
+/// typed half. Writers producing pre-envelope fixtures go through here.
+pub fn encode_json(json: &[u8]) -> Result<Vec<u8>, FrameError> {
     if json.len() > MAX_FRAME_LEN {
         return Err(FrameError::TooLarge(json.len()));
     }
-    let crc = crc32fast::hash(&json);
+    let crc = crc32fast::hash(json);
     let mut buf = Vec::with_capacity(8 + json.len() + 1);
     buf.extend_from_slice(&(json.len() as u32).to_be_bytes());
     buf.extend_from_slice(&crc.to_be_bytes());
-    buf.extend_from_slice(&json);
+    buf.extend_from_slice(json);
     buf.push(b'\n');
     Ok(buf)
 }
@@ -44,6 +53,18 @@ pub fn write_event<W: Write>(w: &mut W, event: &SessionEvent) -> Result<(), Fram
 /// bytes read), or a `FrameError` on any partial / corrupt frame — callers
 /// treat errors as "stop replaying here, truncate to previous good offset".
 pub fn decode_line<R: BufRead>(r: &mut R) -> Result<Option<SessionEvent>, FrameError> {
+    match decode_raw_line(r)? {
+        None => Ok(None),
+        Some(json) => Ok(Some(serde_json::from_slice(&json)?)),
+    }
+}
+
+/// Read one frame's JSON body, with the framing rules applied but no decoding.
+///
+/// Split out so a reader that does not stop at `@1` can run §17.4's migration chain
+/// on the bytes: the frame layer knows the body is intact (length + CRC32), which is
+/// exactly the distinction an importer needs between "old format" and "torn file".
+pub fn decode_raw_line<R: BufRead>(r: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
     let mut header = [0u8; 8];
     let status = fill_or_eof(&mut *r, &mut header)?;
     if status.got == 0 {
@@ -77,8 +98,7 @@ pub fn decode_line<R: BufRead>(r: &mut R) -> Result<Option<SessionEvent>, FrameE
     if !status.is_complete() || nl[0] != b'\n' {
         return Err(FrameError::MissingNewline);
     }
-    let event: SessionEvent = serde_json::from_slice(&json)?;
-    Ok(Some(event))
+    Ok(Some(json))
 }
 
 /// Convenience: read every intact event from a byte stream, stopping at the

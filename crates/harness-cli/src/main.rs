@@ -33,7 +33,7 @@ use harness_core::llm::{ChatChunk, LlmAdapter};
 use harness_core::loop_engine::{AgentLoop, TurnOptions, TurnUpdate};
 use harness_core::persist::SessionPersistence;
 use harness_core::session::manager::SessionManager;
-use harness_core::session::Session;
+use harness_core::session::{split_end_seed, Session};
 use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
 use harness_orchestration::{GoalTracker, Phase};
@@ -605,13 +605,17 @@ async fn run(
                 let bytes = mgr.export_jsonl(sid).await?;
                 // A frame is `[len][crc][json][nl]`, so the newline count is not
                 // the frame count — decode the stream to learn what round-trips.
-                let mut events = Vec::new();
+                let mut frames = Vec::new();
                 {
                     let mut reader = std::io::BufReader::new(std::io::Cursor::new(&bytes));
                     while let Some(ev) = decode_line(&mut reader).map_err(CoreError::Frame)? {
-                        events.push(ev);
+                        frames.push(ev);
                     }
                 }
+                // §17.2: the last frame is the export's own seal, which describes the
+                // file instead of the session. Counted apart, but still written out —
+                // an archive that lost it would no longer be checkable.
+                let (events, seal) = split_end_seed(frames);
                 // §18: exporting hands the whole durable log to whoever runs the
                 // command, so the read itself is an auditable action.
                 audit_cli(
@@ -619,7 +623,11 @@ async fn run(
                     &store,
                     kinds::SESSION_EXPORT,
                     &sid.to_string(),
-                    serde_json::json!({ "frames": events.len(), "bytes": bytes.len() }),
+                    serde_json::json!({
+                        "frames": events.len(),
+                        "sealed": seal.is_some(),
+                        "bytes": bytes.len(),
+                    }),
                 )
                 .await;
                 match out {
@@ -628,8 +636,9 @@ async fn run(
                     Some(path) => {
                         std::fs::write(&path, &bytes)?;
                         println!(
-                            "wrote {} frame(s) ({} bytes, every frame decoded back) to {}",
+                            "wrote {} frame(s){} ({} bytes, every frame decoded back) to {}",
                             events.len(),
+                            if seal.is_some() { " +1 end seed" } else { "" },
                             bytes.len(),
                             path.display()
                         );
@@ -640,6 +649,9 @@ async fn run(
                         let mut w = stdout.lock();
                         for ev in &events {
                             emit_json(ev, &mut w);
+                        }
+                        if let Some(seal) = &seal {
+                            emit_json(seal, &mut w);
                         }
                     }
                 }

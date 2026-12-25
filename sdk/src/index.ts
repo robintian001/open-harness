@@ -15,7 +15,7 @@ export type {
 export { fetchToken } from "./auth.js";
 export type { FetchLike, FetchTokenOptions } from "./auth.js";
 
-export { Codes } from "./types.js";
+export { Codes, EVENT_KINDS } from "./types.js";
 export type {
   ApiErrorCode,
   CheckpointClearResult,

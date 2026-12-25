@@ -61,8 +61,8 @@ use crate::event::payload::{
     AssistantAttemptPayload, AssistantMessagePayload, AttemptStatus, CheckpointHitPayload,
     CheckpointNext, CheckpointTransition, CompactionApplyPayload, Content, EventPayload,
     FinishReason, RequestContextPayload, RequestHeaderPayload, StepStartPayload, StepStatus,
-    ToolCallPayload, ToolCallRef, ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload,
-    TurnStartPayload, TurnStatus, UserMessagePayload,
+    SystemMessagePayload, SystemMessageReason, ToolCallPayload, ToolCallRef, ToolResultPayload,
+    ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
 };
 use crate::event::SessionEvent;
 use crate::hooks::{HookOutcome, HookPoint, HookRegistry};
@@ -996,6 +996,19 @@ impl AgentLoop {
                     format!("step budget ({}) exhausted", self.max_steps_per_turn),
                     false,
                 ));
+                // §17.2 `policy`: the cap is a configured limit rather than a model
+                // decision, so the next request is told about it on the system channel
+                // instead of finding the turn cut off with an unfinished tool call.
+                rec.emit(EventPayload::SystemMessage(SystemMessagePayload {
+                    message_id: MessageId::new(),
+                    content: Content::text(format!(
+                        "Turn stopped by the per-turn step budget of {}. Anything left to do \
+                         needs a narrower next request.",
+                        self.max_steps_per_turn
+                    )),
+                    reason: SystemMessageReason::Policy,
+                }))
+                .await?;
                 break;
             }
 
@@ -1456,6 +1469,21 @@ impl AgentLoop {
             range = ?(from, to),
             "compacted the derived history (§12)"
         );
+        // §17.2: the fold is also stated on the system channel, so the model is told
+        // in words that its context was shortened instead of only noticing a smaller
+        // history. `prompt_segment` is the honest reason — the message exists because
+        // of how this request was assembled, not because the user said anything.
+        rec.emit(EventPayload::SystemMessage(SystemMessagePayload {
+            message_id: MessageId::new(),
+            content: Content::text(format!(
+                "Context compacted: events {from}..{to} were folded into a summary, freeing \
+                 about {} tokens. Earlier detail may be missing; ask for a specific range if \
+                 you need it verbatim.",
+                plan.saved_tokens
+            )),
+            reason: SystemMessageReason::PromptSegment,
+        }))
+        .await?;
         Ok((session.derive_history().await?, true))
     }
 
@@ -1974,6 +2002,68 @@ mod tests {
 
     fn kinds(ev: &[SessionEvent]) -> Vec<&'static str> {
         ev.iter().map(|e| e.payload.kind()).collect()
+    }
+
+    /// §17.2 `system/message@1` with reason `policy`: the step cap is a configured
+    /// limit, so the log has to say so on the harness's own channel — a reader of the
+    /// next request (or of a replay) must be able to tell "the harness stopped this"
+    /// from "the model stopped talking".
+    #[tokio::test]
+    async fn a_turn_cut_off_by_the_step_budget_says_so_on_the_system_channel() {
+        let session = session().await;
+        let tcid = ToolCallId::new();
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![vec![
+                ChatChunk::ToolCallStart {
+                    tool_call_id: tcid,
+                    name: "fs.read".into(),
+                },
+                ChatChunk::ToolCallArgsDelta {
+                    tool_call_id: tcid,
+                    delta: "{\"path\":\"x.txt\"}".into(),
+                },
+                ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                ChatChunk::Done,
+            ]]),
+        });
+        let loop_engine =
+            AgentLoop::new(llm, Arc::new(FixedTools), &LlmConfig::default()).with_max_steps(1);
+        let out = loop_engine
+            .run_turn(&session, "read forever")
+            .await
+            .unwrap();
+        assert_eq!(out.status, TurnStatus::Error);
+        let err = out.events.iter().find_map(|e| match &e.payload {
+            EventPayload::TurnEnd(p) => p.error.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            err.map(|e| e.code),
+            Some(crate::error::codes::BUDGET_EXCEEDED)
+        );
+
+        let notes: Vec<&SessionEvent> = out
+            .events
+            .iter()
+            .filter(|e| matches!(e.payload, EventPayload::SystemMessage(_)))
+            .collect();
+        assert_eq!(
+            notes.len(),
+            1,
+            "one cap, one notice: {:?}",
+            kinds(&out.events)
+        );
+        let EventPayload::SystemMessage(note) = &notes[0].payload else {
+            unreachable!()
+        };
+        assert_eq!(note.reason, SystemMessageReason::Policy);
+        let body = note.content.as_text().unwrap_or_default();
+        assert!(body.contains("step budget of 1"), "{body}");
+        // The notice is conversation, not tracing: a derived history carries it.
+        let history = session.derive_history().await.unwrap();
+        assert!(history
+            .iter()
+            .any(|m| { m.role == crate::chat::Role::System && m.content.as_text() == Some(body) }));
     }
 
     /// The nth event of one kind, by wire name (§17.2).

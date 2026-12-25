@@ -191,6 +191,23 @@ fn summarize(payload: &EventPayload) -> String {
                 p.goal_id, p.from, p.to
             )
         }
+        // §17.2: the two kinds this round adds, rendered so a terminal reader can see
+        // the system channel and the history boundary instead of guessing from a gap.
+        EventPayload::SystemMessage(p) => format!(
+            "system/message@1    reason={} {}",
+            p.reason.as_str(),
+            truncate(p.content.as_text().unwrap_or(""), 60)
+        ),
+        EventPayload::SessionEndSeed(p) => format!(
+            "session/end-seed@1  {} last_seq={}{}",
+            p.seed_ref.reason.as_str(),
+            p.seed_ref.last_seq,
+            p.seed_ref
+                .context_hash
+                .as_deref()
+                .map(|h| format!(" hash={}", truncate(h, 12)))
+                .unwrap_or_default()
+        ),
     }
 }
 

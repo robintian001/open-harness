@@ -210,9 +210,18 @@ impl SessionManager {
         Ok(handle.is_some_and(|session| session.cancel()))
     }
 
-    /// JSONL export of one session (§24 `session/export`).
+    /// JSONL export of one session (§24 `session/export`), sealed with a
+    /// `session/end-seed@1` frame (§17.2).
+    ///
+    /// Goes through a handle because the seal states the history the stream derives.
+    /// A session this process cannot open — unknown id, foreign tenant — has no
+    /// handle to ask, and falls back to the raw backend export, which is what the
+    /// callers that already rejected such a session would have returned anyway.
     pub async fn export_jsonl(&self, id: SessionId) -> Result<Vec<u8>> {
-        self.store.export_jsonl(id).await
+        match self.get(id).await? {
+            Some(session) => session.export_jsonl().await,
+            None => self.store.export_jsonl(id).await,
+        }
     }
 
     /// §16 gate: may `conn` reach a session held in `target`? Off-tree this is

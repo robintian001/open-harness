@@ -172,6 +172,21 @@ impl EventId {
     }
 }
 
+impl ActorId {
+    /// Deterministic actor for a frame that predates the field (§17.4: a migration
+    /// step may fill a missing value, and the value must be the same on every
+    /// import — §19 pins replay stability, so a fresh random actor per read is not
+    /// allowed). Derived from the event's own address rather than minted.
+    ///
+    /// Only the `@0` identifier space is shared with a live id: this names the
+    /// *source log*, not a principal that can authenticate, so nothing here grants
+    /// or attributes agency beyond "this row came from an unlabelled import".
+    pub fn legacy_import(session: &str, seq: u64) -> Self {
+        let name = format!("open-harness://actor-legacy/{session}/{seq}");
+        Self(Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()))
+    }
+}
+
 impl ScopeId {
     /// M1 default single-tenant scope (see plan §六).
     pub fn default_local() -> Self {

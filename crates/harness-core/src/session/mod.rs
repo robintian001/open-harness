@@ -29,13 +29,14 @@ use crate::chat::{context_hash, ChatMessage};
 use crate::context::{estimate_history_tokens, UsageTracker};
 use crate::error::{CoreError, Result};
 use crate::event::payload::{
-    AssistantMessagePayload, CompactionApplyPayload, EventPayload, IntentVersionRef,
+    AssistantMessagePayload, CompactionApplyPayload, Content, EndSeedPayload, EndSeedReason,
+    EventPayload, IntentVersionRef, SeedRef, SystemMessagePayload, SystemMessageReason,
     ToolResultPayload, UserMessagePayload,
 };
-use crate::event::SessionEvent;
+use crate::event::{frame, SessionEvent};
 use crate::event_bus::EventBus;
-use crate::ids::{ContentRef, EventId, ScopeId, SessionId, TaskId};
-use crate::persist::{EventDraft, Projection, SessionPersistence, SessionStatus};
+use crate::ids::{ContentRef, EventId, MessageId, ScopeId, SessionId, TaskId};
+use crate::persist::{now_ms, EventDraft, Projection, SessionPersistence, SessionStatus};
 
 /// A session bound to a persistence backend.
 pub struct Session {
@@ -218,6 +219,78 @@ impl Session {
         self.store.latest_seq(self.id).await
     }
 
+    /// §17.2 `system/message@1`: put a message on the system channel.
+    ///
+    /// The three real producers are the harness talking to the model about the
+    /// conversation rather than inside it — a recovered crash, a budget warning, a
+    /// compaction note — and all three belong in the derived history, which is why
+    /// [`message_from`] folds this kind in as [`Role::System`]
+    /// ([`crate::chat::Role`]).
+    pub async fn append_system(
+        &self,
+        content: Content,
+        reason: SystemMessageReason,
+    ) -> Result<SessionEvent> {
+        self.append(EventPayload::SystemMessage(SystemMessagePayload {
+            message_id: MessageId::new(),
+            content,
+            reason,
+        }))
+        .await
+    }
+
+    /// §17.2 `session/end-seed@1`: the boundary a derived history stops at.
+    ///
+    /// `last_seq` / `context_hash` are read *before* the seed is appended, so the
+    /// seed describes the history the log held up to that point and not one that
+    /// includes its own marker.
+    pub async fn append_end_seed(&self, reason: EndSeedReason) -> Result<SessionEvent> {
+        let seed = self.build_end_seed(reason).await?;
+        self.append(seed).await
+    }
+
+    /// The seed payload for the log as it stands now, without writing it.
+    pub async fn build_end_seed(&self, reason: EndSeedReason) -> Result<EventPayload> {
+        let last_seq = self.latest_seq().await?;
+        let history = self.derive_history().await?;
+        Ok(EventPayload::SessionEndSeed(EndSeedPayload {
+            seed_ref: SeedRef {
+                last_seq,
+                reason,
+                context_hash: Some(history_hash(&history)),
+            },
+        }))
+    }
+
+    /// Close the session (§17.2): write the end seed that terminates the derived
+    /// fold, so later appends stay durable but are no longer part of the history.
+    ///
+    /// Idempotent — closing twice reports the seed that is already there rather than
+    /// appending a second boundary. `session_meta.status` is deliberately untouched:
+    /// §24 exposes three statuses and `closed` is not one of them, so closure lives in
+    /// the log, which is the truth (§5.1).
+    pub async fn close(&self) -> Result<SessionEvent> {
+        if let Some(existing) = self.find_end_seed().await? {
+            return Ok(existing);
+        }
+        self.append_end_seed(EndSeedReason::Closed).await
+    }
+
+    /// Whether the log carries a closing end seed.
+    pub async fn is_closed(&self) -> Result<bool> {
+        Ok(self.find_end_seed().await?.is_some())
+    }
+
+    /// The last `session/end-seed@1` in the log, if any.
+    async fn find_end_seed(&self) -> Result<Option<SessionEvent>> {
+        Ok(self
+            .read_all()
+            .await?
+            .into_iter()
+            .rev()
+            .find(|ev| matches!(ev.payload, EventPayload::SessionEndSeed(_))))
+    }
+
     /// The live event bus this session publishes onto (§5.1, §22, §24).
     pub fn event_bus(&self) -> &Arc<EventBus> {
         &self.bus
@@ -289,8 +362,46 @@ impl Session {
 
     /// Export the session's events as JSONL frames (§17.1 codec; a debug /
     /// migration format — the backend is the source of truth).
+    ///
+    /// The stream is sealed with a trailing `session/end-seed@1` frame (§17.2), so a
+    /// reader can tell a complete export from a partial one and can check the derived
+    /// history it is supposed to reproduce. The seed goes into the *export*, not into
+    /// the log: exporting a live session must not close it, and
+    /// [`import_events`](crate::persist) skips an `exported` seed for that reason.
     pub async fn export_jsonl(&self) -> Result<Vec<u8>> {
-        self.store.export_jsonl(self.id).await
+        self.export_jsonl_sealed(EndSeedReason::Exported).await
+    }
+
+    /// Export sealed with a seed of the caller's choosing.
+    ///
+    /// Encoded from the log rather than handed to the backend's exporter, because the
+    /// seed has to state what *this file* derives: `last_seq` is the last frame
+    /// written and `context_hash` is the history the stream folds to
+    /// ([`events_to_history`]). A reader can therefore check completeness and
+    /// reproduce the conversation without a database (§19 snapshot consistency).
+    pub async fn export_jsonl_sealed(&self, reason: EndSeedReason) -> Result<Vec<u8>> {
+        let events = self.read_all().await?;
+        let mut bytes = Vec::new();
+        for ev in &events {
+            bytes.extend(frame::encode_line(ev).map_err(CoreError::Frame)?);
+        }
+        let last_seq = events.last().map(|e| e.seq).unwrap_or(0);
+        let seed = EventPayload::SessionEndSeed(EndSeedPayload {
+            seed_ref: SeedRef {
+                last_seq,
+                reason,
+                context_hash: Some(history_hash(&events_to_history(&events))),
+            },
+        });
+        // A hand-built frame: the export is not an append, so the backend never
+        // assigns it a seq. It takes the address just past the log it seals, which is
+        // what makes re-importing an export land one event after the last real one.
+        let frame_event = crate::event::EventBuilder::new(last_seq + 1, now_ms(), self.id)
+            .scope(self.scope.clone())
+            .event_id(EventId::new())
+            .build(seed);
+        bytes.extend(frame::encode_line(&frame_event).map_err(CoreError::Frame)?);
+        Ok(bytes)
     }
 
     /// Derive the LLM-facing history (§5.1: the log is the truth, the history
@@ -313,10 +424,12 @@ impl Session {
         let tail = self.store.read(self.id, watermark, None).await?;
         // A compaction sitting past the watermark has not been folded in yet,
         // and applying it needs per-message provenance an incremental fold
-        // cannot carry — so it takes the full-replay path.
+        // cannot carry — so it takes the full-replay path. An end seed does too:
+        // it terminates the history, and an incremental fold has no way to say
+        // "and nothing after this" to a cache that keeps climbing (§17.2).
         if tail
             .iter()
-            .any(|ev| matches!(ev.payload, EventPayload::CompactionApply(_)))
+            .any(|ev| matches!(ev.payload, EventPayload::CompactionApply(_)) || is_end_seed(ev))
         {
             return self.rebuild_projection().await;
         }
@@ -346,7 +459,16 @@ impl Session {
         let events = self.store.read(self.id, 0, None).await?;
         let (history, seqs) = events_to_history_provenance(&events, self.compaction.as_deref());
         let latest = events.last().map(|e| e.seq).unwrap_or(0);
-        let projection = Projection::of(latest, history.clone());
+        // A closed log caches the boundary, not the end: keeping the watermark at the
+        // seed is what makes the next incremental read see the seed again and replay
+        // from scratch, so a cached projection can never fold in conversation that
+        // happened after the session ended (§19 cache/replay agreement).
+        let watermark = events
+            .iter()
+            .find(|ev| is_end_seed(ev))
+            .map(|ev| ev.seq)
+            .unwrap_or(latest);
+        let projection = Projection::of(watermark, history.clone());
         self.store.save_projection(self.id, &projection).await?;
         Ok((history, seqs))
     }
@@ -400,13 +522,35 @@ pub trait CompactionResolver: Send + Sync {
 /// `fold(∅, e₁..eₙ₊₁)`, which is what lets a cached projection and a cold
 /// replay agree. `compaction/apply@1` is skipped here — it rewrites earlier
 /// output, so [`Session::derive_history`] routes it through the full-replay
-/// path instead.
+/// path instead. `session/end-seed@1` ends the fold: the seed is the boundary a
+/// derived history stops at (§17.2), so anything after it stays durable but is
+/// no longer conversation.
 pub fn fold_into_history(history: &mut Vec<ChatMessage>, events: &[SessionEvent]) {
     for ev in events {
+        if is_end_seed(ev) {
+            break;
+        }
         if let Some(m) = message_from(ev) {
             history.push(m);
         }
     }
+}
+
+/// Whether an event is the §17.2 history boundary.
+pub fn is_end_seed(ev: &SessionEvent) -> bool {
+    matches!(ev.payload, EventPayload::SessionEndSeed(_))
+}
+
+/// Split an exported stream into its events and the §17.2 seal frame, if the exporter
+/// wrote one. A reader comparing an export against a log wants the events, not the
+/// trailer that describes them — which is why the CLI counts frames through here.
+pub fn split_end_seed(events: Vec<SessionEvent>) -> (Vec<SessionEvent>, Option<SessionEvent>) {
+    let mut events = events;
+    let seal = match events.last() {
+        Some(ev) if is_end_seed(ev) => events.pop(),
+        _ => None,
+    };
+    (events, seal)
 }
 
 /// The single message an event contributes to the derived history, if any.
@@ -448,6 +592,15 @@ fn message_from(ev: &SessionEvent) -> Option<ChatMessage> {
             tool_calls: Vec::new(),
             tool_call_id: Some(*tool_call_id),
         }),
+        // §17.2: the system channel is part of the conversation the model sees —
+        // a recovered crash, a budget warning and a compaction note all change what
+        // the next request says.
+        EventPayload::SystemMessage(SystemMessagePayload { content, .. }) => Some(ChatMessage {
+            role: crate::chat::Role::System,
+            content: content.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }),
         _ => None,
     }
 }
@@ -483,6 +636,11 @@ pub fn events_to_history_provenance(
     let mut history: Vec<ChatMessage> = Vec::new();
     let mut origin: Vec<u64> = Vec::new();
     for ev in events {
+        // §17.2: the end seed terminates the derived history, both for a closed
+        // session and for a sealed export being re-imported.
+        if is_end_seed(ev) {
+            break;
+        }
         match &ev.payload {
             EventPayload::CompactionApply(p) => {
                 apply_compaction(&mut history, &mut origin, ev.seq, p, resolver)
@@ -565,8 +723,8 @@ pub fn history_hash(history: &[ChatMessage]) -> String {
 mod tests {
     use super::*;
     use crate::event::payload::{
-        Content, FinishReason, ToolCallRef, ToolResultStatus, TurnCause, TurnEndPayload,
-        TurnStartPayload, TurnStatus,
+        Content, EndSeedReason, FinishReason, SystemMessagePayload, SystemMessageReason,
+        ToolCallRef, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus,
     };
     use crate::event::EventBuilder;
     use crate::ids::{AgentId, MessageId, ToolCallId, TurnId};
@@ -817,5 +975,107 @@ mod tests {
         .unwrap();
         s.set_status(SessionStatus::Idle).await.unwrap();
         assert_eq!(s.meta().await.unwrap().unwrap().status, SessionStatus::Idle);
+    }
+
+    /// §17.2 `system/message@1`: the harness's own statement belongs to the derived
+    /// history — as a system turn, which is the only way a replay can tell it apart
+    /// from something the model said.
+    #[tokio::test]
+    async fn a_system_message_folds_into_the_history_as_a_system_turn() {
+        let s = session().await;
+        s.append(EventPayload::UserMessage(UserMessagePayload {
+            message_id: MessageId::new(),
+            content: Content::text("go"),
+            attachments: Vec::new(),
+        }))
+        .await
+        .unwrap();
+        let note = s
+            .append_system(
+                Content::text("budget nearly spent"),
+                SystemMessageReason::Policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(note.payload.kind(), "system/message@1");
+        let back = s.read_all().await.unwrap();
+        assert!(matches!(
+            &back[1].payload,
+            EventPayload::SystemMessage(SystemMessagePayload {
+                reason: SystemMessageReason::Policy,
+                ..
+            })
+        ));
+        let history = s.derive_history().await.unwrap();
+        assert_eq!(history.len(), 2, "a system note is conversation context");
+        assert_eq!(history[1].role, crate::chat::Role::System);
+        assert_eq!(history[1].content.as_text(), Some("budget nearly spent"));
+        // And the cached fold agrees with a cold replay of the same log (§19).
+        assert_eq!(s.rebuild_projection().await.unwrap(), history);
+    }
+
+    /// §17.2 `session/end-seed@1`: the boundary a derived history stops at. Closing
+    /// is idempotent, the log keeps accepting writes, and neither path may fold in
+    /// text that arrived after the boundary.
+    #[tokio::test]
+    async fn closing_a_session_stops_the_history_but_not_the_log() {
+        let s = session().await;
+        for text in ["first", "second"] {
+            s.append(EventPayload::UserMessage(UserMessagePayload {
+                message_id: MessageId::new(),
+                content: Content::text(text),
+                attachments: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        }
+        assert!(!s.is_closed().await.unwrap());
+        let seed = s.close().await.unwrap();
+        assert_eq!(seed.seq, 3);
+        assert_eq!(seed.payload.kind(), "session/end-seed@1");
+        assert!(s.is_closed().await.unwrap());
+
+        // The seed describes the log it closes, not itself.
+        let EventPayload::SessionEndSeed(end) = &seed.payload else {
+            panic!("close must write an end seed")
+        };
+        assert_eq!(end.seed_ref.last_seq, 2);
+        assert_eq!(end.seed_ref.reason, EndSeedReason::Closed);
+        assert_eq!(
+            end.seed_ref.context_hash.as_deref(),
+            Some(history_hash(&s.replay(&s.read_all().await.unwrap()[..2])).as_str())
+        );
+
+        // Closing twice reports the boundary that exists instead of writing another.
+        let again = s.close().await.unwrap();
+        assert_eq!(again.event_id, seed.event_id);
+        assert_eq!(
+            s.read_all()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|ev| is_end_seed(ev))
+                .count(),
+            1
+        );
+
+        // A closed session is still durable — it is just no longer a conversation.
+        s.append(EventPayload::UserMessage(UserMessagePayload {
+            message_id: MessageId::new(),
+            content: Content::text("after the boundary"),
+            attachments: Vec::new(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(s.read_all().await.unwrap().len(), 4);
+        let incremental = s.derive_history().await.unwrap();
+        assert_eq!(incremental.len(), 2, "the seed ends the derived history");
+        assert_eq!(
+            s.rebuild_projection().await.unwrap(),
+            incremental,
+            "and a cached projection must not fold in what came after it (§19)"
+        );
+        // Nothing above changed the boundary: the session is closed, and stays closed.
+        assert!(s.is_closed().await.unwrap());
     }
 }

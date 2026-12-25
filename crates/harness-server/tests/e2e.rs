@@ -500,6 +500,24 @@ async fn session_export_round_trips_to_durable_events() {
         .collect();
     assert!(kinds.contains(&"turn/start@1".to_string()), "{kinds:?}");
     assert!(kinds.contains(&"turn/end@1".to_string()), "{kinds:?}");
+    // §17.2: the export arrives sealed, so a reader of the base64 alone can tell a
+    // complete archive from a partial one — over the wire exactly as on disk.
+    let frames: Vec<Json> = events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    let seal = frames.last().expect("an export is never empty");
+    assert_eq!(seal["kind"], "session/end-seed@1", "{kinds:?}");
+    assert_eq!(seal["data"]["seed_ref"]["reason"], "exported");
+    assert_eq!(
+        seal["data"]["seed_ref"]["last_seq"],
+        Json::from(kinds.len() as u64 - 1),
+        "the seal counts the frames it follows"
+    );
+    assert!(
+        seal["data"]["seed_ref"]["context_hash"].is_string(),
+        "the seal fingerprints the history the file derives: {seal}"
+    );
 }
 
 #[tokio::test]

@@ -18,7 +18,9 @@ suspension point (making error code 1011 reachable for the first time). The
 close-out round then follows: PR-A gave the three consumers (SDK / UI / CLI) the
 checkpoint surface and corrected the reconciliation ledger, PR-B landed §18
 observability — the new `harness-telemetry` crate plus a tamper-evident audit
-chain in `harness-persist`. For a
+chain in `harness-persist` — and PR-C completed §17.2 (the last two session event
+kinds, `system/message@1` and `session/end-seed@1`, both with real producers) and
+§17.4's payload migration chain as pure functions. For a
 code-as-truth list of what the protocol surface actually implements (15 of the
 §24 methods today), see **§36 (implementation-status reconciliation)**
 in `docs/harness-rust-architecture.md` — the design doc's "done" markers mean
@@ -281,6 +283,35 @@ adds a crate:
   online acceptance against a real collector, and audit export over the wire —
   §24.1 has no `audit/*` method, so reading a chain is a host-side call today.
 
+The third close-out PR (PR-C) finishes the event model itself — §17.2's two
+missing kinds and §17.4's replay-as-pure-function rule, with no new crate:
+
+- **`system/message@1`**: text the harness puts into the conversation in its own
+  voice now has a kind, and it folds into the derived history as a `Role::System`
+  turn. Three real producers, not fixtures: the compaction notice
+  (`reason=prompt_segment`), the per-turn step cap and the crash-recovery
+  statement (`reason=policy`). Before this, a replay could not tell a harness
+  statement from a model statement.
+- **`session/end-seed@1`**: the frame a derived history stops at. `Session::close`
+  writes it into the durable log (idempotent, and the log stays appendable);
+  `session/export` appends one to the *stream* only, because exporting must never
+  close a live session. Re-import drops the `exported` seal (counted as
+  `ImportReport.sealed`) and keeps a `closed` one as the boundary. The projection
+  cache parks its watermark at the seed, so §19's "cache == cold replay" still
+  holds after a close.
+- **§17.4 payload chain** (`harness-core::event`'s new `migrate` module): stepwise,
+  pure and additive. `@0 → @1` is real read compatibility — pre-§17.1 exports spell
+  kinds without `@n` and carry neither `branch` nor `scope`, so they do not
+  deserialize at all today. `@1 → @2` is *declared but unpublished*: renaming a
+  shipped kind is a wire break that owes a version bump (§35.3), so the chain can
+  produce the frame while no producer writes it. `harness-persist`'s import path now
+  runs the chain, and a frame that is intact but unreadable-by-version is a hard
+  error rather than a silent truncation.
+- **Kinds 22 → 24**, mirrored in `@open-harness/sdk` as an exported `EVENT_KINDS`
+  `as const` array (the §36.4 check diffs the two lists directly). No new RPC
+  method, no error-code change, and `SCHEMA_VERSION` stays **8** — this PR touches
+  payloads, not DDL.
+
 ## Build & Run
 
 Rust **1.94** is the MSRV (`workspace.package.rust-version`) — the floor the
@@ -370,15 +401,17 @@ otherwise) may appear under `crates/**` outside this README and `docs/`.
 M1–M5 are on `main` (tags `m1-complete` … `m5-complete`). Remaining roadmap items:
 
 - **M6** — after PR-1 (write isolation), PR-2 (trust-boundary validation +
-  SQL filtering) and PR-3 (event identity, DAG truth, `checkpoint_wait`), what
-  remains is protocol delivery rather than tenancy: the `intent/*` / `task/*` RPC
-  group (§31.3) — the envelope columns those methods would populate are being
-  written since PR-3, but no RPC reads them back yet; the §32 attribution index,
-  §33 gate runner and §34 replay engine, which PR-3 deliberately left out so each
-  can be validated against its own §20 performance target; a `SessionId` wire form
-  carrying its scope prefix (currently enforced by two runtime checks); and the
-  close-out bump to `0.6.0` (which is where `SessionLog` finally goes away and the
-  PR-3 API break is settled).
+  SQL filtering), PR-3 (event identity, DAG truth, `checkpoint_wait`) and the
+  close-out PR-A (checkpoint consumers), PR-B (§18 observability) and PR-C
+  (§17.2 event completion + §17.4 payload chain), what remains is protocol
+  delivery rather than tenancy: the `intent/*` / `task/*` RPC group (§31.3) — the
+  envelope columns those methods would populate are being written since PR-3, but
+  no RPC reads them back yet; the §32 attribution index, §33 gate runner and §34
+  replay engine, which PR-3 deliberately left out so each can be validated against
+  its own §20 performance target; a `SessionId` wire form carrying its scope prefix
+  (currently enforced by two runtime checks); and the close-out bump to `0.6.0`
+  (which is where `SessionLog` finally goes away, the PR-3 API break is settled, and
+  the §17.4 `@1 → @2` declaration is allowed to be published).
 - Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is
   reserved), Bundle packaging / OTA (§11), and further platform work.
 

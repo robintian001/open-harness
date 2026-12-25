@@ -9,8 +9,11 @@
 use std::sync::Arc;
 
 use harness_context::{ContextWiring, SpillStore};
+use harness_core::chat::Role;
 use harness_core::config::{CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig};
-use harness_core::event::payload::{Content, EventPayload, UserMessagePayload};
+use harness_core::event::payload::{
+    Content, EventPayload, SystemMessageReason, UserMessagePayload,
+};
 use harness_core::event::SessionEvent;
 use harness_core::ids::{MessageId, ScopeId, SessionId};
 use harness_core::llm::{ChatChunk, ToolSpec};
@@ -180,6 +183,55 @@ async fn an_over_budget_history_folds_exactly_once() {
         .as_text()
         .unwrap()
         .starts_with("[context summary]"));
+}
+
+/// §17.2: the fold is written twice on purpose — once as `compaction/apply@1` (the
+/// machine-readable record of which event range was replaced) and once as
+/// `system/message@1` with reason `prompt_segment`, the sentence the model is actually
+/// told. A replay that only had the first could not rebuild the request it was sent.
+#[tokio::test]
+async fn a_fold_also_leaves_a_system_message_where_it_shortened_the_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(
+        context(dir.path(), 400, CompactionPolicy::Basic),
+        vec![text_and_done()],
+    )
+    .await;
+    seed(&h.session, 30).await;
+    h.engine.run_turn(&h.session, "latest").await.unwrap();
+    let events = h.session.read_all().await.unwrap();
+
+    let notes: Vec<&SessionEvent> = events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::SystemMessage(_)))
+        .collect();
+    assert_eq!(notes.len(), 1, "one fold, one system note: {notes:?}");
+    let EventPayload::SystemMessage(note) = &notes[0].payload else {
+        unreachable!()
+    };
+    assert_eq!(note.reason, SystemMessageReason::PromptSegment);
+    assert_eq!(notes[0].payload.kind(), "system/message@1");
+    let body = note.content.as_text().unwrap_or_default();
+    assert!(body.starts_with("Context compacted: events "), "{body}");
+    // It rides directly after the fold it explains.
+    let fold_at = events
+        .iter()
+        .position(|e| matches!(e.payload, EventPayload::CompactionApply(_)))
+        .unwrap();
+    assert_eq!(notes[0].seq, events[fold_at].seq + 1);
+
+    // And the next request carries it as a system turn, which is the whole point of
+    // the kind: the model is told in words that its context was shortened.
+    let sent = h
+        .adapter
+        .last_request()
+        .expect("a request went out")
+        .messages;
+    assert!(
+        sent.iter()
+            .any(|m| m.role == Role::System && m.content.as_text() == Some(body)),
+        "the compacted note never reached the provider: {sent:?}"
+    );
 }
 
 #[tokio::test]

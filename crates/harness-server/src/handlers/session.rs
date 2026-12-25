@@ -176,7 +176,9 @@ pub async fn export(
         .map_err(core_err)?
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
     require_scope(&session, scope, state.config.auth.scope_tree)?;
-    let bytes = state.manager.export_jsonl(id).await.map_err(core_err)?;
+    // Through the handle, not the store: the stream is sealed with a
+    // `session/end-seed@1` frame that states what it derives (§17.2).
+    let bytes = session.export_jsonl().await.map_err(core_err)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(json!({ "session_id": id.to_string(), "format": "jsonl", "base64": b64 }))
 }

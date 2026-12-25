@@ -252,8 +252,14 @@ mod tests {
         assert_eq!(report.interrupted_turns, 1);
 
         let events = s.read(sid, 0, None).await.unwrap();
-        let last = events.last().unwrap();
-        match &last.payload {
+        // §17.2: recovery also writes a `system/message@1` after the repair, so the
+        // closing turn/end is the last *turn* event rather than the last frame.
+        let closed = events
+            .iter()
+            .rev()
+            .find(|e| matches!(e.payload, EventPayload::TurnEnd(_)))
+            .expect("recovery must close the dangling turn");
+        match &closed.payload {
             EventPayload::TurnEnd(p) => {
                 assert_eq!(p.turn_id, turn_id);
                 assert_eq!(p.status, TurnStatus::Interrupted);
@@ -266,7 +272,12 @@ mod tests {
             .find(|e| matches!(e.payload, EventPayload::AssistantAttempt(_)))
             .expect("recovery must record the cancelled attempt");
         assert_eq!(attempt.seq, 3);
-        assert_eq!(last.seq, 4);
+        assert_eq!(closed.seq, 4);
+        let notice = events
+            .iter()
+            .find(|e| matches!(e.payload, EventPayload::SystemMessage(_)))
+            .expect("recovery must state what it repaired (§17.2)");
+        assert_eq!(notice.seq, 5);
         assert_eq!(
             s.meta(sid).await.unwrap().unwrap().status,
             SessionStatus::Interrupted

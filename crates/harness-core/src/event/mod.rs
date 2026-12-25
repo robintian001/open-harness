@@ -1,20 +1,26 @@
 //! Event envelope (§17.1) + payload union (§17.2) + JSONL framing.
 
 pub mod frame;
+pub mod migrate;
 pub mod payload;
 
-pub use frame::{decode_line, encode_line, MAX_FRAME_LEN};
+pub use frame::{decode_line, encode_json, encode_line, MAX_FRAME_LEN};
+pub use migrate::{
+    decode_frame_line, detect_version, kind_version, kind_versions, migrate_chain, migrate_event,
+    migrate_frame, KindVersion, MigrationStep, PendingStep, CURRENT_VERSION, LEGACY_VERSION,
+};
 pub use payload::{
-    ApprovalActor, ApprovalDecisionPayload, ApprovalRequestPayload, ApprovalVerdict,
+    all_kinds, ApprovalActor, ApprovalDecisionPayload, ApprovalRequestPayload, ApprovalVerdict,
     AssistantAttemptPayload, AssistantMessagePayload, AttachmentRef, AttemptStatus,
     CheckpointHitPayload, CheckpointNext, CheckpointTransition, CompactionApplyPayload,
-    CompactionStrategy, Content, EventPayload, FinishReason, GoalStatePayload, GoalStatus,
-    IntentSource, IntentVersionPayload, IntentVersionRef, PhaseStatus, RequestContextPayload,
-    RequestHeaderPayload, StepEndPayload, StepStartPayload, StepStatus, SubagentHost, SubagentMode,
-    SubagentResultPayload, SubagentSpawnPayload, SubagentStatus, TaskStatePayload, TaskStatus,
-    TeamAssignPayload, ToolCallPayload, ToolCallRef, ToolResultPayload, ToolResultStatus,
-    TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
-    WorkflowPhasePayload,
+    CompactionStrategy, Content, EndSeedPayload, EndSeedReason, EventPayload, FinishReason,
+    GoalStatePayload, GoalStatus, IntentSource, IntentVersionPayload, IntentVersionRef,
+    PhaseStatus, RequestContextPayload, RequestHeaderPayload, SeedRef, StepEndPayload,
+    StepStartPayload, StepStatus, SubagentHost, SubagentMode, SubagentResultPayload,
+    SubagentSpawnPayload, SubagentStatus, SystemMessagePayload, SystemMessageReason,
+    TaskStatePayload, TaskStatus, TeamAssignPayload, ToolCallPayload, ToolCallRef,
+    ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus,
+    UserMessagePayload, WorkflowPhasePayload,
 };
 
 use crate::ids::{BranchId, EventId, IntentId, IntentVersion, ScopeId, SessionId, TaskId};

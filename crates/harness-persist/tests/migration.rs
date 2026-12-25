@@ -1,4 +1,5 @@
-//! Upgrading a database written before M6 PR-3 (§5.4, §15.2, §17.1).
+//! Upgrading a database written before M6 PR-3 (§5.4, §15.2, §17.1) and importing a
+//! payload log written before the current envelope (§17.4).
 //!
 //! The schema change is additive — `event_id` / `intent_id` / `intent_version`
 //! columns plus the `checkpoints` table — but additive changes fail in the quiet
@@ -18,20 +19,25 @@ use sqlx::sqlite::{
 use sqlx::Row;
 
 use harness_core::checkpoint::{Checkpoint, CheckpointStatus, CheckpointStore};
+use harness_core::event::frame::encode_json;
 use harness_core::event::payload::{
-    AssistantMessagePayload, Content, EventPayload, FinishReason, TurnCause, TurnStartPayload,
-    UserMessagePayload,
+    AssistantMessagePayload, Content, EndSeedPayload, EndSeedReason, EventPayload, FinishReason,
+    SeedRef, TurnCause, TurnStartPayload, UserMessagePayload,
 };
-use harness_core::event::SessionEvent;
+use harness_core::event::{EventBuilder, SessionEvent};
 use harness_core::ids::{
     ActorId, AgentId, BranchId, EventId, IntentId, IntentVersion, MessageId, ScopeId, SessionId,
     TaskId, TurnId,
 };
 use harness_core::persist::{EventDraft, SessionPersistence};
+use harness_core::session::{events_to_history, is_end_seed};
 use harness_persist::schema::{
     backfill_event_ids, migrate, MIGRATIONS, POST_MIGRATIONS, SCHEMA_VERSION,
 };
-use harness_persist::{now_ms, SqliteOptions, SqlitePersistence};
+use harness_persist::{
+    encode_all, import_jsonl_bytes, import_jsonl_file, now_ms, InMemoryPersistence, SqliteOptions,
+    SqlitePersistence,
+};
 
 /// The steps a pre-PR-3 database has applied: everything before the migration that
 /// adds `events.event_id`. Read off [`POST_MIGRATIONS`] so the fixture cannot drift
@@ -446,5 +452,207 @@ async fn a_colliding_identity_is_reported_not_absorbed() {
         store.resolve_event(sid, clash).await.unwrap(),
         Some(1),
         "the row that owned the id is untouched"
+    );
+}
+
+/// One frame of a pre-§17.1 export: no `@n` on the kind, no `branch`, no `scope`, no
+/// `event_id`. Built as JSON because no current binary can construct this shape — a
+/// `SessionEvent` only exists at the version its deserializer accepts, which is the
+/// gap §17.4's chain is for.
+fn v0_frame(seq: u64, sid: SessionId, kind: &str, data: serde_json::Value) -> Vec<u8> {
+    let body = serde_json::json!({
+        "seq": seq,
+        "ts": 1_700_000_000_000i64 + seq as i64,
+        "session_id": sid.as_uuid().to_string(),
+        "kind": kind,
+        "data": data,
+    });
+    encode_json(&serde_json::to_vec(&body).unwrap()).unwrap()
+}
+
+/// The acceptance condition for §17.4 stated as a test: an old log read into a new
+/// database derives the same conversation as the same session written natively. The
+/// chain has to be a real read path, not a helper only unit tests call.
+#[tokio::test]
+async fn a_v0_jsonl_import_lifts_every_frame_and_derives_the_same_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v0.jsonl");
+    let sid = SessionId::new();
+    let mut bytes = Vec::new();
+    bytes.extend(v0_frame(
+        1,
+        sid,
+        "user/message",
+        serde_json::json!({
+            "message_id": MessageId::new().as_uuid().to_string(),
+            "content": { "type": "text", "text": "read README.md" },
+        }),
+    ));
+    bytes.extend(v0_frame(
+        2,
+        sid,
+        "turn/start",
+        serde_json::json!({
+            "turn_id": TurnId::new().as_uuid().to_string(),
+            "agent_id": AgentId::new().as_uuid().to_string(),
+            "cause": "user_input",
+        }),
+    ));
+    bytes.extend(v0_frame(
+        3,
+        sid,
+        "assistant/message",
+        serde_json::json!({
+            "message_id": MessageId::new().as_uuid().to_string(),
+            "content": { "type": "text", "text": "hi" },
+            "finish_reason": "stop",
+        }),
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+
+    let store = SqlitePersistence::connect(SqliteOptions::in_memory())
+        .await
+        .unwrap();
+    let report = import_jsonl_file(&store, sid, &path).await.unwrap();
+    assert_eq!(report.imported, 3, "the whole v0 log reads in");
+    assert_eq!(
+        report.migrated, 3,
+        "and every frame is reported as lifted, not smuggled into `imported`"
+    );
+    assert_eq!(report.sealed, 0);
+    assert_eq!(report.dropped_bytes, 0, "the file was intact");
+
+    let back = store.read(sid, 0, None).await.unwrap();
+    assert_eq!(
+        back.iter().map(|e| e.payload.kind()).collect::<Vec<_>>(),
+        vec!["user/message@1", "turn/start@1", "assistant/message@1"],
+        "the chain rewrites the tag; a bare kind never reaches a reader"
+    );
+    for ev in &back {
+        assert_eq!(ev.branch.as_str(), "main", "@0 had no branch column");
+        assert_eq!(ev.scope, ScopeId::default_local());
+        assert!(
+            ev.event_id.is_some(),
+            "the store mints the identity a v0 frame never carried"
+        );
+    }
+
+    // The same three facts written by this binary, in a store of its own.
+    let scope = ScopeId::default_local();
+    let native = SqlitePersistence::connect(SqliteOptions::in_memory())
+        .await
+        .unwrap();
+    native.ensure_session(sid, scope.clone()).await.unwrap();
+    native
+        .append(sid, &scope, user("read README.md"), &EventDraft::default())
+        .await
+        .unwrap();
+    native
+        .append(sid, &scope, turn_start(), &EventDraft::default())
+        .await
+        .unwrap();
+    native
+        .append(sid, &scope, assistant("hi"), &EventDraft::default())
+        .await
+        .unwrap();
+
+    let lifted = events_to_history(&store.read(sid, 0, None).await.unwrap());
+    let current = events_to_history(&native.read(sid, 0, None).await.unwrap());
+    assert_eq!(lifted.len(), 2, "user text and assistant text");
+    assert_eq!(
+        lifted, current,
+        "a migrated log derives the same history as a native one"
+    );
+
+    // Replaying the same file again yields the same events: the steps are pure, so a
+    // second import cannot drift (§19 replay stability).
+    let again = SqlitePersistence::connect(SqliteOptions::in_memory())
+        .await
+        .unwrap();
+    let report2 = import_jsonl_file(&again, sid, &path).await.unwrap();
+    assert_eq!(report2.migrated, 3);
+    let shape = |ev: &SessionEvent| (ev.seq, ev.branch.as_str().to_string(), ev.payload.clone());
+    assert_eq!(
+        again
+            .read(sid, 0, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(shape)
+            .collect::<Vec<_>>(),
+        back.iter().map(shape).collect::<Vec<_>>()
+    );
+}
+
+/// A v0 frame naming a kind this binary does not know is refused, not guessed: an
+/// import that invented a payload would write facts the log never contained (§17.4
+/// "迁移是纯函数重放").
+#[tokio::test]
+async fn an_unknown_v0_kind_is_refused_rather_than_invented() {
+    let sid = SessionId::new();
+    let bytes = v0_frame(
+        1,
+        sid,
+        "quantum/state",
+        serde_json::json!({ "whatever": true }),
+    );
+    let store = InMemoryPersistence::new();
+    let err = import_jsonl_bytes(&store, sid, &bytes).await.unwrap_err();
+    assert!(
+        err.to_string().contains("unknown legacy kind"),
+        "the refusal must say which half failed: {err}"
+    );
+    assert_eq!(store.read(sid, 0, None).await.unwrap().len(), 0);
+}
+
+/// §17.2 through the importer: the `exported` seal describes the *file* and is dropped,
+/// the `closed` seed describes the session and survives — including its power to end the
+/// derived history of the target, which is what makes re-importing a closed session
+/// unable to resurrect it.
+#[tokio::test]
+async fn an_import_keeps_a_closed_seed_and_drops_the_export_seal() {
+    let sid = SessionId::new();
+    let scope = ScopeId::default_local();
+    let seed = |last_seq: u64, reason: EndSeedReason| {
+        EventPayload::SessionEndSeed(EndSeedPayload {
+            seed_ref: SeedRef {
+                last_seq,
+                reason,
+                context_hash: None,
+            },
+        })
+    };
+    let frame = |seq: u64, payload: EventPayload| {
+        EventBuilder::new(seq, now_ms(), sid)
+            .scope(scope.clone())
+            .build(payload)
+    };
+    let frames = vec![
+        frame(1, user("a")),
+        frame(2, assistant("b")),
+        frame(3, seed(2, EndSeedReason::Closed)),
+        frame(4, assistant("after the boundary")),
+        frame(5, seed(5, EndSeedReason::Exported)),
+    ];
+    let bytes = encode_all(&frames).unwrap();
+
+    let store = InMemoryPersistence::new();
+    let report = import_jsonl_bytes(&store, sid, &bytes).await.unwrap();
+    assert_eq!(
+        report.imported, 4,
+        "three facts plus the session's own seed"
+    );
+    assert_eq!(report.sealed, 1, "the export trailer is counted apart");
+    assert_eq!(
+        report.migrated, 0,
+        "a current-version file needs no lifting"
+    );
+
+    let back = store.read(sid, 0, None).await.unwrap();
+    assert_eq!(back.iter().filter(|e| is_end_seed(e)).count(), 1);
+    assert_eq!(
+        events_to_history(&back).len(),
+        2,
+        "the closed seed ends the history: what was appended after it stays durable but is not conversation"
     );
 }

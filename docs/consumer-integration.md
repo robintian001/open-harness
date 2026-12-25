@@ -233,7 +233,7 @@ pub struct SessionEvent {
 }
 ```
 
-**已支持的 payload kind**（22 类，M4 新增末四行八类编排事件）：
+**已支持的 payload kind**（24 类，M4 新增末四行八类编排事件；M6 PR-C 新增末行两类会话事件）：
 
 ```
 turn/start@1        turn/end@1
@@ -247,7 +247,15 @@ subagent/spawn@1    subagent/result@1     # M4 §14 子 agent
 team/assign@1       workflow/phase@1       # M4 §14 团队 / workflow DAG
 task/state@1        intent/version@1       # M4 §14 Task / Intent
 checkpoint/hit@1    goal/state@1           # M4 §14 检查点 / goal 状态机
+system/message@1    session/end-seed@1     # M6 PR-C §17.2：harness 自己的声音 / 历史边界
 ```
+
+> **M6 PR-C 新增两类的消费约束**：
+>
+> - `system/message@1` 会**真的出现在派生历史里**（一个 `Role::System` 轮），不再被冒充为 `assistant/*`。三个发出点：压缩提示（`reason=prompt_segment`）、每轮 step 上限截断（`reason=policy`）、崩溃恢复说明（`reason=policy`）。只按 `assistant/message@1` 记对话的客户端会漏句，按 kind 过滤时请含 `system/`。
+> - `session/end-seed@1` 是**终止边界，不是普通事件**：`Session::close` 写的 `reason=closed` seed 之后的事件仍可读，但不再折进派生历史；`session/export` 的导出流**末尾**多一帧 `reason=exported` 的 seed（它只封文件、不关会话，重新导入时 `harness-persist` 会丢弃并计入 `ImportReport.sealed`）。因此导出不再是「逐字节相同的一堆行」，而是「原行 + 1 帧 trailer」；自己写导入的客户端需跳过末尾 seed 才能保持旧行为。
+>
+> SDK 侧不再需要自己维护 kind 字面量：`@open-harness/sdk` 导出 `EVENT_KINDS`（24 项 `as const`，与 `EventPayload::KINDS` 同序），`EventKind` 由它派生。
 
 `assistant/attempt@1` 在重试 / 不可重试失败 / 取消三种时机发出；`compaction/apply@1` 只在历史超窗口预算时发出，默认 `window_tokens = 128_000` 下 mock 场景不会触发，因此消费者的金标准测试不必断言它们。
 
@@ -259,7 +267,7 @@ checkpoint/hit@1    goal/state@1           # M4 §14 检查点 / goal 状态机
 - `branch`：写入与读回双向可用（`EventDraft.branch`），但 **harness 仍不生产非 `main` 分支**（§34 未开工）。“分支已支持”的说法不实：只有通道，没有能力。
 - 解析 API：`Session::resolve_event(EventId) -> Result<Option<u64>>`（拿回 `seq`）；trait 级同名方法在各后端可用。
 
-**编码**：真源是 SQLite（`events` 表，主键 `(session_id, seq)`，WAL，另有 `WHERE event_id IS NOT NULL` 的 `(session_id, event_id)` 唯一部分索引）。JSONL 降级为导出 / 导入编解码：每行 `[u32 be len][u32 be crc32][json][0x0A]`，半写 / CRC 不符 → 截断到最后一个完整帧后再入库（§15）。消费方 UI 若要展示，读 `Session::read_all()` / `Session::subscribe()`，或 `harness_persist::{import_jsonl_file, decode_repair}`。
+**编码**：真源是 SQLite（`events` 表，主键 `(session_id, seq)`，WAL，另有 `WHERE event_id IS NOT NULL` 的 `(session_id, event_id)` 唯一部分索引）。JSONL 降级为导出 / 导入编解码：每行 `[u32 be len][u32 be crc32][json][0x0A]`，半写 / CRC 不符 → 截断到最后一个完整帧后再入库（§15）。消费方 UI 若要展示，读 `Session::read_all()` / `Session::subscribe()`，或 `harness_persist::{import_jsonl_file, decode_repair}`。**M6 PR-C 起**：导入走 §17.4 的 payload 重放链，`import_jsonl_file` 的回报多出两个计数器——`migrated`（被逐级 lift 的旧帧数）与 `sealed`（被丢弃的导出 trailer seed 数）；且错误语义变了：`CoreError::Frame(_)` 仍指「尾巴断了」（截断 + 计 `dropped_bytes`），而**其他错误现在意为「帧完好但版本不可读」→ 直接报错**，不再当流结束静默导入前缀（否则一个完好文件会被导入成 0 条仍返回 `Ok`）。
 
 ---
 
@@ -378,7 +386,7 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
 | 事件 `parent_event_id` | **M6 PR-3 已填真值**：loop 按 §17.1 规则表为每个 turn 事件写父，信封新增 `event_id`（后端铸造） | 轨迹 DAG 视图现在可直接消费 `parent_event_id` + `event_id`；仍只提供同会话内的父（跨会话子 agent 指向父会话事件 = §34，未开工） |
 | Scope 树（§16） | **M6 PR-1 + PR-2 已落地（版本仍 0.5.0）**：§27 API 落为 `ScopeId` 真实方法（含 `can_access(target, tree)` / `assert_access`）+ `[auth].scope_tree` 开关；scoped-create 使 manager 租户感知（`with_tenancy` / `create_in` / `open_in` / `get_in` / `list_in`），子 agent 会话继承父租户，MCP SSE 同步可见性规则；PR-2 后五个信任边界均经 `ScopeId::parse` 校验，且 SQLite 侧 `list_sessions_visible` 已下推 | 仍待后续 M6 PR：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、`SessionId` 带 scope 前缀的 wire 形态（现为运行时双校验）、scope 树的持久化索引；legacy 握手 `auth.params.scope` 已标 deprecated（M7 移除） |
-| 实现状态对账 | 架构稿 §36 是**唯一以代码为准**的清单（已更新至 v0.23 + M6 PR-A / PR-B 复核）：§24 已注册 **15/34** 个 RPC（PR-B **未新增方法**）；1001–1007 与 **1011** 可达，1008 / 1009 / 1010 / 1012 仍不可达；§32/§33/§34 仅设计定稿 | 对接前先看 §36，不要按架构稿的“✅ 已完成”估工作量（它指设计定稿）。M6 清账进度：**PR-A 已交付**（SDK/UI/CLI 的 checkpoint 消费面 + 账本修正，1011 在三个消费方均可触发与解除），**PR-B 已交付**（§18 三层：`harness-telemetry` crate + `harness-persist::AuditLog` 链式哈希；workspace 12 → **13 crates**，审计仍**无 wire 导出**——§24.1 无 `audit/*`，读链只有宿主内调用），**PR-D/E/F** 归因/门禁/重放（含 1012/1009/1010），**PR-G** `intent/*` `task/*` + `0.6.0` 收口；`update/*` 属 M7，本轮不补 |
+| 实现状态对账 | 架构稿 §36 是**唯一以代码为准**的清单（已更新至 v0.23 + M6 PR-A / PR-B / PR-C 复核）：§24 已注册 **15/34** 个 RPC（PR-B / PR-C **未新增方法**）；1001–1007 与 **1011** 可达，1008 / 1009 / 1010 / 1012 仍不可达；§32/§33/§34 仅设计定稿 | 对接前先看 §36，不要按架构稿的“✅ 已完成”估工作量（它指设计定稿）。M6 清账进度：**PR-A 已交付**（SDK/UI/CLI 的 checkpoint 消费面 + 账本修正，1011 在三个消费方均可触发与解除），**PR-B 已交付**（§18 三层：`harness-telemetry` crate + `harness-persist::AuditLog` 链式哈希；workspace 12 → **13 crates**，审计仍**无 wire 导出**——§24.1 无 `audit/*`，读链只有宿主内调用），**PR-C 已交付**（§17.2 的 `system/message@1` / `session/end-seed@1` 与 §17.4 的 payload 重放链：kind 22 → **24**，导出流末尾多一帧 trailer seed（破坏性的消费假设，见 §5），旧版 JSONL 现在能读），**PR-D/E/F** 归因/门禁/重放（含 1012/1009/1010），**PR-G** `intent/*` `task/*` + `0.6.0` 收口；`update/*` 属 M7，本轮不补 |
 | 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留后续 |
 | 压缩策略 | 只有 `BasicCompaction`（无 LLM、确定性折叠早期消息） | 需要语义摘要的消费者自带 `impl Compaction`；`ToolResultPrune` / `ImageOffload` 仅占枚举位 |
 | TS SDK（§26） | **M5 已发布**：`@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`）；**M6 PR-A** 补 `checkpointSet` / `checkpointClear` / `checkpointRelease`，包装方法与服务端已注册方法 15 : 15 对齐 | 浏览器 / Node / Tauri 均可直接依赖；`ui/` + `desktop/` 即用它。注意 `ReleaseNext`（请求三态）与 `ReleaseNextEcho`（回复只回显 `advance|hold`）故意不同型 |
@@ -432,3 +440,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | M6 PR-3 | 0.5.0（未 bump） | **协议兑现：事件身份 + DAG 真值 + `checkpoint_wait`**：信封新增 `event_id`（后端铸造）并由 loop 按 §17.1 规则表填 `parent_event_id`；`EventDraft` 取代 append 的 `parent` 形参（**破坏性**），`Session::append_with_parent` 移除；`branch` 读回修复；`Session` 归因槽 + orchestration 使 `task_id` / `intent_version` 有真值；JSONL 导入保留身份；迁移 V2/V3（`SCHEMA_VERSION` 5 → 7）+ `POST_MIGRATIONS` 回填；新 `harness-core::checkpoint` 与 `checkpoint/{set,clear,release}` 三个 RPC（12 → 15）；`agent/pre-checkpoint` 首次真实触发；**1011 首次可达**。本轮未新增 kind / 错误码，但含两处 Rust API 破坏（与 `SessionLog` 移除一并在 0.6.0 结算）；§5/§6/§8/§9/§10 同步，架构稿 v0.23 |
 | M6 PR-A | 0.5.0（未 bump） | **checkpoint 消费方最后一公里 + 账实修正**：SDK 新增 `checkpointSet` / `checkpointClear` / `checkpointRelease` 与 `CheckpointStatus` / `ReleaseNext` / `ReleaseNextEcho` 类型，`ApiErrorCode` 落为全表枚举（含 **1011**）；`ui/` 新增 `checkpoint` 状态切片——`session/send` 的 1011 与 `checkpoint/hit@1` 通知共同驱动挂起面板（继续 / 插入指令 / 停止），事件时间线新增 transition 徽标；CLI 新增 `checkpoint {arm,list,clear,release}` 子命令与挂起面板打印（以**事件日志为权威**判定“哪个会话停在哪个门”，故 `--next insert --text` 跳进程时降级为不带文本的推进）；账本修正：§36.2 的 CI 行 / `lib.rs` 行号 / 新增 §21 层叠行 / 表头基线，§36.3 第 3/4 项的失效因果，§36.4 新增可重跑复核命令，本档 §6/§7/§9 同步；**无服务端协议变更**（RPC 仍 15 个、kind 仍 22 个、schema 仍 7），仅消费面与文档；版本未 bump |
 | M6 PR-B | 0.5.0（未 bump） | **§18 可观测性三层**：新增第 13 个 crate `harness-telemetry`（`TelemetryPipeline::from_config` + `[telemetry]` 七字段（见架构稿 §29）；**默认 exporter 为 `none`**，只有 `otlp_endpoint` 存在才起 OTLP HTTP）；span 词表 `rpc → turn → step → tool` + `llm.request` / `compaction` / `approval` / `subagent.spawn` 与 12 个集中定义的 instrument 名；12 个指标均有真生产者（`record_event` 折叠 + 三个宿主）并被测试覆盖；core 侧只靠 `observability::UsageSink` trait 导出 token 数（`harness-core` 仍**零 OTel 依赖**）；审计落 `harness-persist`（迁移 **V8** `audit` 表 + `audit_no_update` / `audit_no_delete` 触发器 + 按 scope 分链的 SHA-256 链式哈希 + `verify_chain`），三个前门（server / MCP / CLI）均写；**无新增 RPC 方法（仍 15）与事件 kind（仍 22）**，`SCHEMA_VERSION` 7 → **8**（旧库原地升级、链从 genesis 重建）；审计**仍无 wire 导出**（§24.1 无 `audit/*`），消费者读链只能走宿主内调用；版本未 bump |
+| M6 PR-C | 0.5.0（未 bump） | **§17.2 两类事件 + §17.4 payload 重放链**：新增 `system/message@1`（`{message_id, content, reason}`，`reason` = `tool_result / prompt_segment / policy`）与 `session/end-seed@1`（`{seed_ref}`，`SeedRef = {last_seq, reason: exported / closed, context_hash?}`），kind **22 → 24**；两个新 kind 均有真生产者（压缩提示 / step 预算截断 / 崩溃恢复；`Session::close` 与 `session/export`）。**消费方可观察的三处行为变化**：（一）派生历史可能出现 `Role::System` 轮；（二）`session/export` 的 JSONL 末尾多一帧 `reason=exported` 的 seed（只封文件、不关会话），导入会丢弃它并计 `ImportReport.sealed`；（三）导入改走新的 `harness-core::event::migrate` 链（`@0 → @1` 为真实可读路径，`@1 → @2` 声明而未发布），`ImportReport` 新增 `migrated` / `sealed`，且「帧完好但版本不可读」由静默截断改为硬错误。SDK 侧 `EventKind` 改为由导出的 `EVENT_KINDS`（24 项 `as const`）派生。**无新增 RPC 方法（仍 15）**、错误码集合不变、`SCHEMA_VERSION` 仍 **8**（本轮只动 payload 层，不动 DDL）、版本未 bump；§5/§9 与架构稿 §17.2/§17.4/§36 同步 |
