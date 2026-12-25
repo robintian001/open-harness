@@ -16,16 +16,25 @@ use crate::handlers::Notifier;
 use crate::rpc::{jsonrpc_codes, ErrorObject};
 use crate::state::ServerState;
 
-pub async fn start(state: &ServerState, params: Json) -> Result<Json, ErrorObject> {
-    // An explicit id lets a client resume; otherwise mint a fresh session.
+pub async fn start(
+    state: &ServerState,
+    scope: &ScopeId,
+    params: Json,
+) -> Result<Json, ErrorObject> {
+    // An explicit id lets a client resume; otherwise mint a fresh session. Either
+    // way the session is created under the *connection's* tenant, never a
+    // client-declared scope (§16 scoped-create).
     let session = match params.get("session_id").and_then(|v| v.as_str()) {
         Some(raw) => {
             let id = parse_session_id(raw)?;
-            state.manager.open(id).await
+            state.manager.open_in(id, scope).await
         }
-        None => state.manager.create().await,
+        None => state.manager.create_in(scope).await,
     }
     .map_err(core_err)?;
+    // The manager already gated this; a mismatch here means that invariant broke,
+    // so refuse on the wire too rather than leaking the handle (§16).
+    require_scope(&session, scope, state.config.auth.scope_tree)?;
     Ok(json!({
         "session_id": session.id().to_string(),
         "scope": session.scope().to_string(),
@@ -34,13 +43,14 @@ pub async fn start(state: &ServerState, params: Json) -> Result<Json, ErrorObjec
 
 pub async fn get(state: &ServerState, scope: &ScopeId, params: Json) -> Result<Json, ErrorObject> {
     let id = required_session_id(&params)?;
+    // `get_in` answers SCOPE_DENIED for a session that exists under an
+    // unreachable tenant, so an outsider cannot probe which ids exist (§16).
     let session = state
         .manager
-        .get(id)
+        .get_in(id, scope)
         .await
         .map_err(core_err)?
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
-    require_scope(&session, scope)?;
     let meta = state
         .manager
         .store()
@@ -52,12 +62,11 @@ pub async fn get(state: &ServerState, scope: &ScopeId, params: Json) -> Result<J
 }
 
 pub async fn list(state: &ServerState, scope: &ScopeId) -> Result<Json, ErrorObject> {
-    let metas = state.manager.list().await.map_err(core_err)?;
-    // Tenancy read-isolation (§16): a connection only sees sessions in its own
-    // scope. Full scoped-create is an M6 item; this is the M5 starting surface.
-    let visible: Vec<_> = metas.iter().filter(|m| m.scope == *scope).collect();
+    // Tenancy isolation (§16): a connection only sees the sessions its scope may
+    // reach — exact match, or down the tree when `[auth].scope_tree` is on.
+    let visible = state.manager.list_in(scope).await.map_err(core_err)?;
     Ok(json!({
-        "sessions": visible.iter().map(|m| meta_json(m)).collect::<Vec<_>>(),
+        "sessions": visible.iter().map(meta_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -75,11 +84,10 @@ pub async fn send(
         .to_string();
     let session = state
         .manager
-        .get(id)
+        .get_in(id, scope)
         .await
         .map_err(core_err)?
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
-    require_scope(&session, scope)?;
 
     let engine = state.engine.clone();
     let mut handle = engine.start_turn(&session, &text);
@@ -107,8 +115,8 @@ pub async fn cancel(
     params: Json,
 ) -> Result<Json, ErrorObject> {
     let id = required_session_id(&params)?;
-    if let Some(session) = state.manager.get(id).await.map_err(core_err)? {
-        require_scope(&session, scope)?;
+    if let Some(session) = state.manager.get_in(id, scope).await.map_err(core_err)? {
+        require_scope(&session, scope, state.config.auth.scope_tree)?;
     }
     let cancelled = state.manager.cancel(id).await.map_err(core_err)?;
     Ok(json!({ "cancelled": cancelled }))
@@ -123,23 +131,25 @@ pub async fn export(
     let id = required_session_id(&params)?;
     let session = state
         .manager
-        .get(id)
+        .get_in(id, scope)
         .await
         .map_err(core_err)?
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
-    require_scope(&session, scope)?;
+    require_scope(&session, scope, state.config.auth.scope_tree)?;
     let bytes = state.manager.export_jsonl(id).await.map_err(core_err)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(json!({ "session_id": id.to_string(), "format": "jsonl", "base64": b64 }))
 }
 
-/// A `Session`'s scope must match the connection's tenancy partition; a
-/// mismatch is a cross-scope refusal (§16, §24.2 SCOPE_DENIED).
+/// A `Session`'s scope must be reachable from the connection's tenant (§16,
+/// §24.2 SCOPE_DENIED). Off by default this is exact equality; with
+/// `[auth].scope_tree` an ancestor may also reach down the scope tree (§27).
 pub fn require_scope(
     session: &Arc<harness_core::Session>,
     want: &ScopeId,
+    tree: bool,
 ) -> Result<(), ErrorObject> {
-    if session.scope() == *want {
+    if want.can_access(&session.scope(), tree) {
         Ok(())
     } else {
         Err(ErrorObject::new(
@@ -178,11 +188,12 @@ fn meta_json(m: &SessionMeta) -> Json {
     })
 }
 
-fn core_err(e: CoreError) -> ErrorObject {
+pub(crate) fn core_err(e: CoreError) -> ErrorObject {
     match e {
         CoreError::SessionNotFound(s) => ErrorObject::new(codes::SESSION_NOT_FOUND, s),
         CoreError::Busy => ErrorObject::new(codes::BUSY, "a turn is already running"),
         CoreError::UnknownTool(t) => ErrorObject::new(codes::TOOL_NOT_FOUND, t),
+        CoreError::ScopeDenied(s) => ErrorObject::new(codes::SCOPE_DENIED, s),
         other => ErrorObject::new(jsonrpc_codes::INTERNAL_ERROR, other.to_string()),
     }
 }

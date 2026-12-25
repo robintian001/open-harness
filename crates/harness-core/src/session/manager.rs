@@ -4,11 +4,16 @@
 //! `list()` reports what SQLite knows rather than scanning for `*.jsonl`. The
 //! map only holds *open* handles (their live event channels), which is why it
 //! is behind a `tokio::sync::Mutex` and never held across a store call.
+//!
+//! From M6 the manager is also tenancy-aware (§16): a session keeps the scope it
+//! was created under, the `*_in` entry points refuse to hand a handle to a
+//! tenant that cannot reach it, and the persisted row — not the caller's ask —
+//! is authoritative for that scope.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::event_bus::EventBus;
 use crate::ids::{ScopeId, SessionId};
 use crate::persist::{RecoveryReport, SessionMeta, SessionPersistence};
@@ -20,6 +25,12 @@ pub struct SessionManager {
     /// Shared fan-out bus so a server can subscribe once and receive events
     /// from every session it hosts (§5.1, §16 broadcast partition).
     bus: Arc<EventBus>,
+    /// Tenant the scope-less entry points (`open` / `create` / `get`) fall back
+    /// to, wired from `[auth].default_scope` by a hosting server (§16).
+    default_scope: ScopeId,
+    /// `[auth].scope_tree`: whether an ancestor scope may reach its descendants
+    /// (§27). Off keeps the M3/M5 exact-match rule.
+    scope_tree: bool,
     open: tokio::sync::Mutex<HashMap<SessionId, Arc<Session>>>,
 }
 
@@ -29,6 +40,8 @@ impl SessionManager {
             store,
             compaction: None,
             bus: Arc::new(EventBus::with_default_capacity()),
+            default_scope: ScopeId::default_local(),
+            scope_tree: false,
             open: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -40,6 +53,8 @@ impl SessionManager {
             store,
             compaction: None,
             bus,
+            default_scope: ScopeId::default_local(),
+            scope_tree: false,
             open: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -65,19 +80,68 @@ impl SessionManager {
         self
     }
 
-    /// Open an existing session or register a new one, reusing the in-process
-    /// handle if it is already cached.
+    /// Set the manager's tenancy (§16): the scope new sessions default to, and
+    /// whether ancestor scopes may reach descendant sessions (`[auth].scope_tree`,
+    /// §27). Same builder style as [`SessionManager::with_compaction_resolver`].
+    pub fn with_tenancy(mut self, default_scope: ScopeId, scope_tree: bool) -> Self {
+        self.default_scope = default_scope;
+        self.scope_tree = scope_tree;
+        self
+    }
+
+    /// Tenant used when a caller does not name one.
+    pub fn default_scope(&self) -> &ScopeId {
+        &self.default_scope
+    }
+
+    /// Whether scope-tree visibility is enabled (§27).
+    pub fn scope_tree(&self) -> bool {
+        self.scope_tree
+    }
+
+    /// Open an existing session or register a new one under the default tenant,
+    /// reusing the in-process handle if it is already cached.
     pub async fn open(&self, id: SessionId) -> Result<Arc<Session>> {
-        if let Some(existing) = self.open.lock().await.get(&id) {
-            return Ok(existing.clone());
+        self.open_in(id, &self.default_scope.clone()).await
+    }
+
+    /// Mint a fresh session id and open it under the default tenant.
+    pub async fn create(&self) -> Result<Arc<Session>> {
+        self.create_in(&self.default_scope.clone()).await
+    }
+
+    /// Mint a fresh session owned by `scope` (§16 scoped-create).
+    pub async fn create_in(&self, scope: &ScopeId) -> Result<Arc<Session>> {
+        self.open_in(SessionId::new(), scope).await
+    }
+
+    /// Open `id` as seen by a connection holding `conn` (§16).
+    ///
+    /// A session's tenant is fixed when it is created, so the persisted row wins
+    /// over the caller's ask: asking to open an existing `org/a` session as
+    /// `org/b` must not silently relabel it. `Session::open*` calls the
+    /// idempotent `ensure_session`, which would otherwise leave the handle's
+    /// scope disagreeing with the row behind it. A cached handle is gated too —
+    /// the cache is shared across tenants.
+    pub async fn open_in(&self, id: SessionId, conn: &ScopeId) -> Result<Arc<Session>> {
+        // Clone out of the map first: the lock must not span a store call.
+        let cached = self.open.lock().await.get(&id).cloned();
+        if let Some(existing) = cached {
+            self.reachable(conn, &existing.scope())?;
+            return Ok(existing);
         }
-        let mut session = Session::open_with_bus(
-            self.store.clone(),
-            id,
-            ScopeId::default_local(),
-            self.bus.clone(),
-        )
-        .await?;
+
+        let scope = match self.store.meta(id).await? {
+            Some(meta) => {
+                self.reachable(conn, &meta.scope)?;
+                meta.scope
+            }
+            // Unknown id: it belongs to the tenant that asked for it.
+            None => conn.clone(),
+        };
+
+        let mut session =
+            Session::open_with_bus(self.store.clone(), id, scope, self.bus.clone()).await?;
         if let Some(resolver) = self.compaction.clone() {
             session = session.with_compaction_resolver(resolver);
         }
@@ -86,18 +150,25 @@ impl SessionManager {
         Ok(session)
     }
 
-    /// Mint a fresh session id and open it.
-    pub async fn create(&self) -> Result<Arc<Session>> {
-        self.open(SessionId::new()).await
-    }
-
     /// Cached handle if this process has the session open, otherwise `None`.
     pub async fn get(&self, id: SessionId) -> Result<Option<Arc<Session>>> {
-        if let Some(existing) = self.open.lock().await.get(&id) {
-            return Ok(Some(existing.clone()));
+        self.get_in(id, &self.default_scope.clone()).await
+    }
+
+    /// [`SessionManager::get`] scoped to one connection's tenant (§16). A session
+    /// that exists under an unreachable tenant is an error rather than a miss, so
+    /// the caller answers `SCOPE_DENIED` instead of pretending it is gone.
+    pub async fn get_in(&self, id: SessionId, conn: &ScopeId) -> Result<Option<Arc<Session>>> {
+        let cached = self.open.lock().await.get(&id).cloned();
+        if let Some(existing) = cached {
+            self.reachable(conn, &existing.scope())?;
+            return Ok(Some(existing));
         }
         match self.store.meta(id).await? {
-            Some(_) => Ok(Some(self.open(id).await?)),
+            Some(meta) => {
+                self.reachable(conn, &meta.scope)?;
+                Ok(Some(self.open_in(id, conn).await?))
+            }
             None => Ok(None),
         }
     }
@@ -105,6 +176,13 @@ impl SessionManager {
     /// Every session the backend knows about, oldest first.
     pub async fn list(&self) -> Result<Vec<SessionMeta>> {
         self.store.list_sessions().await
+    }
+
+    /// Sessions visible to `conn` under this manager's tenancy rule (§16).
+    pub async fn list_in(&self, conn: &ScopeId) -> Result<Vec<SessionMeta>> {
+        self.store
+            .list_sessions_visible(conn, self.scope_tree)
+            .await
     }
 
     /// §15.2 crash recovery, run once at startup.
@@ -128,6 +206,18 @@ impl SessionManager {
     /// JSONL export of one session (§24 `session/export`).
     pub async fn export_jsonl(&self, id: SessionId) -> Result<Vec<u8>> {
         self.store.export_jsonl(id).await
+    }
+
+    /// §16 gate: may `conn` reach a session held in `target`? Off-tree this is
+    /// strict equality; with `[auth].scope_tree` an ancestor passes too (§27).
+    fn reachable(&self, conn: &ScopeId, target: &ScopeId) -> Result<()> {
+        if conn.can_access(target, self.scope_tree) {
+            Ok(())
+        } else {
+            Err(CoreError::ScopeDenied(format!(
+                "{conn} cannot reach a session in {target}"
+            )))
+        }
     }
 }
 
@@ -183,5 +273,147 @@ mod tests {
         assert!(mgr.open.lock().await.is_empty());
         // The session is still registered in the backend.
         assert!(mgr.get(id).await.unwrap().is_some());
+    }
+
+    // --- M6: scoped-create / tenancy (§16, §27) ---------------------------
+
+    fn tenanted(store: Arc<dyn SessionPersistence>, scope: &str, tree: bool) -> SessionManager {
+        SessionManager::new(store).with_tenancy(ScopeId::new(scope), tree)
+    }
+
+    /// `Arc<Session>` is not `Debug`, so `Result::unwrap_err` is unavailable on
+    /// the scoped entry points; pull the error out by hand.
+    fn expect_err<T>(r: Result<T>) -> CoreError {
+        match r {
+            Ok(_) => panic!("expected a scope denial"),
+            Err(e) => e,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_defaults_to_the_manager_tenant() {
+        let mgr = tenanted(Arc::new(InMemoryPersistence::new()), "org/team-a", false);
+        let session = mgr.create().await.unwrap();
+        assert_eq!(session.scope(), ScopeId::new("org/team-a"));
+        assert_eq!(
+            mgr.list().await.unwrap()[0].scope,
+            ScopeId::new("org/team-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_in_lands_in_the_requested_tenant() {
+        let mgr = manager();
+        let session = mgr.create_in(&ScopeId::new("org/team-b")).await.unwrap();
+        assert_eq!(session.scope(), ScopeId::new("org/team-b"));
+        // ... and it is what the backend recorded.
+        let meta = mgr.store().meta(session.id()).await.unwrap().unwrap();
+        assert_eq!(meta.scope, ScopeId::new("org/team-b"));
+    }
+
+    #[tokio::test]
+    async fn reopening_keeps_the_persisted_scope() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let id = tenanted(store.clone(), "org/a", false)
+            .create()
+            .await
+            .unwrap()
+            .id();
+
+        // A manager rooted elsewhere must not relabel the row it is reopening;
+        // `ensure_session` is idempotent, so without this the handle would
+        // disagree with the persisted scope and defeat the §16 gate.
+        let reopened = tenanted(store, "local/default", false)
+            .open_in(id, &ScopeId::new("org/a"))
+            .await
+            .unwrap();
+        assert_eq!(reopened.scope(), ScopeId::new("org/a"));
+    }
+
+    #[tokio::test]
+    async fn cross_tenant_open_and_get_are_denied() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let mgr = tenanted(store, "org/a", false);
+        let id = mgr.create().await.unwrap().id();
+        let foreign = ScopeId::new("org/b");
+
+        let err = expect_err(mgr.open_in(id, &foreign).await);
+        assert!(matches!(err, CoreError::ScopeDenied(_)), "{err}");
+        let err = expect_err(mgr.get_in(id, &foreign).await);
+        assert!(matches!(err, CoreError::ScopeDenied(_)), "{err}");
+        // An unknown id is still a miss, not a denial.
+        assert!(mgr
+            .get_in(SessionId::new(), &foreign)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_handles_are_gated_like_fresh_ones() {
+        let mgr = manager();
+        let tenant = ScopeId::new("org/a");
+        let id = mgr.create_in(&tenant).await.unwrap().id();
+        // Warm the shared cache as tenant a ...
+        assert_eq!(mgr.open_in(id, &tenant).await.unwrap().scope(), tenant);
+        // ... then reach for it as somebody else: the cache must not leak.
+        let err = expect_err(mgr.open_in(id, &ScopeId::new("org/b")).await);
+        assert!(matches!(err, CoreError::ScopeDenied(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tree_mode_lets_an_ancestor_reach_a_descendant() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let child = ScopeId::new("org/team-a");
+        let id = tenanted(store.clone(), "org/other", false)
+            .create_in(&child)
+            .await
+            .unwrap()
+            .id();
+        let parent = ScopeId::new("org");
+
+        // Off: an ancestor is just another tenant.
+        let strict = tenanted(store.clone(), "org", false);
+        assert!(matches!(
+            expect_err(strict.open_in(id, &parent).await),
+            CoreError::ScopeDenied(_)
+        ));
+
+        // On: the ancestor reaches down, but a sibling still cannot.
+        let treed = tenanted(store, "org", true);
+        assert_eq!(treed.open_in(id, &parent).await.unwrap().scope(), child);
+        assert!(matches!(
+            expect_err(treed.open_in(id, &ScopeId::new("orgx")).await),
+            CoreError::ScopeDenied(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_in_filters_by_the_visibility_rule() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let mgr = SessionManager::new(store);
+        for scope in ["org", "org/team-a", "org/team-b", "other"] {
+            mgr.create_in(&ScopeId::new(scope)).await.unwrap();
+        }
+        let ids = |metas: Vec<SessionMeta>| {
+            metas
+                .iter()
+                .map(|m| m.scope.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // Default manager: exact match only.
+        assert_eq!(
+            ids(mgr.list_in(&ScopeId::new("org")).await.unwrap()),
+            ["org"]
+        );
+        // With the tree on, `org` also sees its two descendants and nothing of
+        // `other`. `list()` itself stays unfiltered for admin paths.
+        let treed = mgr.with_tenancy(ScopeId::new("org"), true);
+        assert_eq!(
+            ids(treed.list_in(&ScopeId::new("org")).await.unwrap()),
+            ["org", "org/team-a", "org/team-b"]
+        );
+        assert_eq!(treed.list().await.unwrap().len(), 4);
     }
 }

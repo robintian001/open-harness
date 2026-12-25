@@ -5,11 +5,15 @@
 //! `msg_0182...` at API boundaries. String-backed ids (Scope / Branch / Model)
 //! wrap `String` transparently.
 
+use crate::error::ScopeError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 use uuid::Uuid;
+
+/// Deepest scope path §27 accepts (`tenant/product/…/session`).
+const MAX_SCOPE_SEGMENTS: usize = 8;
 
 macro_rules! newtype_uuid_id {
     ($name:ident, $prefix:literal) => {
@@ -155,6 +159,118 @@ impl ScopeId {
     pub fn default_local() -> Self {
         Self::new("local/default")
     }
+
+    /// Validate a scope path (§27): non-empty, no empty / leading / trailing
+    /// segments, each segment `[A-Za-z0-9._-]`, at most
+    /// [`MAX_SCOPE_SEGMENTS`] deep. Use this at trust boundaries (config,
+    /// verified claims); [`ScopeId::new`] stays infallible for internal use.
+    pub fn parse(s: &str) -> Result<Self, ScopeError> {
+        if s.is_empty() {
+            return Err(ScopeError::Invalid("scope is empty".into()));
+        }
+        if s.starts_with('/') || s.ends_with('/') {
+            return Err(ScopeError::Invalid(format!("{s}: leading or trailing '/'")));
+        }
+        let segments: Vec<&str> = s.split('/').collect();
+        if segments.len() > MAX_SCOPE_SEGMENTS {
+            return Err(ScopeError::Invalid(format!(
+                "{s}: {} segments, max {MAX_SCOPE_SEGMENTS}",
+                segments.len()
+            )));
+        }
+        for seg in &segments {
+            if seg.is_empty() {
+                return Err(ScopeError::Invalid(format!("{s}: empty segment")));
+            }
+            if !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(ScopeError::Invalid(format!(
+                    "{s}: segment {seg} has unsupported characters"
+                )));
+            }
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    /// The path split on segment boundaries (§27).
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        self.0.split('/')
+    }
+
+    /// First segment — the tenant (§27).
+    pub fn tenant(&self) -> Option<&str> {
+        self.0.split('/').next().filter(|s| !s.is_empty())
+    }
+
+    /// Second segment — the product under the tenant, if present (§27).
+    pub fn product(&self) -> Option<&str> {
+        self.0.split('/').nth(1)
+    }
+
+    /// Last segment, if the path is more than one level deep.
+    pub fn leaf(&self) -> Option<&str> {
+        let mut it = self.0.rsplit('/');
+        let last = it.next()?;
+        it.next().map(|_| last)
+    }
+
+    /// Number of path segments.
+    pub fn depth(&self) -> usize {
+        self.0.split('/').count()
+    }
+
+    /// Append one segment below this scope (§27).
+    pub fn child(&self, seg: &str) -> Self {
+        Self::new(format!("{}/{}", self.0, seg))
+    }
+
+    /// The scope one level up, or `None` at the root.
+    pub fn parent(&self) -> Option<Self> {
+        self.0.rsplit_once('/').map(|(head, _)| Self::new(head))
+    }
+
+    /// Segment-boundary prefix test, never a raw string prefix (§27): `acme/api`
+    /// is an ancestor of `acme/api/bot` but *not* of `acme/apix`. Equality is
+    /// handled by [`ScopeId::can_access`], not here.
+    pub fn is_ancestor_of(&self, other: &Self) -> bool {
+        match other.0.strip_prefix(self.0.as_str()) {
+            // The remainder must start a new, non-empty segment: `acme/api` is
+            // an ancestor of `acme/api/bot`, never of `acme/apix`.
+            Some(rest) => rest.starts_with('/') && rest.len() > 1,
+            None => false,
+        }
+    }
+
+    /// Reverse of [`ScopeId::is_ancestor_of`].
+    pub fn is_descendant_of(&self, other: &Self) -> bool {
+        other.is_ancestor_of(self)
+    }
+
+    /// Can a connection holding `self` reach `target` (§16)? Equality always
+    /// passes. Ancestors additionally pass when the scope tree is enabled
+    /// (`[auth].scope_tree`), so the default keeps M3/M5 exact-match semantics.
+    pub fn can_access(&self, target: &Self, tree: bool) -> bool {
+        self == target || (tree && self.is_ancestor_of(target))
+    }
+}
+
+/// §27 names the tree view `Scope`; it is the same newtype the wire already
+/// carries, so no second parallel type is introduced.
+pub type Scope = ScopeId;
+
+/// Free-function form of [`ScopeId::can_access`] (§27), for callers that want a
+/// `Result` (attribution's `scope_enforced`, RPC param checks).
+pub fn assert_access(owner: &ScopeId, target: &ScopeId, tree: bool) -> Result<(), ScopeError> {
+    if owner.can_access(target, tree) {
+        Ok(())
+    } else {
+        Err(ScopeError::Denied {
+            owner: owner.clone(),
+            target: target.clone(),
+        })
+    }
 }
 
 impl ModelId {
@@ -202,6 +318,82 @@ mod tests {
         assert_eq!(serde_json::to_string(&b).unwrap(), "\"main\"");
         let s = ScopeId::default_local();
         assert_eq!(s.as_str(), "local/default");
+    }
+
+    #[test]
+    fn scope_parse_accepts_paths_and_rejects_malformed_ones() {
+        for ok in ["local", "local/default", "acme/api/bot", "a.b_c-d/e"] {
+            assert!(ScopeId::parse(ok).is_ok(), "{ok} should parse");
+        }
+        for bad in [
+            "",
+            "/lead",
+            "trail/",
+            "double//slash",
+            "has space/x",
+            "emoji/\u{1f600}",
+            "a/b/c/d/e/f/g/h/i", // 9 segments > MAX_SCOPE_SEGMENTS
+        ] {
+            assert!(ScopeId::parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn scope_tree_exposes_segments_and_navigation() {
+        let s = ScopeId::new("acme/api/bot");
+        assert_eq!(s.segments().collect::<Vec<_>>(), ["acme", "api", "bot"]);
+        assert_eq!(s.tenant(), Some("acme"));
+        assert_eq!(s.product(), Some("api"));
+        assert_eq!(s.leaf(), Some("bot"));
+        assert_eq!(s.depth(), 3);
+        assert_eq!(s.parent().unwrap(), ScopeId::new("acme/api"));
+        assert_eq!(s.child("session-1"), ScopeId::new("acme/api/bot/session-1"));
+
+        let root = ScopeId::new("local");
+        assert_eq!(root.tenant(), Some("local"));
+        assert_eq!(root.product(), None);
+        assert_eq!(root.leaf(), None, "a single-segment path has no leaf");
+        assert_eq!(root.parent(), None);
+    }
+
+    #[test]
+    fn ancestor_matches_on_segment_boundaries() {
+        let org = ScopeId::new("acme/api");
+        assert!(org.is_ancestor_of(&ScopeId::new("acme/api/bot")));
+        assert!(
+            !org.is_ancestor_of(&ScopeId::new("acme/apix")),
+            "not a string prefix"
+        );
+        assert!(
+            !org.is_ancestor_of(&ScopeId::new("acme")),
+            "a parent is not an ancestor of its own parent"
+        );
+        assert!(
+            !org.is_ancestor_of(&org.clone()),
+            "equality is handled by can_access, not ancestry"
+        );
+        assert!(ScopeId::new("acme/api/bot").is_descendant_of(&org));
+    }
+
+    #[test]
+    fn can_access_is_strict_by_default_and_hierarchical_with_the_tree() {
+        let parent = ScopeId::new("acme/api");
+        let child = ScopeId::new("acme/api/bot");
+        let sibling = ScopeId::new("acme/apix");
+
+        // Default (scope_tree = false): M3/M5 exact-match semantics.
+        assert!(parent.can_access(&parent, false));
+        assert!(!parent.can_access(&child, false));
+        assert!(!child.can_access(&parent, false));
+
+        // Tree on: ancestors see descendants, never sideways or upward.
+        assert!(parent.can_access(&child, true));
+        assert!(!child.can_access(&parent, true));
+        assert!(!parent.can_access(&sibling, true));
+
+        assert!(assert_access(&parent, &child, true).is_ok());
+        let err = assert_access(&parent, &child, false).unwrap_err();
+        assert!(err.to_string().contains("acme/api"), "{err}");
     }
 
     #[test]

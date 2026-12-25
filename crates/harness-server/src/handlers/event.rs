@@ -12,7 +12,10 @@ use harness_core::event_bus::EventBus;
 use harness_core::ids::{ScopeId, SessionId};
 use serde_json::{json, Value as Json};
 
-use crate::handlers::{session::require_scope, Notifier};
+use crate::handlers::{
+    session::{core_err, require_scope},
+    Notifier,
+};
 use crate::rpc::{jsonrpc_codes, ErrorObject};
 use crate::state::ServerState;
 
@@ -33,13 +36,15 @@ pub async fn subscribe(
         )
     })?;
     // Refuse to mirror a session the caller cannot see (§16 scope partition).
+    // `get_in` gates on the connection's tenant; `require_scope` re-asserts it at
+    // the RPC boundary (§16 asks for a double check on every access).
     let session = state
         .manager
-        .get(id)
+        .get_in(id, scope)
         .await
-        .map_err(|e| ErrorObject::new(codes::SESSION_NOT_FOUND, e.to_string()))?
+        .map_err(core_err)?
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
-    require_scope(&session, scope)?;
+    require_scope(&session, scope, state.config.auth.scope_tree)?;
 
     spawn_forwarder(state.bus.clone(), id, notifier.clone());
     Ok(json!({ "session_id": id.to_string(), "subscribed": true }))

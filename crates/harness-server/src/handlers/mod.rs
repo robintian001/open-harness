@@ -38,8 +38,9 @@ impl Notifier {
     }
 }
 
-/// Route one decoded request to its handler. `scope` is the connection's
-/// tenancy partition (§16) used for cross-scope refusals.
+/// Route one decoded request to its handler. `scope` is the connection's tenant
+/// (§16): it decides which sessions the call may reach, and — for
+/// `session/start` — which tenant the new session is created under.
 pub async fn dispatch(
     state: &ServerState,
     notifier: &Notifier,
@@ -48,7 +49,7 @@ pub async fn dispatch(
     params: Json,
 ) -> Result<Json, ErrorObject> {
     match method {
-        "session/start" => session::start(state, params).await,
+        "session/start" => session::start(state, scope, params).await,
         "session/get" => session::get(state, scope, params).await,
         "session/list" => session::list(state, scope).await,
         "session/send" => session::send(state, scope, notifier, params).await,

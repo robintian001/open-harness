@@ -171,7 +171,9 @@ let out = handle.join().await?;   // 收尾：本轮真正的 TurnOutcome
 | 类型 / 函数 | 作用 |
 |---|---|
 | `HarnessConfig::load()` | defaults + `HARNESS_*` env 覆盖；M3 新增 `HarnessConfig::load_layered(profile, overrides)` 走§21 五层叠（defaults → profile TOML → user TOML → env → CLI） |
-| `SessionManager::{new, open, list, get, cancel, recover, export_jsonl}` | 会话生命周期；进程内缓存 `Arc<Session>` |
+| `SessionManager::{new, open, list, get, cancel, recover, export_jsonl}` | 会话生命周期；进程内缓存 `Arc<Session>`（M6 PR-1 后：默认租户由 `with_tenancy` 决定，缺省 `local/default`） |
+| `SessionManager::{with_tenancy, create_in, open_in, get_in, list_in}` | **M6 PR-1（仍 0.5.0）**：租户感知入口，嵌入式服务端按连接 scope 建/取会话（见下“租户与 scope 树”） |
+| `ScopeId::{parse, segments, tenant, product, leaf, depth, child, parent, is_ancestor_of, is_descendant_of, can_access}` + `assert_access(owner, target, tree)` | **M6 PR-1**：§27 scope 树 API；`Scope` 是 `ScopeId` 别名，序列化形式未变 |
 | `Session::{open, append, read_all, derive_history, subscribe, try_begin_turn, record_usage}` | 追加（seq/ts 由后端事务分配）+ 投影派生 + 事件广播 + BUSY 闸 |
 | `SessionPersistence`（trait） | 自带后端的桥接口；`SqlitePersistence` / `InMemoryPersistence` 已提供 |
 | `AgentLoop::{new, run_turn, start_turn, with_estimator, with_context, with_compaction, with_retry, with_system_prompt, with_max_steps}` | 三层状态机 + §12 预算 + §7-2 重试/取消 |
@@ -187,6 +189,24 @@ let out = handle.join().await?;   // 收尾：本轮真正的 TurnOutcome
 **自定义 LLM 后端**：`impl harness_core::llm::LlmAdapter for MyAdapter`，无需 fork `harness-llm`。
 
 **自定义持久化 / 压缩**：`impl SessionPersistence`（后端）或 `impl Compaction`（折叠策略），两者都由 core 定义，实现 crate 只是默认值。
+
+**租户与 scope 树（M6 PR-1，未 bump 版本）**：会话不再恒建在 `local/default`——`SessionManager` 现在携带默认租户与可见性规则，嵌入式宿主应把连接 scope 下推：
+
+```rust
+use harness_core::ids::ScopeId;
+use harness_core::session::manager::SessionManager;
+
+let manager = SessionManager::new(store)
+    // 默认租户 = [auth].default_scope；scope_tree = [auth].scope_tree（缺省 false = 严格相等）
+    .with_tenancy(ScopeId::new(cfg.auth.default_scope.clone()), cfg.auth.scope_tree);
+
+// 每个连接用它自己的租户（服务端从验签后的 claim 派生，不采信客户端自报）：
+let session = manager.create_in(&conn_scope).await?;         // 会话落在 conn_scope
+let resumed = manager.open_in(id, &conn_scope).await?;       // 已有会话以磁盘 scope 为准，不可达 → CoreError::ScopeDenied
+let visible = manager.list_in(&conn_scope).await?;           // 按可见性过滤（tree 开启后含后代）
+```
+
+自带 `impl SessionPersistence` 的后端免费获得租户过滤（`list_sessions_visible` 有默认实现），如需省 IO 可用 `WHERE` 覆盖；`ensure_session` 是幂等的（`ON CONFLICT DO NOTHING`），因此**不要用客户端传来的 scope 覆盖磁盘已有行的 scope**——`open_in` 已以 `session_meta.scope` 为权威。
 
 ---
 
@@ -239,6 +259,14 @@ M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下�
 
 > **M5 接入认证（§24.3、§16）**：新增 HTTP `POST /auth/token`（body `{subject, scope?}` → `{access_token, token_type:"Bearer", expires_in}`）由 server 自签发 JWT；`[auth].enforce=true` 时 `/ws` 与 `harness-mcp` 均要求携带 Bearer（握手 `auth` 帧或 `Authorization` 头），**连接租户 scope 仅从验签后的 claim 派生**（`scope`→`sub`→`default_scope`），不再采信客户端自报。`enforce=false` 保持 M3 的 `--token` 共享令牌 / `--insecure` 单租路径不变。kind / 错误码集合只增不改（M5 未新增协议 kind，仅拓展传输与认证层）。
 
+> **M6 PR-1 租户写隔离（§16、§27）**：`session/start` 按**连接租户**创建会话（scoped-create），响应体的 `scope` 就是真实归属（以前恒为 `local/default`）；`session/get|send|cancel|export|list` 与 `event/subscribe` 的闸门升级为层级可见感知。`[auth]` 新增一个键：
+>
+> | 键 | 类型 | 默认 | 语义 |
+> |---|---|---|---|
+> | `scope_tree` | `bool` | `false` | `true` 时父 scope 连接可读/写/订阅子 scope 的会话与事件（§27 段边界祖先判定）；`false` 保持 M3/M5 的严格相等语义 |
+>
+> 迁移提醒：M3 的 legacy 握手 `auth` 帧 `params.scope`（客户端自报租户）**已标 deprecated、M7 移除**：现在仍可用（命中会打一条 `WARN`），但它已不再是“自选分区”的手段而是真实建会话的租户，请改用 `[auth].enforce=true` + 签名 JWT。本 PR 未新增协议 kind / 错误码（跨租户仍回 `SCOPE_DENIED` 1003），持久化 schema 无需迁移。
+
 | 组 | 方法 | M3 | 计划里程碑 |
 |---|---|---|---|
 | Session | `session/start` `session/get` `session/list` `session/send` `session/cancel` `session/export` | **已实现** | — |
@@ -260,7 +288,7 @@ M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下�
 
 ## 7. SDK 计划签名（§26）
 
-M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-server` 二进制：`harness-server [--host] [--port] [--profile] [--token|--insecure]`），消费者可直接用任意 WebSocket 客户端按 §24 方法对接。**M5 起封装好的 TS SDK 包 `@open-harness/sdk` 已发布**（仓库顶层 `sdk/`，独立 npm 包、不进 cargo workspace）：`HarnessClient` 镜像上表方法（`sessionStart/get/list/send/cancel/export`、`eventSubscribe`、`toolsList/call`、`approvalRespond`、`healthPing`、`configGet`）+ `authenticate(token)` 握手，另提供 `fetchToken(baseUrl, {subject, scope})` 辅手获取 JWT；事件帧对齐 §17 的 22 类 kind。同一 SDK 被 `ui/`（React Web SPA）与 `desktop/`（Tauri v2 壳）共用。`harness-mcp` 另提供 MCP（JSON-RPC over HTTP + SSE）对外接入，最小子集 `initialize` / `tools/list` / `tools/call`，同样受 `[auth]` JWT 租户约束（手写帧实现，风格对齐 `harness-server/src/rpc.rs`；官方 `rmcp` 作为备选未引入）。**注意审批门（§13）**：`tools/call` 走的是与 WebSocket 完全相同的 §23 工具流水线，`[security].approval` 默认 `require_confirm`，而被门控的工具在 MCP 最小子集里没有 `approval/respond` 回通道——调用会挂到 `approval_timeout_secs`（缺省 300s）后按超时→Deny 收口。要让 MCP 客户端直接跑通门控工具，需把 `[security].approval` 设为 `auto_allow`（或等后续把审批通道桥接进 MCP）。§26 完整方法签名参考架构文档；本仓库不重复。
+M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-server` 二进制：`harness-server [--host] [--port] [--profile] [--token|--insecure]`），消费者可直接用任意 WebSocket 客户端按 §24 方法对接。**M5 起封装好的 TS SDK 包 `@open-harness/sdk` 已发布**（仓库顶层 `sdk/`，独立 npm 包、不进 cargo workspace）：`HarnessClient` 镜像上表方法（`sessionStart/get/list/send/cancel/export`、`eventSubscribe`、`toolsList/call`、`approvalRespond`、`healthPing`、`configGet`）+ `authenticate(token)` 握手，另提供 `fetchToken(baseUrl, {subject, scope})` 辅手获取 JWT；事件帧对齐 §17 的 22 类 kind。同一 SDK 被 `ui/`（React Web SPA）与 `desktop/`（Tauri v2 壳）共用。`harness-mcp` 另提供 MCP（JSON-RPC over HTTP + SSE）对外接入，最小子集 `initialize` / `tools/list` / `tools/call`，同样受 `[auth]` JWT 租户约束（手写帧实现，风格对齐 `harness-server/src/rpc.rs`；官方 `rmcp` 作为备选未引入）。**注意审批门（§13）**：`tools/call` 走的是与 WebSocket 完全相同的 §23 工具流水线，`[security].approval` 默认 `require_confirm`，而被门控的工具在 MCP 最小子集里没有 `approval/respond` 回通道——调用会挂到 `approval_timeout_secs`（缺省 300s）后按超时→Deny 收口。要让 MCP 客户端直接跑通门控工具，需把 `[security].approval` 设为 `auto_allow`（或等后续把审批通道桥接进 MCP）。§26 完整方法签名参考架构文档；本仓库不重复。**SSE 通知流的 scope 可见性（M6 PR-1）**：`/sse` 订阅按连接租户过滤，且受 `[auth].scope_tree` 控制——缺省只收本租户事件，开启后父租户可收后代租户事件（`EventBus::subscribe_scoped(scope, tree)`）；`tree=false` 时行为与 M5 逐字等价。
 
 ---
 
@@ -294,6 +322,17 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | 新增事件 kind | `approval/request@1`、`approval/decision@1` | 消费者可安全忽略未知 kind；金标准测试若严格等 kind 集合需同步 |
 | 配置层叠 | `HarnessConfig::load_layered(profile, cli_overrides)` 走§21 五层（figment） | `load()` 行为不变（仍 defaults + env）；新代码可选用 `load_layered` |
 
+**`0.5.0` 内的 M6 PR-1 变更清单（未 bump 版本，无 wire / schema 破坏）**
+
+| 变更 | M5 形态 | M6 PR-1 形态 | 迁移动作 |
+|---|---|---|---|
+| 会话归属 | `session/start` 恒建在 `local/default`，`auth.params.scope` 只影响读闸门 | 会话按**连接租户**创建（scoped-create） | 依赖“所有会话都在 default scope”的旧假设要改为按连接 scope 查询 |
+| legacy 握手自选租户 | `auth` 帧 `params.scope` 静默生效 | **已标 deprecated**（命中打一条 `WARN`，M7 移除） | 改用 `[auth].enforce=true` + 签名 JWT，租户 scope 只从 claim 派生 |
+| 层级可见 | 无（严格相等） | `[auth].scope_tree`（默认 `false` = 与 M3/M5 逐字等价） | 需要父租户可见后代时显式设 `true`，否则行为不变 |
+| 嵌入式 API | `SessionManager::{open, get, list}` | 追加 `with_tenancy` + `create_in/open_in/get_in/list_in`（旧方法委派到默认租户） | 服务端宿主下推连接 scope；`get_in` 对跨租户既有会话回 `CoreError::ScopeDenied`（RPC 1003）而非 `None` |
+| `SessionPersistence` 实现 | `list_sessions()` 全量 | 新增**带默认实现**的 `list_sessions_visible(scope, tree)` | 外部 impl / mock 无需改动；数据量大可选覆盖以走 SQL 过滤 |
+| 持久化 schema | `events.scope` / `session_meta.scope` 已 `TEXT NOT NULL` | 未改动（列、索引、`SCHEMA_VERSION` 与迁移链一致） | 无需迁移；老库 `local/default` 会话仍可读 |
+
 ---
 
 ## 9. 当前 M5 已知未收口项（供消费者预留）
@@ -303,7 +342,7 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | 投影性能 | 缓存路径达标（release 下 1 万事件 warm derive ≈ 13–21 ms，§20 门 100 ms）；**冷启动全量重放 ≈ 218 ms** 仍高于 §20 | 进程首次 `derive_history` 会走冷路径；消费者若想避开，自己保持 `session_projection` 不被 invalidate（或等 M8 的快照机制） |
 | `derive_history` 分支选择 | 仅线性主分支，`branch` 恒 `main` | 多分支重放（§34）落地前，消费者不要按 branch 过滤事件 |
 | 事件 `parent_event_id` | 写入通道已在 `Session::append_with_parent` 就绪，loop 仍不写 | 轨迹 DAG 视图在 §31.3-① 落地后才有意义 |
-| Scope 树（§16） | **M5 起步**：连接租户 scope 改由验签后的 JWT claim 派生（不再采信客户端自报）；`session/list` 按 scope 过滤，`session/get/send/...` 沿用 `require_scope` 读隔离；manager 打开的会话仍恒为默认 scope | 完整 scope 树 + scoped-create（manager 感知租户）+ 多级鉴权（§16）在 M6 落地；M5 不改变“manager 非 scope 感知”导致的写隔离边界 |
+| Scope 树（§16） | **M6 PR-1 已落地（版本仍 0.5.0）**：§27 API 落为 `ScopeId` 真实方法（含 `can_access(target, tree)` / `assert_access`）+ `[auth].scope_tree` 开关；scoped-create 使 manager 租户感知（`with_tenancy` / `create_in` / `open_in` / `get_in` / `list_in`），子 agent 会话继承父租户，MCP SSE 同步可见性规则 | 仍待后续 M6 PR：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、scope 树的持久化索引/SQL 优化、`SessionId` 带 scope 前缀的 wire 形态（现为运行时双校验）；legacy 握手 `auth.params.scope` 已标 deprecated（M7 移除） |
 | 工具审批（§13） | **M3 已使能**：流水线 `PipelineStage::Approval` 接通 `ApprovalEngine`，支持 `AutoAllow` / `RequireConfirm` / `Deny` + 超时 | 更细粒度的 per-rule 审批集（glob 模式 + 分工具 timeout）UI 留后续 |
 | 压缩策略 | 只有 `BasicCompaction`（无 LLM、确定性折叠早期消息） | 需要语义摘要的消费者自带 `impl Compaction`；`ToolResultPrune` / `ImageOffload` 仅占枚举位 |
 | TS SDK（§26） | **M5 已发布**：`@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`） | 浏览器 / Node / Tauri 均可直接依赖；`ui/` + `desktop/` 即用它 |
@@ -316,7 +355,7 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 
 ## 10. 参考位置
 
-- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.20
+- 架构文档：[`harness-rust-architecture.md`](./harness-rust-architecture.md) v0.21
   - §3 crate 布局 · §13 安全 · §14 数据结构 · §16 租户/Scope · §17 事件 · §21 配置 · §22 Agent Loop · §24 RPC · §26 SDK · §35 代码库边界
 - 源码入口：
   - 事件模型 [`crates/harness-core/src/event/mod.rs`](../crates/harness-core/src/event/mod.rs)
@@ -352,3 +391,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | M3 | 0.3.0 | 新增 `harness-security`（凭据加密 / 审批引擎 / 密钥遮蔽）与 `harness-server`（§24 JSON-RPC 2.0 over WebSocket，L2 就绪）；`EventBus` + `HookRegistry` 抽取；工具流水线 `approval` 阶段接通；figment 五层配置层叠（`load_layered`）+ CLI `--profile/--set`；事件新增 `approval/request@1` / `approval/decision@1`；§1/§2/§6/§7/§8/§9/§10 同步至 M3 |
 | M4 | 0.4.0 | 新增 `harness-plugin`（§5.3 静态注册宏 + 能力声明/校验，§30 wasmtime 组件宿主 behind `wasm` feature + WIT + 资源上限）与 `harness-orchestration`（§14 子 agent fork/spawn、团队 + Intent/Task、workflow DAG、goal 状态机）；core 新增 ids（Plugin/Workflow/Goal/Checkpoint/Actor）+ 八类编排事件 + `[plugins]/[orchestration]/[intent]` 配置段；CLI 新增 `plugin/agent/team/workflow/goal` 子命令；事件总数 14 → 22；§1/§2/§5/§9/§10 同步至 M4 |
 | M5 | 0.5.0 | **接入认证 + 前端形态**：core 新增 `[auth]` 段（`AuthConfig` / `JwtAlg`{Hmac/Ed25519/Rs256}，密钥只存 env 变量名）；`harness-server` 迁 JWT（`POST /auth/token` 自签发 + 握手验签，租户 scope 仅从验签后 claim 派生，`session/list` 按 scope 过滤），`enforce=false` 保留 `--token`/`--insecure` 单租路径；新 crate `harness-mcp`（HTTP/SSE MCP server，手写 JSON-RPC 子集 `initialize`/`tools/list`/`tools/call`，同受 `[auth]` 约束）；发布 `@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`）；`ui/` React SPA（Vite，消费 SDK）；`desktop/` Tauri v2 壳（独立 cargo 工程，根 workspace `exclude`）；未新增协议 kind / 错误码（仅拓展认证与传输层）；§1/§6/§7/§9/§10 同步至 M5 |
+| M6 PR-1 | 0.5.0（未 bump） | **租户写隔离**：§27 scope 树落为 `ScopeId` 真实 API（`parse`/`segments`/`tenant`/`product`/`leaf`/`depth`/`child`/`parent`/`is_ancestor_of`/`is_descendant_of`/`can_access` + `assert_access`，`Scope = ScopeId` 别名）与 `ScopeError` / `CoreError::ScopeDenied`；`[auth].scope_tree`（默认 `false`）；**scoped-create**：`session/start` 按连接租户建会话，`SessionManager::with_tenancy` + `create_in/open_in/get_in/list_in`（磁盘 `session_meta.scope` 为权威，修复幂等 `ensure_session` 下的绕过），`SessionPersistence::list_sessions_visible` 默认实现；`EventBus::subscribe_scoped(scope, tree)` + MCP SSE 接入；`harness-orchestration` 子会话继承父租户；legacy 握手 `auth.params.scope` 标 deprecated（M7 移除）；**无协议变更**（kind / 错误码 / wire 形式 / 持久化 schema 均未动）、版本未 bump；§4/§6/§7/§9/§10 同步 |

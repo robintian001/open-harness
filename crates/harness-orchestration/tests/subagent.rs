@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::config::{LlmConfig, OrchestrationConfig};
+use harness_core::error::CoreError;
 use harness_core::event::payload::{EventPayload, SubagentMode, SubagentStatus};
-use harness_core::ids::AgentId;
+use harness_core::ids::{AgentId, ScopeId};
 use harness_core::llm::{ChatChunk, ChatRequest, ChunkStream, LlmAdapter, LlmError};
 use harness_core::loop_engine::AgentLoop;
+use harness_core::persist::InMemoryPersistence;
+use harness_core::session::manager::SessionManager;
 use harness_llm::MockAdapter;
 use harness_orchestration::{OrchestrationError, SubAgentCoordinator};
 use harness_tools::{RegistryInvoker, ToolRegistry};
@@ -186,6 +189,124 @@ async fn concurrency_cap_rejects_second_agent() {
     let _ = gate_tx.send(());
     let ares = a.await.unwrap().unwrap();
     assert_eq!(ares.status, SubagentStatus::Completed);
+}
+
+/// A manager tenanted as `scope`, so sub-agent sessions can be checked against
+/// a tenant other than the `local/default` fallback (§16).
+fn tenanted(scope: &str, tree: bool) -> Arc<SessionManager> {
+    Arc::new(
+        SessionManager::new(Arc::new(InMemoryPersistence::new()))
+            .with_tenancy(ScopeId::parse(scope).unwrap(), tree),
+    )
+}
+
+/// §16: a forked child belongs to its parent's tenant, not the store default.
+#[tokio::test]
+async fn subagent_inherits_parent_scope() {
+    let tenant = ScopeId::parse("org/team-a").unwrap();
+    let engine = engine_from(Arc::new(MockAdapter::new(vec![
+        text_turn("parent answer"),
+        text_turn("child answer"),
+        text_turn("spawned answer"),
+    ])));
+    // The manager's default tenant is deliberately *not* the one under test.
+    let manager = tenanted("local/default", false);
+    let coord = SubAgentCoordinator::new(manager.clone(), engine.clone(), cfg(2, 4))
+        .with_scope(tenant.clone());
+
+    let parent_sess = manager.create_in(&tenant).await.unwrap();
+    engine
+        .run_turn(&parent_sess, "hello from parent")
+        .await
+        .unwrap();
+    assert_eq!(parent_sess.scope(), tenant);
+
+    let res = coord
+        .fork(
+            &parent_sess,
+            AgentId::new(),
+            "child task",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, SubagentStatus::Completed);
+    let child = manager.get_in(res.session_id, &tenant).await.unwrap();
+    assert_eq!(
+        child.expect("child session").scope(),
+        tenant.clone(),
+        "a fork follows the parent session's tenant"
+    );
+
+    // A parentless spawn follows the coordinator's tenant, still not the default.
+    let spawned = coord
+        .spawn(AgentId::new(), "task", &CancellationToken::new())
+        .await
+        .unwrap();
+    let spawned = manager
+        .get_in(spawned.session_id, &tenant)
+        .await
+        .unwrap()
+        .expect("spawned session");
+    assert_eq!(
+        spawned.scope(),
+        tenant,
+        "a spawn follows the coordinator's tenant"
+    );
+}
+
+/// §16 / §27: forking across tenants is refused while the scope tree is closed,
+/// and inherits the parent tenant once `[auth].scope_tree` is on.
+#[tokio::test]
+async fn fork_refuses_foreign_parent_unless_tree_is_open() {
+    let parent_scope = ScopeId::parse("org/team-a").unwrap();
+    let foreign = ScopeId::parse("org/team-b").unwrap();
+
+    // tree = false: the parent session is not reachable from team-b.
+    let manager = tenanted("org", false);
+    let coord = SubAgentCoordinator::new(
+        manager.clone(),
+        engine_from(Arc::new(MockAdapter::new(vec![]))),
+        cfg(2, 4),
+    )
+    .with_scope(foreign.clone());
+    let parent_sess = manager.create_in(&parent_scope).await.unwrap();
+    let err = coord
+        .fork(
+            &parent_sess,
+            AgentId::new(),
+            "child task",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, OrchestrationError::Core(CoreError::ScopeDenied(_))),
+        "{err}"
+    );
+
+    // tree = true: `org` is an ancestor of `org/team-a`, so the fork is allowed
+    // and the child stays in the parent's tenant.
+    let manager = tenanted("org", true);
+    let engine = engine_from(Arc::new(MockAdapter::new(vec![text_turn("child answer")])));
+    let coord = SubAgentCoordinator::new(manager.clone(), engine, cfg(2, 4))
+        .with_scope(ScopeId::parse("org").unwrap());
+    let parent_sess = manager.create_in(&parent_scope).await.unwrap();
+    let res = coord
+        .fork(
+            &parent_sess,
+            AgentId::new(),
+            "child task",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let child = manager
+        .get_in(res.session_id, &ScopeId::parse("org").unwrap())
+        .await
+        .unwrap()
+        .expect("child session");
+    assert_eq!(child.scope(), parent_scope, "child keeps the parent tenant");
 }
 
 /// Emits nothing until the gate opens, so the owning turn holds its permit.

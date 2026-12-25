@@ -176,7 +176,8 @@ async fn jwt_handshake(
 }
 
 /// M3 shared-token handshake, used while `[auth].enforce` is false. Behaviour is
-/// unchanged from M3 so the single-tenant deployment path keeps working.
+/// unchanged from M3 so the single-tenant deployment path keeps working; the
+/// tenant it lands on is `[auth].default_scope` (which is `local/default`).
 async fn legacy_handshake(
     state: &ServerState,
     tx: &tokio::sync::mpsc::Sender<Json>,
@@ -185,14 +186,14 @@ async fn legacy_handshake(
 ) -> Option<ScopeId> {
     let expected = match &state.token {
         // No token configured: single-tenant dev mode, skip the handshake.
-        None => return Some(ScopeId::default_local()),
+        None => return Some(scope_default(state)),
         Some(t) => t.clone(),
     };
 
     // A valid Authorization header authenticates without a first frame.
     if let Some(tok) = &header_token {
         if authorize(Some(tok.as_str()), &expected).is_ok() {
-            return Some(scope_default());
+            return Some(scope_default(state));
         }
     }
 
@@ -223,12 +224,22 @@ async fn legacy_handshake(
     }
     match authorize(token_from_params(&req.params), &expected) {
         Ok(()) => {
-            let scope = req
-                .params
-                .get("scope")
-                .and_then(|v| v.as_str())
-                .map(ScopeId::new)
-                .unwrap_or_else(ScopeId::default_local);
+            // Pre-M5 clients could name their own tenant here. §16 says the
+            // tenant must come from the server's own verification, so this knob
+            // is deprecated: it still works while `enforce` is off, and M7 drops
+            // it in favour of a signed claim.
+            let scope = match req.params.get("scope").and_then(|v| v.as_str()) {
+                Some(raw) => {
+                    tracing::warn!(
+                        scope = raw,
+                        "client-declared scope on the legacy handshake is deprecated and will \
+                         be removed in M7; enable [auth].enforce and carry the tenant in a \
+                         signed JWT instead (§16)"
+                    );
+                    ScopeId::new(raw)
+                }
+                None => scope_default(state),
+            };
             push(tx, rpc::reply(req.id, Ok(json!({"auth": "ok"})))).await;
             Some(scope)
         }
@@ -239,8 +250,8 @@ async fn legacy_handshake(
     }
 }
 
-/// Default tenant scope for connections that authenticated via header (before
-/// any frame could carry a scope override).
-fn scope_default() -> ScopeId {
-    ScopeId::default_local()
+/// Tenant a legacy connection lands on when it names none: `[auth].default_scope`,
+/// which is `local/default` unless an operator moved it.
+fn scope_default(state: &ServerState) -> ScopeId {
+    ScopeId::new(state.config.auth.default_scope.clone())
 }

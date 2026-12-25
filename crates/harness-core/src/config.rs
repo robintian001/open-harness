@@ -529,6 +529,13 @@ pub struct AuthConfig {
     /// Scope used when a verified token carries no `scope` claim and no `sub`
     /// to fall back to. Matches [`crate::ids::ScopeId::default_local`].
     pub default_scope: String,
+    /// §16/§27 hierarchical visibility. When `true`, a connection whose scope is
+    /// an ancestor of a session's scope may read, drive and subscribe to it
+    /// (`can_access` walks the scope tree on segment boundaries). `false` — the
+    /// default — keeps the strict M3/M5 exact-match semantics, so enabling it is
+    /// an explicit decision to widen visibility, not a default.
+    #[serde(default)]
+    pub scope_tree: bool,
 }
 
 impl Default for AuthConfig {
@@ -545,6 +552,9 @@ impl Default for AuthConfig {
             access_ttl_secs: 3600,
             leeway_secs: 30,
             default_scope: "local/default".into(),
+            // Strict equality by default: no tenant ever gains visibility it
+            // did not have before the scope tree landed.
+            scope_tree: false,
         }
     }
 }
@@ -1156,6 +1166,8 @@ mod tests {
         assert!(cfg.auth.public_key_path.is_none());
         assert_eq!(cfg.auth.default_scope, "local/default");
         assert!(cfg.auth.access_ttl_secs > 0);
+        // Scope tree visibility is opt-in: the default is strict equality (§16).
+        assert!(!cfg.auth.scope_tree);
     }
 
     #[test]
@@ -1177,7 +1189,7 @@ mod tests {
         write(
             dir.path(),
             "profiles/auth.toml",
-            "[auth]\nenforce = true\nalg = \"ed25519\"\nissuer = \"acme\"\naudience = \"harness-ui\"\naccess_ttl_secs = 900\nleeway_secs = 5\ndefault_scope = \"tenant/a\"\npublic_key_path = \"/keys/pub.pem\"\nprivate_key_path = \"/keys/priv.pem\"\n",
+            "[auth]\nenforce = true\nalg = \"ed25519\"\nissuer = \"acme\"\naudience = \"harness-ui\"\naccess_ttl_secs = 900\nleeway_secs = 5\ndefault_scope = \"tenant/a\"\nscope_tree = true\npublic_key_path = \"/keys/pub.pem\"\nprivate_key_path = \"/keys/priv.pem\"\n",
         );
         let cfg = HarnessConfig::load_from(dir.path(), Some("auth"), &[]);
         assert!(cfg.auth.enforce);
@@ -1187,6 +1199,7 @@ mod tests {
         assert_eq!(cfg.auth.access_ttl_secs, 900);
         assert_eq!(cfg.auth.leeway_secs, 5);
         assert_eq!(cfg.auth.default_scope, "tenant/a");
+        assert!(cfg.auth.scope_tree);
         assert_eq!(
             cfg.auth.public_key_path,
             Some(PathBuf::from("/keys/pub.pem"))

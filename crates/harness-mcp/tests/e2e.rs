@@ -286,6 +286,62 @@ async fn sse_does_not_leak_foreign_scope_events() {
     );
 }
 
+/// The enforce config with the §27 scope tree opened for this server.
+fn enforce_tree_config(env_var: &str, scope_default: &str) -> HarnessConfig {
+    let mut cfg = enforce_config(env_var, scope_default);
+    cfg.auth.scope_tree = true;
+    cfg
+}
+
+#[tokio::test]
+async fn sse_tree_mode_forwards_descendant_events() {
+    let state = build_state(enforce_tree_config("HARNESS_MCP_TEST_SECRET_TREE", "org")).await;
+    let addr = spawn(state.clone()).await;
+    let (token, _) = auth::sign_token(&state.config.auth, "parent-bot", Some("org")).unwrap();
+    let client = reqwest::Client::new();
+
+    let resp = tokio::time::timeout(
+        TIMEOUT,
+        client
+            .get(format!("http://{addr}/sse"))
+            .bearer_auth(&token)
+            .send(),
+    )
+    .await
+    .expect("sse connect timed out")
+    .expect("sse connect failed");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let mut stream = resp.bytes_stream();
+    let _ = tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("endpoint timed out");
+
+    // With the tree open a parent tenant's SSE stream forwards descendant
+    // events (§27) while a non-descendant partition stays hidden.
+    let ev = make_event(ScopeId::parse("org/team-a").unwrap());
+    let sid = serde_json::to_value(&ev.session_id)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    state.bus.publish(ev);
+    state
+        .bus
+        .publish(make_event(ScopeId::parse("other/team").unwrap()));
+
+    let next = tokio::time::timeout(TIMEOUT, stream.next())
+        .await
+        .expect("descendant chunk timed out")
+        .expect("stream errored")
+        .expect("chunk read failed");
+    let text = String::from_utf8_lossy(&next).to_string();
+    assert!(text.contains("event: message"), "{text}");
+    assert!(
+        text.contains(&sid),
+        "descendant event must reach the parent SSE stream: {text}"
+    );
+}
+
 fn make_event(scope: ScopeId) -> Arc<SessionEvent> {
     let sid = SessionId::new();
     let payload = EventPayload::TurnStart(TurnStartPayload {

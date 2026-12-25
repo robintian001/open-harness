@@ -29,6 +29,7 @@ use harness_context::ContextWiring;
 use harness_core::config::{HarnessConfig, LlmProviderKind};
 use harness_core::error::{CoreError, Result};
 use harness_core::event_bus::EventBus;
+use harness_core::ids::ScopeId;
 use harness_core::llm::LlmAdapter;
 use harness_core::loop_engine::AgentLoop;
 use harness_core::persist::{InMemoryPersistence, SessionPersistence};
@@ -102,7 +103,15 @@ impl ServerBuilder {
         let wiring = Arc::new(ContextWiring::for_config(&cfg));
         let manager = Arc::new(
             SessionManager::with_bus(store, bus.clone())
-                .with_compaction_resolver(wiring.resolver()),
+                .with_compaction_resolver(wiring.resolver())
+                // §16: a session a connection mints belongs to that connection's
+                // tenant, not to `local/default`; the manager's default covers the
+                // scope-less paths, and `[auth].scope_tree` decides whether a parent
+                // tenant also sees its descendants (§27).
+                .with_tenancy(
+                    ScopeId::new(cfg.auth.default_scope.clone()),
+                    cfg.auth.scope_tree,
+                ),
         );
 
         // Approval gate mirrors the config default policy; timeout maps to Deny

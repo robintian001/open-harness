@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use harness_core::chat::Role;
 use harness_core::config::OrchestrationConfig;
+use harness_core::error::CoreError;
 use harness_core::event::payload::{
     AssistantMessagePayload, EventPayload, FinishReason, SubagentHost, SubagentMode,
     SubagentResultPayload, SubagentSpawnPayload, SubagentStatus, TurnStatus, UserMessagePayload,
 };
-use harness_core::ids::{AgentId, ContentRef, MessageId};
+use harness_core::ids::{AgentId, ContentRef, MessageId, ScopeId};
 use harness_core::loop_engine::{AgentLoop, LoopError, TurnOptions};
 use harness_core::persist::InMemoryPersistence;
 use harness_core::session::manager::SessionManager;
@@ -45,6 +46,10 @@ pub struct SubAgentCoordinator {
     engine: Arc<AgentLoop>,
     /// Nesting level of this coordinator's *parent* (0 for a root agent).
     depth: u32,
+    /// Tenant the children of this coordinator belong to (§16). Inherited from
+    /// the manager's default unless a caller names one, and from the parent
+    /// session on a `fork`.
+    scope: ScopeId,
     config: OrchestrationConfig,
     /// One permit per concurrently running agent (§14 concurrency cap).
     permits: Arc<Semaphore>,
@@ -68,12 +73,24 @@ impl SubAgentCoordinator {
     ) -> Self {
         let permits = Arc::new(Semaphore::new(config.max_concurrent_agents.max(1)));
         Self {
+            scope: manager.default_scope().clone(),
             manager,
             engine,
             depth: 0,
             config,
             permits,
         }
+    }
+
+    /// Run children under `scope` instead of the manager's default tenant (§16).
+    pub fn with_scope(mut self, scope: ScopeId) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Tenant this coordinator forks / spawns into.
+    pub fn scope(&self) -> &ScopeId {
+        &self.scope
     }
 
     /// The shared manager (for opening / creating sessions, subscribing to the
@@ -89,6 +106,7 @@ impl SubAgentCoordinator {
             manager: self.manager.clone(),
             engine: self.engine.clone(),
             depth: self.depth + 1,
+            scope: self.scope.clone(),
             config: self.config.clone(),
             permits: self.permits.clone(),
         }
@@ -147,7 +165,28 @@ impl SubAgentCoordinator {
             }
         })?;
 
-        let child = self.manager.create().await?;
+        // A child session belongs to its parent's tenant, never to the store's
+        // default (§16). `fork` inherits the parent session's own scope — and is
+        // refused across tenants unless `[auth].scope_tree` allows it (§27).
+        let tenant = match parent_session {
+            Some(ps) => {
+                let parent_scope = ps.scope();
+                let tenant = self.scope.clone();
+                if !self
+                    .scope
+                    .can_access(&parent_scope, self.manager.scope_tree())
+                {
+                    return Err(CoreError::ScopeDenied(format!(
+                        "{tenant} cannot fork a session in {parent_scope} (depth {})",
+                        self.depth
+                    ))
+                    .into());
+                }
+                parent_scope
+            }
+            None => self.scope.clone(),
+        };
+        let child = self.manager.create_in(&tenant).await?;
         let subagent_id = AgentId::new();
 
         // Fork: seed the child with the parent's derived context *before* the

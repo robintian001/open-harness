@@ -170,6 +170,20 @@ pub trait SessionPersistence: Send + Sync {
     async fn latest_seq(&self, session: SessionId) -> Result<u64>;
 
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>>;
+
+    /// §16: list the sessions a tenant may see. The default implementation
+    /// filters [`SessionPersistence::list_sessions`] with the scope-tree rule,
+    /// so every backend is tenant-aware for free; a store with large session
+    /// counts can override it with a `WHERE` on the `scope` column to save the
+    /// scan. `tree` mirrors `[auth].scope_tree` — `false` keeps exact match.
+    async fn list_sessions_visible(&self, scope: &ScopeId, tree: bool) -> Result<Vec<SessionMeta>> {
+        Ok(self
+            .list_sessions()
+            .await?
+            .into_iter()
+            .filter(|m| scope.can_access(&m.scope, tree))
+            .collect())
+    }
     async fn meta(&self, session: SessionId) -> Result<Option<SessionMeta>>;
     async fn set_status(&self, session: SessionId, status: SessionStatus) -> Result<()>;
 

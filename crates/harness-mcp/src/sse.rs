@@ -31,16 +31,17 @@ pub async fn route(State(state): State<Arc<ServerState>>, headers: HeaderMap) ->
         Ok(scope) => scope,
         Err(resp) => return resp,
     };
-    let stream = notification_stream(state.bus.clone(), scope);
+    let stream = notification_stream(state.bus.clone(), scope, state.config.auth.scope_tree);
     Sse::new(stream).into_response()
 }
 
 /// Build an SSE stream that opens with the `endpoint` handshake and then yields a
-/// `message` event for every event in `scope`. The forwarder task owns the bus
-/// subscription and stops as soon as the consumer half is dropped.
+/// `message` event for every event `scope` may reach. The forwarder task owns the
+/// bus subscription and stops as soon as the consumer half is dropped.
 fn notification_stream(
     bus: Arc<EventBus>,
     scope: ScopeId,
+    tree: bool,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(32);
 
@@ -50,7 +51,9 @@ fn notification_stream(
 
     // Subscribe before handing the stream back so no event published after the
     // client sees the `endpoint` frame can be missed by a not-yet-started task.
-    let mut sub = bus.subscribe_filtered(scope);
+    // `tree` mirrors `[auth].scope_tree`, so an MCP client under a parent tenant
+    // only sees descendants once the operator opts in (§16, §27).
+    let mut sub = bus.subscribe_scoped(scope, tree);
     tokio::spawn(async move {
         while let Some(ev) = sub.recv().await {
             let params = serde_json::to_value(&*ev).unwrap_or(JsonValue::Null);

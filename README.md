@@ -2,7 +2,7 @@
 
 Rust Agent Runtime — event-sourced session log + capability seams + plugin host.
 
-Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.20.
+Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.21.
 
 ## Status
 
@@ -120,6 +120,34 @@ event to the session log — is now covered against the durable backend by
   sessions → live event stream → tool/approval panels) built on the SDK; `desktop/`
   wraps the same SPA in a Tauri v2 shell (excluded from the workspace).
 
+## What M6 started
+
+The first M6 PR (still version `0.5.0` — no bump until the milestone closes)
+turns the §27 scope tree from a design sketch into real code and closes the
+**write** side of §16 tenancy:
+
+- **Scope tree API** (§27): `ScopeId` gains `parse` / `segments` / `tenant` /
+  `product` / `leaf` / `depth` / `child` / `parent` / `is_ancestor_of` /
+  `is_descendant_of` / `can_access(target, tree)`, plus `assert_access` and a
+  `Scope = ScopeId` alias. New `ScopeError` and `CoreError::ScopeDenied` map to
+  the **existing** `SCOPE_DENIED` (1003) — no new wire code, event kind, or
+  serialization change.
+- **Scoped-create** (§16): sessions are created in the *connection's* tenant
+  instead of a hardcoded `local/default`. `SessionManager` is now tenant-aware
+  (`with_tenancy`, `create_in`, `open_in`, `get_in`, `list_in`), treats the
+  persisted `session_meta.scope` as authoritative — which also closes a real
+  hole where an idempotent `ensure_session` reopen could desynchronise a cached
+  handle's scope past the `require_scope` gate — and gates cached handles too.
+- **Hierarchical visibility, opt-in**: `[auth].scope_tree = false` (default,
+  exact-match semantics identical to M3/M5) or `true`, which lets an ancestor
+  scope read, drive and subscribe to its descendants. Both modes are covered by
+  end-to-end tests.
+- **Propagation**: `EventBus::subscribe_scoped(scope, tree)` (the MCP SSE stream
+  follows `[auth].scope_tree`), and `harness-orchestration` sub-agent sessions
+  inherit the parent session's tenant — a cross-tenant `fork` is refused.
+- **Deprecation**: the M3 legacy handshake's self-declared `auth.params.scope`
+  still works but logs a `WARN` and is scheduled for removal in M7.
+
 ## Build & Run
 
 Rust **1.94** is the MSRV (`workspace.package.rust-version`) — the floor the
@@ -208,11 +236,13 @@ otherwise) may appear under `crates/**` outside this README and `docs/`.
 
 M1–M5 are on `main` (tags `m1-complete` … `m5-complete`). Remaining roadmap items:
 
-- **M6** — full tenancy: the complete scope tree + scoped-create (make the
-  session manager tenant-aware) + multi-level authz (§16); `harness-server`
-  `intent/*` / `task/*` RPC (§31.3), which also starts writing the
-  session-envelope `task_id` / `intent_version` columns today carried only inside
-  orchestration event payloads.
+- **M6** — remaining tenancy work after PR-1: `harness-server` `intent/*` /
+  `task/*` RPC (§31.3), which also starts writing the session-envelope
+  `task_id` / `intent_version` columns today carried only inside orchestration
+  event payloads, plus persistence-side scope indexing (`WHERE` overrides for
+  `list_sessions_visible` on large stores). Landed already in M6 PR-1: the
+  §27 `ScopeId` tree API, `[auth].scope_tree`, scoped-create and sub-agent
+  tenant inheritance (§16).
 - Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is
   reserved), Bundle packaging / OTA (§11), and further platform work.
 

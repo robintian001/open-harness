@@ -252,33 +252,85 @@ async fn cross_scope_request_is_denied() {
         .unwrap();
     let addr = spawn_server(state).await;
 
-    // Authenticate into a foreign scope.
-    let mut c = Client::connect(addr).await;
-    let mut pending = Vec::new();
-    let auth = c
-        .request(
-            "auth",
-            json!({"token": "t2", "scope": "org/other"}),
-            &mut pending,
-        )
-        .await;
-    assert_eq!(auth["result"]["auth"], "ok");
-
-    // Sessions the manager opens live in the default local scope, so reading
-    // one from a foreign-scope connection must be refused (§16).
-    let started = c.request("session/start", json!({}), &mut pending).await;
-    let session_id = started["result"]["session_id"]
+    // Connection A authenticates without naming a tenant, so it sits in
+    // `[auth].default_scope` and its sessions are created there (§16).
+    let mut a = Client::connect(addr).await;
+    let mut ap = Vec::new();
+    let auth_a = a.request("auth", json!({"token": "t2"}), &mut ap).await;
+    assert_eq!(auth_a["result"]["auth"], "ok");
+    let started = a.request("session/start", json!({}), &mut ap).await;
+    assert_eq!(started["result"]["scope"], "local/default", "{started}");
+    let a_sid = started["result"]["session_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let got = c
+
+    // Connection B names a foreign tenant on the (legacy) handshake.
+    let mut b = Client::connect(addr).await;
+    let mut bp = Vec::new();
+    let auth_b = b
         .request(
-            "session/get",
-            json!({"session_id": session_id}),
-            &mut pending,
+            "auth",
+            json!({"token": "t2", "scope": "org/other"}),
+            &mut bp,
         )
         .await;
-    assert_eq!(got["error"]["code"], codes::SCOPE_DENIED, "{got}");
+    assert_eq!(auth_b["result"]["auth"], "ok");
+
+    // B may read what B created: scoped-create puts B's session in `org/other`.
+    let b_started = b.request("session/start", json!({}), &mut bp).await;
+    assert_eq!(b_started["result"]["scope"], "org/other", "{b_started}");
+    let b_sid = b_started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_own = b
+        .request("session/get", json!({"session_id": &b_sid}), &mut bp)
+        .await;
+    assert!(b_own.get("error").is_none(), "own-scope read: {b_own}");
+
+    // Reading the *other* tenant's session id is refused in both directions.
+    let denied = b
+        .request("session/get", json!({"session_id": &a_sid}), &mut bp)
+        .await;
+    assert_eq!(denied["error"]["code"], codes::SCOPE_DENIED, "{denied}");
+    let denied_back = a
+        .request("session/get", json!({"session_id": &b_sid}), &mut ap)
+        .await;
+    assert_eq!(
+        denied_back["error"]["code"],
+        codes::SCOPE_DENIED,
+        "{denied_back}"
+    );
+
+    // `event/subscribe` mirrors a live session, so it answers the same code (§16).
+    let denied_stream = b
+        .request("event/subscribe", json!({"session_id": &a_sid}), &mut bp)
+        .await;
+    assert_eq!(
+        denied_stream["error"]["code"],
+        codes::SCOPE_DENIED,
+        "{denied_stream}"
+    );
+    let own_stream = a
+        .request("event/subscribe", json!({"session_id": &a_sid}), &mut ap)
+        .await;
+    assert_eq!(own_stream["result"]["subscribed"], true, "{own_stream}");
+
+    // `session/list` is filtered by the same visibility rule (§16).
+    assert_eq!(listed_ids(&mut a, &mut ap).await, vec![a_sid.clone()]);
+    assert_eq!(listed_ids(&mut b, &mut bp).await, vec![b_sid.clone()]);
+}
+
+/// Every `session_id` in this connection's `session/list` reply, in order.
+async fn listed_ids(c: &mut Client, pending: &mut Vec<Json>) -> Vec<String> {
+    let reply = c.request("session/list", json!({}), pending).await;
+    reply["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["session_id"].as_str().unwrap().to_string())
+        .collect()
 }
 
 #[tokio::test]
@@ -687,12 +739,13 @@ async fn jwt_scope_from_claims_denies_foreign_tenant() {
         .unwrap();
     let addr = spawn_server(state).await;
 
-    // Sessions still land in `local/default` (scoped-create is M6). A token
-    // whose signed scope is a foreign tenant must be refused when reading one.
+    // Sessions land in the *connection's* tenant (M6 scoped-create), so the
+    // owner's session lives in `local/default` (§16).
     let (jwt_local, _) = auth::sign_token(&cfg.auth, "local/default", None).unwrap();
     let mut owner = connect_with_bearer(addr, &jwt_local).await;
     let mut p = Vec::new();
     let started = owner.request("session/start", json!({}), &mut p).await;
+    assert_eq!(started["result"]["scope"], "local/default", "{started}");
     let sid = started["result"]["session_id"]
         .as_str()
         .unwrap()
@@ -705,6 +758,21 @@ async fn jwt_scope_from_claims_denies_foreign_tenant() {
         .request("session/get", json!({"session_id": sid}), &mut p2)
         .await;
     assert_eq!(denied["error"]["code"], codes::SCOPE_DENIED, "{denied}");
+
+    // The same intruder is *not* blocked from its own tenant: the signed scope
+    // is where its session is created, and it can read it back.
+    let own = intruder.request("session/start", json!({}), &mut p2).await;
+    assert_eq!(own["result"]["scope"], "acme/tenant", "{own}");
+    let own_sid = own["result"]["session_id"].as_str().unwrap().to_string();
+    let readable = intruder
+        .request("session/get", json!({"session_id": own_sid}), &mut p2)
+        .await;
+    assert!(readable.get("error").is_none(), "{readable}");
+    // And the owner cannot read across into `acme/tenant`.
+    let back = owner
+        .request("session/get", json!({"session_id": own_sid}), &mut p)
+        .await;
+    assert_eq!(back["error"]["code"], codes::SCOPE_DENIED, "{back}");
 }
 
 #[tokio::test]
@@ -727,4 +795,185 @@ async fn jwt_garbage_token_is_unauthorized() {
         .request("auth", json!({"token": "still-not-a-jwt"}), &mut pending)
         .await;
     assert_eq!(reply["error"]["code"], codes::UNAUTHORIZED, "{reply}");
+}
+
+// --- PR-1 (M6): scoped-create + §27 scope-tree visibility ----------------
+
+/// Enforce-mode config with the §27 scope tree explicitly closed or open.
+fn tenancy_config(secret_env: &str, tree: bool) -> HarnessConfig {
+    HarnessConfig {
+        auth: AuthConfig {
+            enforce: true,
+            alg: JwtAlg::Hmac,
+            secret_env: Some(secret_env.into()),
+            access_ttl_secs: 120,
+            leeway_secs: 0,
+            scope_tree: tree,
+            ..AuthConfig::default()
+        },
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::AutoAllow,
+            ..Default::default()
+        },
+        ..HarnessConfig::default()
+    }
+}
+
+/// Connect presenting a JWT whose signed `scope` claim is `scope` (§24.3).
+async fn tenant_client(
+    addr: SocketAddr,
+    cfg: &HarnessConfig,
+    subject: &str,
+    scope: &str,
+) -> Client {
+    let (jwt, _) = auth::sign_token(&cfg.auth, subject, Some(scope)).unwrap();
+    connect_with_bearer(addr, &jwt).await
+}
+
+#[tokio::test]
+async fn scoped_create_puts_session_in_connection_tenant() {
+    std::env::set_var("HARNESS_TEST_E2E_SCOPED_CREATE", "e2e-scoped-create-secret");
+    let cfg = tenancy_config("HARNESS_TEST_E2E_SCOPED_CREATE", false);
+    let state = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    let mut team_a = tenant_client(addr, &cfg, "bot-a", "org/team-a").await;
+    let mut pa = Vec::new();
+    let started = team_a.request("session/start", json!({}), &mut pa).await;
+    assert_eq!(started["result"]["scope"], "org/team-a", "{started}");
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        listed_ids(&mut team_a, &mut pa).await,
+        vec![sid.clone()],
+        "the creating tenant must see its own session"
+    );
+
+    // A sibling tenant cannot read it and does not list it.
+    let mut team_b = tenant_client(addr, &cfg, "bot-b", "org/team-b").await;
+    let mut pb = Vec::new();
+    let denied = team_b
+        .request("session/get", json!({"session_id": sid.clone()}), &mut pb)
+        .await;
+    assert_eq!(denied["error"]["code"], codes::SCOPE_DENIED, "{denied}");
+    assert!(
+        listed_ids(&mut team_b, &mut pb).await.is_empty(),
+        "org/team-b must not list an org/team-a session"
+    );
+
+    // The store default is a third, separate partition of the same store.
+    let mut local = tenant_client(addr, &cfg, "bot-c", "local/default").await;
+    let mut pl = Vec::new();
+    assert!(
+        listed_ids(&mut local, &mut pl).await.is_empty(),
+        "local/default must not list an org/team-a session"
+    );
+}
+
+#[tokio::test]
+async fn scope_tree_parent_reads_child_session() {
+    std::env::set_var("HARNESS_TEST_E2E_TREE_ON", "e2e-tree-on-secret");
+    let cfg = tenancy_config("HARNESS_TEST_E2E_TREE_ON", true);
+    let state = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    // The child tenant creates the session under `org/team-a`.
+    let mut child = tenant_client(addr, &cfg, "child", "org/team-a").await;
+    let mut cp = Vec::new();
+    let started = child.request("session/start", json!({}), &mut cp).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A sibling is still refused even with the tree open (§27: no lateral reach).
+    let mut sibling = tenant_client(addr, &cfg, "sibling", "org/team-b").await;
+    let mut sp = Vec::new();
+    let denied = sibling
+        .request("session/get", json!({"session_id": sid.clone()}), &mut sp)
+        .await;
+    assert_eq!(denied["error"]["code"], codes::SCOPE_DENIED, "{denied}");
+
+    // The parent `org` connection reaches down the tree for read *and* write.
+    let mut parent = tenant_client(addr, &cfg, "parent", "org").await;
+    let mut pp = Vec::new();
+    let got = parent
+        .request("session/get", json!({"session_id": sid.clone()}), &mut pp)
+        .await;
+    assert!(got.get("error").is_none(), "parent read must pass: {got}");
+    let sent = parent
+        .request(
+            "session/send",
+            json!({"session_id": sid.clone(), "text": "from the parent"}),
+            &mut pp,
+        )
+        .await;
+    assert_eq!(sent["result"]["streaming"], true, "{sent}");
+    assert_eq!(
+        listed_ids(&mut parent, &mut pp).await,
+        vec![sid.clone()],
+        "a parent lists its descendants' sessions"
+    );
+}
+
+#[tokio::test]
+async fn scope_tree_disabled_by_default() {
+    std::env::set_var("HARNESS_TEST_E2E_TREE_OFF", "e2e-tree-off-secret");
+    // The M3/M5 config builder never names `scope_tree`: the default is closed.
+    let cfg = enforce_auth_config("HARNESS_TEST_E2E_TREE_OFF");
+    assert!(
+        !cfg.auth.scope_tree,
+        "[auth].scope_tree must default to false"
+    );
+    let state = ServerBuilder::new(cfg.clone())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+
+    let mut child = tenant_client(addr, &cfg, "child", "org/team-a").await;
+    let mut cp = Vec::new();
+    let started = child.request("session/start", json!({}), &mut cp).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Same topology as the tree test, but the ancestor is refused.
+    let mut parent = tenant_client(addr, &cfg, "parent", "org").await;
+    let mut pp = Vec::new();
+    let denied = parent
+        .request("session/get", json!({"session_id": sid.clone()}), &mut pp)
+        .await;
+    assert_eq!(denied["error"]["code"], codes::SCOPE_DENIED, "{denied}");
+    assert!(
+        listed_ids(&mut parent, &mut pp).await.is_empty(),
+        "with the tree closed an ancestor lists nothing of its descendants"
+    );
+    let denied_send = parent
+        .request(
+            "session/send",
+            json!({"session_id": sid, "text": "should be refused"}),
+            &mut pp,
+        )
+        .await;
+    assert_eq!(
+        denied_send["error"]["code"],
+        codes::SCOPE_DENIED,
+        "{denied_send}"
+    );
 }

@@ -1,6 +1,6 @@
 # Rust Agent Harness 架构设计
 
-> 版本：v0.20（设计稿，产品中立 + 代码库边界版）
+> 版本：v0.21（设计稿，产品中立 + 代码库边界版）
 > 变更：v0.5 依据一轮架构评审补齐 5 个系统缺口（上下文管理、凭据/审批/认证、多 Agent 编排、会话恢复、多租户隔离）
 > 与 7 项薄弱点（事件清单、schema 演进、可观测性、测试策略、性能目标、配置/密钥细节、插件能力边界）；
 > v0.6 将事件模型细化到信封与 payload 字段级定义（17.1–17.3）；
@@ -17,6 +17,7 @@
 > v0.17 代码库边界收口：新增 §35 定义 **harness 独立代码库 · ADE 及其他产品以外部依赖接入**（双通道：`Cargo.toml` 嵌入式 + JSON-RPC/SDK）；将 v0.15/v0.16 里产品绑定措辞（“对齐 ADE §X.Y”、“差距②/③/④ 的实现”）从 §14/§22.1/§32/§33/§34/§29 中剥离，harness 正文转为产品中立抽象；§31 重命名为「外部消费者案例：ADE」，§10.4 M8 追加代码库分离验收。
 > v0.19 **实现进度注记（不改协议）**：§7 里程碑 M1（v0.1.0）/ M2（v0.2.0）/ M3（v0.3.0）/ M4（v0.4.0）已交付。M4 落地 `harness-plugin`（§5.3 静态注册宏 + 能力声明/校验；§30 wasmtime 组件宿主 behind `wasm` feature，含 WIT 接口、能力门控 imports、epoch/内存资源上限）与 `harness-orchestration`（§14 子 agent fork/spawn仅 in-process、agent 团队 + Intent/Task、workflow DAG、goal 状态机）；harness-core 新增 ids（Plugin/Workflow/Goal/Checkpoint/Actor）+ 八类编排事件（subagent/team/workflow/task/intent/checkpoint/goal，§17.3）+ `[plugins]/[orchestration]/[intent]` 配置段（§29）。事件新增 `subagent/spawn@1` `subagent/result@1` `team/assign@1` `workflow/phase@1` `task/state@1` `intent/version@1` `checkpoint/hit@1` `goal/state@1`（kind 14→22）。协议 kind 与错误码集合只增不改，向后兼容。上一版 v0.18：M3 落地 `harness-security`（凭据加密存储 + 审批策略引擎 + 密钥遮蔽，§13）、`harness-server`（§24 JSON-RPC 2.0 over WebSocket，L2 接入形态就绪）、`EventBus` + `HookRegistry`（§5.1/§22）、工具流水线 `approval` 阶段接通（§23 第 4 阶段）、figment 五层配置层叠（§21）；事件新增 `approval/request@1` / `approval/decision@1`（§17.3）。
 > v0.20 **实现进度注记（不改协议）**：§7 里程碑 **M5（v0.5.0）已交付**——仅拓展接入认证与传输层，**协议 kind / 错误码集合不变**。落地：harness-core 新增 `[auth]` 配置段（`AuthConfig` / `JwtAlg`{Hmac/Ed25519/Rs256}，密钥只存 env 变量名，§21/§13）；`harness-server` 迁 JWT——`POST /auth/token` 自签发 + 握手验签（`sign_token` / `verify_jwt` / `scope_from_claims`，§24），**连接租户 scope 仅从验签后 claim 派生**（`scope`→`sub`→`default_scope`）而非采信客户端自报（§16 租户识别起步），`session/list` 按 scope 过滤，`enforce=false` 保留 `--token`/`--insecure` 单租路径；新 crate `harness-mcp`（§26 HTTP/SSE MCP server，手写 JSON-RPC 子集 `initialize`/`tools/list`/`tools/call`，同受 `[auth]` 约束）；发布 `@open-harness/sdk`（顶层 `sdk/`，`HarnessClient` + `fetchToken`，§26）；`ui/` React Web SPA（Vite，消费 SDK）与 `desktop/` Tauri v2 壳（独立 cargo 工程、根 workspace `exclude`，隔离原生重依赖）。完整 scope 树 + scoped-create + 多级鉴权仍归 M6。
+> v0.21 **实现进度注记（不改协议）**：§7 里程碑 **M6 PR-1 已落地（版本仍 0.5.0，未 bump）**——§27 的 scope 树从设计稿变成真实 API：`ScopeId` 获得 `parse`/`segments`/`tenant`/`product`/`leaf`/`depth`/`child`/`parent`/`is_ancestor_of`/`is_descendant_of`/`can_access(target, tree)` 与自由函数 `assert_access(owner, target, tree)`，`Scope` 作为 `ScopeId` 别名（不引入并行类型），新增 `ScopeError{Invalid,Denied}` 与 `CoreError::ScopeDenied`（**wire 仍复用 §24.2 `SCOPE_DENIED` 1003，无新 kind / 新错误码，序列化形式不变**）；`[auth].scope_tree`（缺省 `false`＝M3/M5 严格相等语义）开关层级可见；**scoped-create** 落地——`session/start` 按连接租户建会话，`SessionManager::{with_tenancy, create_in, open_in, get_in, list_in}` 让磁盘 `session_meta.scope` 成为权威（消除幂等 `ensure_session` 下的“句柄 scope 与磁盘 scope 不一致”绕过），`SessionPersistence::list_sessions_visible` 带默认实现（后端可用 `WHERE` 覆盖），`EventBus::subscribe_scoped(scope, tree)` 支持层级订阅（MCP SSE 同步接入），`harness-orchestration` 子会话继承父租户（fork 跨租户默认拒绝）。§16 的**写隔离**自此闭环。**仍未做**：`intent/*` / `task/*` RPC 与 `task_id`/`intent_version` 列落盘、scope 树的持久化索引/SQL 优化、`SessionId` 带 scope 前缀的 wire 形态（现以运行时双校验实现）、M3 legacy 握手 `auth.params.scope`（已标 deprecated，M7 移除）。
 > v0.9 细化工具 schema 与注册表（28）、配置 schema（29）、插件 WIT 接口（30）。
 > 参考：DeepSeek Harness 的架构（会话事件溯源、一切皆插件、能力 Seam、Profile/组合包分层），
 > 出处：知识库 → deepseek-harness-原理与架构.md（基于 DSH v0.3.0-rc.4 文档与源码整理）
@@ -530,10 +531,15 @@ pub trait SnapshotStore: Send + Sync {
 > 缺口的理由："服务隔离"只有一句话，多个产品共用一个 harness 实例时数据/凭据/审计必须按租户隔离，否则企业级平台化落不了地。DSH 用 `ctx.scope` 做服务隔离。
 
 - **租户边界 = scope 树**：`tenant → product → session`，所有 ID（SessionId、ToolCallId、凭据 scope）带 scope 前缀；不同租户看到不同服务实例（对标 DSH 服务隔离）。
+  _实现落点（v0.21 / M6 PR-1）_：段路径树落为 `ScopeId` 的真实 API（§27）；`SessionId` 仍为 `ses_<uuid>` 形态（不改 wire），租户归属由持久化列 `session_meta.scope` / `events.scope` + 运行时校验保证——“ID 带 scope 前缀”现阶段以双重校验实现，而非编码进 id。
 - **隔离面**：会话数据、凭据（见 13）、工具权限、配置视图、审计日志全部按 scope 划分。
+  _实现落点（v0.21）_：会话读写已闭环——`session/start` 按连接租户创建（scoped-create），`session/get|send|cancel|export` 走 `SessionManager::get_in`，`session/list` 走 `list_in` → `SessionPersistence::list_sessions_visible`（带默认实现，后端可用 `WHERE` 覆盖）；持久化 schema 无需迁移（scope 列自 M2 就在，`SCHEMA_VERSION` 不动）。凭据/审计分区维持 M3/M5 现状，本 PR 未改。
 - **双重校验**：编译期 newtype（品牌化 ID 防串用）+ 运行时每次存取校验 scope 归属；跨租户访问默认拒绝。
+  _实现落点（v0.21）_：闸门下沉到 core——`open_in`/`get_in` 先过可见性判定（**含已缓存句柄**），安全不再全压在调用方；`harness-server::require_scope(session, want, tree)` 保留为第二道防线。对不可达租户的**已存在**会话回答 `SCOPE_DENIED`（1003）而非 `SESSION_NOT_FOUND`，避免用错误 scope 重开会话时绕过闸门（`ensure_session` 是幂等的，磁盘 scope 才是权威）。
 - **广播分区**：EventBus 按 scope 过滤订阅者，跨租户事件不串（含 update/*、approval/*）。
+  _实现落点（v0.21）_：`EventBus::subscribe_filtered(scope)` 保持精确相等（等价 `tree=false`），新增 `subscribe_scoped(scope, tree)` 放行祖先→后代；MCP SSE 按 `[auth].scope_tree` 选档。
 - **验收**：契约测试覆盖"跨租户访问被拒"路径（见 19）。
+  _实现落点（v0.21）_：`harness-core` 单测覆盖 `ScopeId` 段边界祖先判定与 `SessionManager` 租户行为；`harness-server/tests/e2e.rs` 有 `cross_scope_request_is_denied` / `scoped_create_puts_session_in_connection_tenant` / `scope_tree_parent_reads_child_session` / `scope_tree_disabled_by_default`；`harness-mcp` 有 `sse_tree_mode_forwards_descendant_events`；`harness-orchestration` 有 `subagent_inherits_parent_scope` / `fork_refuses_foreign_parent_unless_tree_is_open`。
 
 ## 17. 事件模型清单与 schema 演进（v0.5 补，v0.6 字段级细化）
 
@@ -912,31 +918,45 @@ class HarnessError extends Error {
 > 把 16 的"租户边界 = scope 树"落到类型：`Scope` 是规范化的段路径（`tenant/product/…/session_id`），提供祖先/后代判定与运行时访问校验。
 
 ```rust
-// harness-core：scope 树（对应 16）
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Scope(Arc<str>);   // 规范形式 "tenant/product/…/session_id"
-
-impl Scope {
-    pub fn parse(s: &str) -> Result<Scope, ScopeError>;        // 校验段格式与长度
-    pub fn tenant(&self) -> TenantId;                          // 首段
-    pub fn product(&self) -> Option<ProductId>;                // 次段（可无）
-    pub fn session(&self) -> Option<SessionId>;                // 末段（可无）
-    pub fn child(&self, seg: &str) -> Scope;                   // 追加一段
-    pub fn is_ancestor_of(&self, other: &Scope) -> bool;      // 段前缀匹配，非字符串前缀
-    pub fn is_descendant_of(&self, other: &Scope) -> bool;    // 反向
+// harness-core：scope 树（对应 16）。v0.21/M6 PR-1 已实现：树视图就是既有 `ScopeId`，
+// 不引入第二个并行类型，故 `pub type Scope = ScopeId;`，序列化仍为 `#[serde(transparent)] String`。
+impl ScopeId {
+    pub fn parse(s: &str) -> Result<Self, ScopeError>;   // 非空、无空段、无前后导 '/'、段数 <= 8、段字符 [A-Za-z0-9._-]
+    pub fn segments(&self) -> impl Iterator<Item = &str>; // split('/')
+    pub fn tenant(&self) -> Option<&str>;                 // 首段
+    pub fn product(&self) -> Option<&str>;                // 次段（可无）
+    pub fn leaf(&self) -> Option<&str>;                   // 末段（单层路径无叶子）
+    pub fn depth(&self) -> usize;
+    pub fn child(&self, seg: &str) -> Self;               // 追加一段（infallible，校验入口是 parse）
+    pub fn parent(&self) -> Option<Self>;
+    pub fn is_ancestor_of(&self, other: &Self) -> bool;   // 段边界前缀，非字符串前缀：`acme/api` 不是 `acme/apix` 的祖先
+    pub fn is_descendant_of(&self, other: &Self) -> bool; // 反向
+    /// owner 能否访问 target：相等恒放行；`tree=true`（= `[auth].scope_tree`）时额外放行祖先。
+    pub fn can_access(&self, target: &Self, tree: bool) -> bool;
 }
 
-/// 运行时访问校验：owner 是 target 的祖先或自身才放行，否则拒绝（跨租户默认禁止）
-pub fn assert_access(owner: &Scope, target: &Scope) -> Result<(), ScopeError> {
-    if owner == target || owner.is_ancestor_of(target) {
+/// 运行时访问校验：自由函数形态（供 harness-attribution 等的 `scope_enforced` 复用）。
+/// 与 v0.8 初稿的唯一差异：多了 `tree` 开关——默认 `false` 时只放行相等，祖先需运营显式开启，
+/// 因而升级不会静默拓宽可见面。
+pub fn assert_access(owner: &ScopeId, target: &ScopeId, tree: bool) -> Result<(), ScopeError> {
+    if owner.can_access(target, tree) {
         Ok(())
     } else {
-        Err(ScopeError::Denied)
+        Err(ScopeError::Denied { owner: owner.clone(), target: target.clone() })
     }
+}
+
+/// 校验失败分支（仅 Rust 内部类型；wire 仍用 §24.2 已有的 `SCOPE_DENIED` 1003）。
+#[derive(Debug, Error)]
+pub enum ScopeError {
+    #[error("invalid scope: {0}")]
+    Invalid(String),
+    #[error("scope denied: {owner} cannot reach {target}")]
+    Denied { owner: ScopeId, target: ScopeId },
 }
 ```
 
-使用面：EventBus 订阅过滤（`is_ancestor_of` 判定事件 scope 是否可见，见 16）、凭据读取（13 按 scope 隔离）、审计日志归属（18）、RPC 入参校验（24 的 `SCOPE_DENIED`）。编译期防串用：`SessionId`/`ToolCallId`/`ScopeId` 是独立 newtype，签名层面不可互换（9）。
+使用面：EventBus 订阅过滤（`subscribe_scoped(scope, tree)`，见 16）、会话读写闸门（`SessionManager::{create_in, open_in, get_in, list_in}`）、RPC 入参校验（24 的 `SCOPE_DENIED`）、子 agent 继承父租户（`harness-orchestration`）。`ScopeError::Denied` 在 core 里以 `CoreError::ScopeDenied(String)` 上抛，server 映射回 1003——**无新增错误码 / 无新增事件 kind**。`tree` 的缺省值仍是 `false`：启用层级可见是显式配置（`[auth].scope_tree`），不是默认行为。编译期防串用：`SessionId`/`ToolCallId`/`ScopeId` 是独立 newtype，签名层面不可互换（9）。
 
 ## 28. 工具 schema 与注册表（v0.9 细化）
 

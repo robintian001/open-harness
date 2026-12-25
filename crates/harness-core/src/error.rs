@@ -6,6 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ids::ScopeId;
+
 /// Wire-level error info carried by `turn/end`, `assistant/attempt`, etc.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ErrorInfo {
@@ -52,6 +54,16 @@ pub mod codes {
     pub const TURN_CANCELLED: i64 = 3002;
 }
 
+/// Errors raised by the scope tree (§16, §27): a malformed path at a trust
+/// boundary, or an access attempt across tenants.
+#[derive(Debug, Error)]
+pub enum ScopeError {
+    #[error("invalid scope: {0}")]
+    Invalid(String),
+    #[error("scope denied: {owner} cannot reach {target}")]
+    Denied { owner: ScopeId, target: ScopeId },
+}
+
 /// Errors raised by the JSONL frame codec (§17.1 length prefix + checksum).
 #[derive(Debug, Error)]
 pub enum FrameError {
@@ -88,6 +100,10 @@ pub enum CoreError {
     Busy,
     #[error("persistence error: {0}")]
     Persistence(String),
+    /// Cross-tenant refusal (§16). Carries no new wire code: RPC maps it to the
+    /// existing `SCOPE_DENIED` (1003, §24.2).
+    #[error("scope denied: {0}")]
+    ScopeDenied(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;
