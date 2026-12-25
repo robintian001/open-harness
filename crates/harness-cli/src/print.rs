@@ -155,6 +155,40 @@ fn summarize(payload: &EventPayload) -> String {
             "approval/decision@1 verdict={:?} actor={:?}",
             p.verdict, p.actor
         ),
+        EventPayload::SubagentSpawn(p) => format!(
+            "subagent/spawn@1    sub={} parent={} mode={:?}",
+            p.subagent_id, p.parent_id, p.mode
+        ),
+        EventPayload::SubagentResult(p) => format!(
+            "subagent/result@1   sub={} status={:?}",
+            p.subagent_id, p.status
+        ),
+        EventPayload::TeamAssign(p) => format!(
+            "team/assign@1       team={} member={} role={}",
+            p.team_id, p.member_id, p.role
+        ),
+        EventPayload::WorkflowPhase(p) => format!(
+            "workflow/phase@1    wf={} phase={} {:?}",
+            p.workflow_id, p.phase, p.status
+        ),
+        EventPayload::TaskState(p) => format!(
+            "task/state@1        task={} {:?}->{:?}",
+            p.task_id, p.from, p.to
+        ),
+        EventPayload::IntentVersioned(p) => format!(
+            "intent/version@1    intent={} version={}",
+            p.intent_id, p.version
+        ),
+        EventPayload::CheckpointHit(p) => format!(
+            "checkpoint/hit@1    ckpt={} {:?}",
+            p.checkpoint_id, p.transition
+        ),
+        EventPayload::GoalState(p) => {
+            format!(
+                "goal/state@1        goal={} {:?}->{:?}",
+                p.goal_id, p.from, p.to
+            )
+        }
     }
 }
 

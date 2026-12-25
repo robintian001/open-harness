@@ -68,6 +68,14 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
             EventPayload::CompactionApply(_) => "compaction/apply@1",
             EventPayload::ApprovalRequest(_) => "approval/request@1",
             EventPayload::ApprovalDecision(_) => "approval/decision@1",
+            EventPayload::SubagentSpawn(_) => "subagent/spawn@1",
+            EventPayload::SubagentResult(_) => "subagent/result@1",
+            EventPayload::TeamAssign(_) => "team/assign@1",
+            EventPayload::WorkflowPhase(_) => "workflow/phase@1",
+            EventPayload::TaskState(_) => "task/state@1",
+            EventPayload::IntentVersioned(_) => "intent/version@1",
+            EventPayload::CheckpointHit(_) => "checkpoint/hit@1",
+            EventPayload::GoalState(_) => "goal/state@1",
         })
         .collect();
 

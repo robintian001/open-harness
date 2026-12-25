@@ -9,6 +9,7 @@ members = [
     "crates/harness-context",
     "crates/harness-security",
     "crates/harness-server",
+    "crates/harness-plugin",
     "crates/harness-cli",
 ]
 
@@ -86,6 +87,11 @@ dashmap = "6"
 globset = "0.4"
 regex-lite = "0.1"
 
+# static plugin registration (§5.3, M4) — the `register_plugin!` macro expands
+# to a `#[ctor]` initializer; harness-plugin re-exports it so consumers do not
+# depend on `ctor` directly.
+ctor = "1"
+
 # dev-deps
 tempfile = "3"
 insta    = { version = "1", features = ["json"] }
@@ -99,6 +105,8 @@ harness-persist = { path = "crates/harness-persist", version = "0.3.0" }
 harness-sandbox = { path = "crates/harness-sandbox", version = "0.3.0" }
 harness-context = { path = "crates/harness-context", version = "0.3.0" }
 harness-security = { path = "crates/harness-security", version = "0.3.0" }
+# harness-plugin is consumed as a dependency by harness-cli (PR-7); until then
+# it is a workspace member only, so it is intentionally not listed here.
 
 
 [profile.release]

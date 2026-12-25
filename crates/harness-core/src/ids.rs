@@ -109,6 +109,11 @@ newtype_uuid_id!(AgentId, "agent");
 newtype_uuid_id!(TaskId, "task");
 newtype_uuid_id!(IntentId, "int");
 newtype_uuid_id!(ApprovalId, "apr");
+newtype_uuid_id!(PluginId, "plug");
+newtype_uuid_id!(WorkflowId, "wf");
+newtype_uuid_id!(GoalId, "goal");
+newtype_uuid_id!(CheckpointId, "ckpt");
+newtype_uuid_id!(ActorId, "actor");
 
 newtype_str_id!(ModelId);
 newtype_str_id!(BranchId);
@@ -197,5 +202,36 @@ mod tests {
         assert_eq!(serde_json::to_string(&b).unwrap(), "\"main\"");
         let s = ScopeId::default_local();
         assert_eq!(s.as_str(), "local/default");
+    }
+
+    #[test]
+    fn orchestration_ids_round_trip_through_prefix() {
+        // Each new M4 id must Display with its own prefix and parse back.
+        let cases: Vec<(String, String)> = [
+            PluginId::new().to_string(),
+            WorkflowId::new().to_string(),
+            GoalId::new().to_string(),
+            CheckpointId::new().to_string(),
+            ActorId::new().to_string(),
+        ]
+        .into_iter()
+        .map(|s| {
+            let prefix = s.split('_').next().unwrap().to_string();
+            (prefix, s)
+        })
+        .collect();
+        for (prefix, s) in cases {
+            assert!(s.starts_with(&format!("{prefix}_")), "got {s}");
+        }
+        let plug = PluginId::new();
+        assert_eq!(plug.to_string().parse::<PluginId>().unwrap(), plug);
+        let wf = WorkflowId::new();
+        assert_eq!(wf.to_string().parse::<WorkflowId>().unwrap(), wf);
+        let goal = GoalId::new();
+        assert_eq!(goal.to_string().parse::<GoalId>().unwrap(), goal);
+        let ckpt = CheckpointId::new();
+        assert_eq!(ckpt.to_string().parse::<CheckpointId>().unwrap(), ckpt);
+        let actor = ActorId::new();
+        assert_eq!(actor.to_string().parse::<ActorId>().unwrap(), actor);
     }
 }

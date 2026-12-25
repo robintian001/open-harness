@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::event::payload::SubagentMode;
 use crate::ids::ModelId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -373,6 +374,85 @@ impl Default for ContextConfig {
     }
 }
 
+/// Capability declaration a plugin asserts (§5.3, §30). The host validates a
+/// plugin's implementation report against this list and refuses any capability
+/// that was not declared ("undeclared means denied").
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct CapabilityDecl {
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub event_subscriptions: Vec<String>,
+    #[serde(default)]
+    pub credential_scopes: Vec<String>,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpu_ms: Option<u64>,
+}
+
+/// Reference to a plugin's manifest. In M4 the manifest body is loaded from a
+/// path (static or wasm); the config only carries the pointer plus the
+/// declared capabilities so the host can pre-validate before load.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct PluginManifestRef {
+    /// Filesystem location of the manifest document, if it lives outside the
+    /// config itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+/// One configured plugin (§5.3). `path` points at a `.wasm` component when the
+/// `wasm` backend is used; static plugins are compiled in and referenced by id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct PluginConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub manifest: PluginManifestRef,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub capabilities: CapabilityDecl,
+}
+
+/// Multi-agent orchestration limits (§14, §29).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct OrchestrationConfig {
+    /// How deep sub-agents may nest before `DepthExceeded`.
+    pub max_subagent_depth: u32,
+    /// Concurrent sub-agent sessions allowed in one process.
+    pub max_concurrent_agents: usize,
+    /// Mode used when a caller does not specify fork vs. spawn.
+    pub subagent_default_mode: SubagentMode,
+}
+
+impl Default for OrchestrationConfig {
+    fn default() -> Self {
+        Self {
+            max_subagent_depth: 2,
+            max_concurrent_agents: 4,
+            subagent_default_mode: SubagentMode::Spawn,
+        }
+    }
+}
+
+/// Intent/Task persistence toggle (§29). MVP stores are in-process; when
+/// `persist` is set the orchestration layer mirrors them through
+/// `harness-persist`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct IntentConfig {
+    pub persist: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct HarnessConfig {
@@ -385,6 +465,9 @@ pub struct HarnessConfig {
     pub sandbox: SandboxConfig,
     pub context: ContextConfig,
     pub security: SecurityConfig,
+    pub plugins: Vec<PluginConfig>,
+    pub orchestration: OrchestrationConfig,
+    pub intent: IntentConfig,
 }
 
 impl Default for HarnessConfig {
@@ -427,6 +510,9 @@ impl Default for HarnessConfig {
             sandbox: SandboxConfig::default(),
             context,
             security: SecurityConfig::default(),
+            plugins: Vec::new(),
+            orchestration: OrchestrationConfig::default(),
+            intent: IntentConfig::default(),
         }
     }
 }
@@ -905,5 +991,57 @@ mod tests {
             cfg.session.checkpoint_timeout,
             Some(std::time::Duration::from_secs(30))
         );
+    }
+
+    // --- PR-1: M4 orchestration / plugin / intent config -----------------
+
+    #[test]
+    fn orchestration_defaults_are_conservative() {
+        let cfg = HarnessConfig::default();
+        assert_eq!(cfg.orchestration.max_subagent_depth, 2);
+        assert_eq!(cfg.orchestration.max_concurrent_agents, 4);
+        assert_eq!(cfg.orchestration.subagent_default_mode, SubagentMode::Spawn);
+        assert!(!cfg.intent.persist);
+        assert!(cfg.plugins.is_empty());
+    }
+
+    #[test]
+    fn orchestration_and_intent_parse_from_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/orch.toml",
+            "[orchestration]\nmax_subagent_depth = 5\nmax_concurrent_agents = 8\nsubagent_default_mode = \"fork\"\n\n[intent]\npersist = true\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("orch"), &[]);
+        assert_eq!(cfg.orchestration.max_subagent_depth, 5);
+        assert_eq!(cfg.orchestration.max_concurrent_agents, 8);
+        assert_eq!(cfg.orchestration.subagent_default_mode, SubagentMode::Fork);
+        assert!(cfg.intent.persist);
+    }
+
+    #[test]
+    fn plugin_array_parses_from_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/plug.toml",
+            "[[plugins]]\nid = \"echo\"\nenabled = true\npath = \"/opt/plugins/echo.wasm\"\n[plugins.capabilities]\ntools = [\"echo\"]\nevent_subscriptions = [\"tool/call@1\"]\ncredential_scopes = [\"api\"]\nnetwork = false\nmax_memory_bytes = 1048576\nmax_cpu_ms = 500\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("plug"), &[]);
+        assert_eq!(cfg.plugins.len(), 1);
+        let p = &cfg.plugins[0];
+        assert_eq!(p.id, "echo");
+        assert!(p.enabled);
+        assert_eq!(p.path, Some(PathBuf::from("/opt/plugins/echo.wasm")));
+        assert_eq!(p.capabilities.tools, vec!["echo".to_string()]);
+        assert_eq!(
+            p.capabilities.event_subscriptions,
+            vec!["tool/call@1".to_string()]
+        );
+        assert_eq!(p.capabilities.credential_scopes, vec!["api".to_string()]);
+        assert!(!p.capabilities.network);
+        assert_eq!(p.capabilities.max_memory_bytes, Some(1_048_576));
+        assert_eq!(p.capabilities.max_cpu_ms, Some(500));
     }
 }

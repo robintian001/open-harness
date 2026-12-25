@@ -31,8 +31,9 @@ pub use event::{
 pub use event_bus::{EventBus, ScopeSubscriber};
 pub use hooks::{Hook, HookContext, HookOutcome, HookPoint, HookRegistry};
 pub use ids::{
-    AgentId, ApprovalId, BranchId, CompactionId, ContentRef, EventId, IntentId, IntentVersion,
-    MessageId, ModelId, ScopeId, SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId,
+    ActorId, AgentId, ApprovalId, BranchId, CheckpointId, CompactionId, ContentRef, EventId,
+    GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ScopeId, SeedRef, SessionId,
+    StepId, TaskId, ToolCallId, TurnId, WorkflowId,
 };
 pub use persist::{
     InMemoryPersistence, Projection, RecoveryReport, SessionMeta, SessionPersistence, SessionStatus,

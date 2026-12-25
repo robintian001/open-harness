@@ -11,8 +11,8 @@
 
 use crate::error::ErrorInfo;
 use crate::ids::{
-    AgentId, ApprovalId, CompactionId, ContentRef, IntentId, IntentVersion, MessageId, ModelId,
-    StepId, ToolCallId, TurnId,
+    ActorId, AgentId, ApprovalId, CheckpointId, CompactionId, ContentRef, EventId, GoalId,
+    IntentId, IntentVersion, MessageId, ModelId, StepId, TaskId, ToolCallId, TurnId, WorkflowId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -309,6 +309,180 @@ pub struct ApprovalDecisionPayload {
     pub actor: ApprovalActor,
 }
 
+// --- orchestration event payloads (§14, §17.3, M4) -----------------------------
+
+/// How a sub-agent was created (§14): `fork` inherits the parent's derived
+/// context, `spawn` starts from a bare task.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentMode {
+    Fork,
+    Spawn,
+}
+
+/// Where the sub-agent runs (§14). M4 only ever emits `InProcess`; `Separate`
+/// is reserved so the wire shape stays forward-compatible.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentHost {
+    InProcess,
+    Separate,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// `subagent/spawn@1` (§17.3): emitted when a sub-agent session is created.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct SubagentSpawnPayload {
+    pub subagent_id: AgentId,
+    pub parent_id: AgentId,
+    pub mode: SubagentMode,
+    pub host: SubagentHost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_ref: Option<ContentRef>,
+}
+
+/// `subagent/result@1` (§17.3): emitted once a sub-agent turn concludes.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct SubagentResultPayload {
+    pub subagent_id: AgentId,
+    pub status: SubagentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<ContentRef>,
+}
+
+/// `team/assign@1` (§17.3): a team member is given a role and (optionally) a
+/// task.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct TeamAssignPayload {
+    pub team_id: AgentId,
+    pub member_id: AgentId,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseStatus {
+    Start,
+    End,
+}
+
+/// `workflow/phase@1` (§17.3): a workflow DAG phase begins or ends.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct WorkflowPhasePayload {
+    pub workflow_id: WorkflowId,
+    pub phase: String,
+    pub status: PhaseStatus,
+}
+
+/// Task lifecycle states (§14.2). `snake_case` on the wire.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    Running,
+    Blocked,
+    WaitingApproval,
+    Done,
+    Dropped,
+}
+
+/// `task/state@1` (§17.3): a task moved between lifecycle states.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct TaskStatePayload {
+    pub task_id: TaskId,
+    pub from: TaskStatus,
+    pub to: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub actor: ActorId,
+}
+
+/// What triggered an intent revision (§14.1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentSource {
+    UserEdit,
+    ApprovalReject,
+    RegressionFeedback,
+}
+
+/// `intent/version@1` (§17.3): a new immutable intent version supersedes the
+/// prior one.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct IntentVersionPayload {
+    pub intent_id: IntentId,
+    pub version: IntentVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<IntentVersion>,
+    pub source: IntentSource,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointTransition {
+    Hit,
+    Released,
+    Cleared,
+}
+
+/// What should happen after a checkpoint is hit (§14). `Hold` keeps the run
+/// suspended until released; `Advance` lets it proceed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointNext {
+    Advance,
+    Hold,
+}
+
+/// `checkpoint/hit@1` (§17.3): a checkpoint barrier was reached, released or
+/// cleared.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct CheckpointHitPayload {
+    pub checkpoint_id: CheckpointId,
+    pub at_event_id: EventId,
+    pub transition: CheckpointTransition,
+    pub actor: ActorId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<CheckpointNext>,
+}
+
+/// Goal lifecycle states (§14 goal state machine).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    Active,
+    Blocked,
+    Done,
+    Dropped,
+}
+
+/// `goal/state@1` (§17.3, new in M4): a goal transitioned between states.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct GoalStatePayload {
+    pub goal_id: GoalId,
+    pub from: GoalStatus,
+    pub to: GoalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Discriminated union of every event payload, tagged on-wire by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", content = "data")]
@@ -341,7 +515,190 @@ pub enum EventPayload {
     ApprovalRequest(ApprovalRequestPayload),
     #[serde(rename = "approval/decision@1")]
     ApprovalDecision(ApprovalDecisionPayload),
+    #[serde(rename = "subagent/spawn@1")]
+    SubagentSpawn(SubagentSpawnPayload),
+    #[serde(rename = "subagent/result@1")]
+    SubagentResult(SubagentResultPayload),
+    #[serde(rename = "team/assign@1")]
+    TeamAssign(TeamAssignPayload),
+    #[serde(rename = "workflow/phase@1")]
+    WorkflowPhase(WorkflowPhasePayload),
+    #[serde(rename = "task/state@1")]
+    TaskState(TaskStatePayload),
+    #[serde(rename = "intent/version@1")]
+    IntentVersioned(IntentVersionPayload),
+    #[serde(rename = "checkpoint/hit@1")]
+    CheckpointHit(CheckpointHitPayload),
+    #[serde(rename = "goal/state@1")]
+    GoalState(GoalStatePayload),
 }
 
 /// Convenience for `(IntentId, IntentVersion)` stored in envelope when set.
 pub type IntentVersionRef = (IntentId, IntentVersion);
+
+impl EventPayload {
+    /// The stable wire `kind` tag for this payload (§17.2), e.g.
+    /// `"turn/start@1"`. Lets in-process consumers (hooks, plugin dispatch)
+    /// filter on the kind string without serializing the whole event.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            EventPayload::TurnStart(_) => "turn/start@1",
+            EventPayload::TurnEnd(_) => "turn/end@1",
+            EventPayload::StepStart(_) => "step/start@1",
+            EventPayload::StepEnd(_) => "step/end@1",
+            EventPayload::UserMessage(_) => "user/message@1",
+            EventPayload::AssistantMessage(_) => "assistant/message@1",
+            EventPayload::AssistantAttempt(_) => "assistant/attempt@1",
+            EventPayload::ToolCall(_) => "tool/call@1",
+            EventPayload::ToolResult(_) => "tool/result@1",
+            EventPayload::RequestHeader(_) => "request/header@1",
+            EventPayload::RequestContext(_) => "request/context@1",
+            EventPayload::CompactionApply(_) => "compaction/apply@1",
+            EventPayload::ApprovalRequest(_) => "approval/request@1",
+            EventPayload::ApprovalDecision(_) => "approval/decision@1",
+            EventPayload::SubagentSpawn(_) => "subagent/spawn@1",
+            EventPayload::SubagentResult(_) => "subagent/result@1",
+            EventPayload::TeamAssign(_) => "team/assign@1",
+            EventPayload::WorkflowPhase(_) => "workflow/phase@1",
+            EventPayload::TaskState(_) => "task/state@1",
+            EventPayload::IntentVersioned(_) => "intent/version@1",
+            EventPayload::CheckpointHit(_) => "checkpoint/hit@1",
+            EventPayload::GoalState(_) => "goal/state@1",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{ActorId, CheckpointId, GoalId, PluginId, WorkflowId};
+    use serde_json::json;
+
+    fn roundtrip_kind(p: EventPayload, want: &str) {
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["kind"], json!(want), "kind mismatch");
+        let back: EventPayload = serde_json::from_value(v).unwrap();
+        assert_eq!(back, p, "roundtrip mismatch for {want}");
+    }
+
+    #[test]
+    fn subagent_spawn_roundtrips() {
+        roundtrip_kind(
+            EventPayload::SubagentSpawn(SubagentSpawnPayload {
+                subagent_id: AgentId::new(),
+                parent_id: AgentId::new(),
+                mode: SubagentMode::Fork,
+                host: SubagentHost::InProcess,
+                task_ref: Some(ContentRef::new("task:1")),
+            }),
+            "subagent/spawn@1",
+        );
+    }
+
+    #[test]
+    fn subagent_result_roundtrips() {
+        roundtrip_kind(
+            EventPayload::SubagentResult(SubagentResultPayload {
+                subagent_id: AgentId::new(),
+                status: SubagentStatus::Completed,
+                result_ref: None,
+            }),
+            "subagent/result@1",
+        );
+    }
+
+    #[test]
+    fn team_assign_roundtrips() {
+        roundtrip_kind(
+            EventPayload::TeamAssign(TeamAssignPayload {
+                team_id: AgentId::new(),
+                member_id: AgentId::new(),
+                role: "researcher".into(),
+                task_id: Some(TaskId::new()),
+            }),
+            "team/assign@1",
+        );
+    }
+
+    #[test]
+    fn workflow_phase_roundtrips() {
+        roundtrip_kind(
+            EventPayload::WorkflowPhase(WorkflowPhasePayload {
+                workflow_id: WorkflowId::new(),
+                phase: "plan".into(),
+                status: PhaseStatus::Start,
+            }),
+            "workflow/phase@1",
+        );
+    }
+
+    #[test]
+    fn task_state_roundtrips() {
+        roundtrip_kind(
+            EventPayload::TaskState(TaskStatePayload {
+                task_id: TaskId::new(),
+                from: TaskStatus::Pending,
+                to: TaskStatus::Running,
+                reason: Some("dispatched".into()),
+                actor: ActorId::new(),
+            }),
+            "task/state@1",
+        );
+    }
+
+    #[test]
+    fn intent_version_roundtrips() {
+        roundtrip_kind(
+            EventPayload::IntentVersioned(IntentVersionPayload {
+                intent_id: IntentId::new(),
+                version: IntentVersion::new(2),
+                supersedes: Some(IntentVersion::new(1)),
+                source: IntentSource::UserEdit,
+            }),
+            "intent/version@1",
+        );
+    }
+
+    #[test]
+    fn checkpoint_hit_roundtrips() {
+        roundtrip_kind(
+            EventPayload::CheckpointHit(CheckpointHitPayload {
+                checkpoint_id: CheckpointId::new(),
+                at_event_id: EventId::new(),
+                transition: CheckpointTransition::Hit,
+                actor: ActorId::new(),
+                next: Some(CheckpointNext::Hold),
+            }),
+            "checkpoint/hit@1",
+        );
+    }
+
+    #[test]
+    fn goal_state_roundtrips() {
+        roundtrip_kind(
+            EventPayload::GoalState(GoalStatePayload {
+                goal_id: GoalId::new(),
+                from: GoalStatus::Active,
+                to: GoalStatus::Done,
+                reason: None,
+            }),
+            "goal/state@1",
+        );
+    }
+
+    #[test]
+    fn task_status_is_snake_case_on_wire() {
+        let v = serde_json::to_value(TaskStatus::WaitingApproval).unwrap();
+        assert_eq!(v, json!("waiting_approval"));
+        let v = serde_json::to_value(SubagentMode::Fork).unwrap();
+        assert_eq!(v, json!("fork"));
+        let v = serde_json::to_value(GoalStatus::Blocked).unwrap();
+        assert_eq!(v, json!("blocked"));
+    }
+
+    #[test]
+    fn plugin_id_prefix_is_plug() {
+        // Sanity that the new ids the events reference carry the right prefix.
+        assert!(PluginId::new().to_string().starts_with("plug_"));
+    }
+}

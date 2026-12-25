@@ -7,10 +7,14 @@ pub use frame::{decode_line, encode_line, MAX_FRAME_LEN};
 pub use payload::{
     ApprovalActor, ApprovalDecisionPayload, ApprovalRequestPayload, ApprovalVerdict,
     AssistantAttemptPayload, AssistantMessagePayload, AttachmentRef, AttemptStatus,
-    CompactionApplyPayload, CompactionStrategy, Content, EventPayload, FinishReason,
-    IntentVersionRef, RequestContextPayload, RequestHeaderPayload, StepEndPayload,
-    StepStartPayload, StepStatus, ToolCallPayload, ToolCallRef, ToolResultPayload,
-    ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
+    CheckpointHitPayload, CheckpointNext, CheckpointTransition, CompactionApplyPayload,
+    CompactionStrategy, Content, EventPayload, FinishReason, GoalStatePayload, GoalStatus,
+    IntentSource, IntentVersionPayload, IntentVersionRef, PhaseStatus, RequestContextPayload,
+    RequestHeaderPayload, StepEndPayload, StepStartPayload, StepStatus, SubagentHost, SubagentMode,
+    SubagentResultPayload, SubagentSpawnPayload, SubagentStatus, TaskStatePayload, TaskStatus,
+    TeamAssignPayload, ToolCallPayload, ToolCallRef, ToolResultPayload, ToolResultStatus,
+    TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
+    WorkflowPhasePayload,
 };
 
 use crate::ids::{BranchId, EventId, IntentId, IntentVersion, ScopeId, SessionId, TaskId};
