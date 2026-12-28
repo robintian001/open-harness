@@ -495,6 +495,84 @@ export function branchIsReadonly(record: ReplayRecord): boolean {
   return record.status !== "promoted";
 }
 
+// §14.1 / §14.2 — intent and task read projections (§24.1).
+
+/** What triggered an intent revision (§14.1). Wire spelling is snake_case. */
+export type IntentSource = "user_edit" | "approval_reject" | "regression_feedback";
+
+/** Task lifecycle states (§14.2). */
+export type TaskStatus =
+  | "pending"
+  | "running"
+  | "blocked"
+  | "waiting_approval"
+  | "done"
+  | "dropped";
+
+/** One immutable intent revision (§14.1). */
+export interface IntentRevision {
+  version: number;
+  statement: string;
+  supersedes: number | null;
+  source: IntentSource;
+}
+
+/** The full §14.1 read shape: the whole chain plus a pointer at the head. */
+export interface IntentView {
+  intent_id: string;
+  head: number | null;
+  revisions: IntentRevision[];
+}
+
+/** `intent/create` — the v1 that was just agreed to. */
+export interface IntentCreateResult {
+  intent_id: string;
+  version: number;
+  source: IntentSource;
+  supersedes: null;
+}
+
+/** `intent/update` — the new head, superseding the version the caller named. */
+export interface IntentUpdateResult {
+  intent_id: string;
+  version: number;
+  source: IntentSource;
+  supersedes: number | null;
+}
+
+/** `intent/list` — every intent the session has agreed to. */
+export interface IntentListResult {
+  session_id: string;
+  count: number;
+  intents: IntentView[];
+}
+
+/** A §14.2 task row as the RPC projects it. */
+export interface TaskView {
+  task_id: string;
+  title: string;
+  status: TaskStatus;
+  assignee: string | null;
+  session_id: string | null;
+  intent_id: string | null;
+}
+
+/** `task/list` — the session's tasks, title-then-id ordered. */
+export interface TaskListResult {
+  session_id: string;
+  count: number;
+  tasks: TaskView[];
+}
+
+/** `task/state/set` — the transition that was recorded (`task/state@1`). */
+export interface TaskStateSetResult {
+  task_id: string;
+  from: TaskStatus;
+  to: TaskStatus;
+  reason: string | null;
+  actor: string;
+}
+
 export interface RpcError {
   code: number;
   message: string;

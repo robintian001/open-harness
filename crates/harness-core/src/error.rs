@@ -157,6 +157,13 @@ pub enum CoreError {
     /// sentence. Like 1009 it is an adjudication, not a failure of the harness.
     #[error("replay branch is read-only: {0}")]
     ReplayReadonly(String),
+    /// `intent/update` named a base version that is behind the intent's current head (§14.1
+    /// 「intent 版本单调、旧版不可编辑」). Maps to `INTENT_VERSION_STALE` (1008, §24.2): a
+    /// revise is appended against the head, so a caller holding a stale version would silently
+    /// fork the intent chain — the refusal makes them re-read first. This is the code's only
+    /// production point; nothing else in §24.2 emits it.
+    #[error("intent version stale: {0}")]
+    IntentVersionStale(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

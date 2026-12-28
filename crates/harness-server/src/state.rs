@@ -12,10 +12,12 @@ use harness_core::checkpoint::{CheckpointStore, CheckpointWatch};
 use harness_core::config::HarnessConfig;
 use harness_core::event_bus::EventBus;
 use harness_core::gate::GateRunner;
-use harness_core::ids::{ScopeId, SessionId};
+use harness_core::ids::{AgentId, ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
 use harness_core::replay::ReplayRunner;
 use harness_core::session::manager::SessionManager;
+use harness_core::Session;
+use harness_orchestration::Orchestrator;
 use harness_security::ApprovalEngine;
 use harness_telemetry::metrics::Metrics;
 use harness_tools::{RegistryInvoker, ToolRegistry};
@@ -61,6 +63,12 @@ pub struct ServerState {
     /// nothing — and every connection to one session shares the watch that is
     /// parking the turn, which is what makes 1011 observable.
     pub watches: Mutex<HashMap<SessionId, Arc<CheckpointWatch>>>,
+    /// §14 / §24.1: the live intent (§14.1) and task (§14.2) projections, one per
+    /// session. The durable record is the event stream the `Orchestrator` appends
+    /// (`intent/version@1`, `task/state@1`); this map only keeps the in-process read
+    /// table the `intent/*` / `task/*` RPCs answer from alive across requests. Built
+    /// on first use, so a session that never names an intent pays nothing.
+    pub orchestrators: Mutex<HashMap<SessionId, Arc<Orchestrator>>>,
     /// §18: where the audit rows go. A [`NullAuditSink`] when
     /// `[telemetry].audit_enabled = false` or the backend keeps no audit table,
     /// so the handlers stay unconditional and the decision lives in one place.
@@ -90,6 +98,21 @@ impl ServerState {
         Arc::clone(
             map.entry(session)
                 .or_insert_with(|| Arc::new(CheckpointWatch::new())),
+        )
+    }
+
+    /// §14.1 / §14.2: the intent/task store for `session`, creating it on first use.
+    /// The caller has already resolved and scope-checked the session handle, so the
+    /// orchestrator inherits that tenant — a foreign caller never reaches this map
+    /// with someone else's session (§16). The `team_id` is a fresh handle because the
+    /// intent/task group reads only the two stores, never the team roster (§14.3).
+    pub fn orchestrator(&self, session: Arc<Session>) -> Arc<Orchestrator> {
+        let id = session.id();
+        let scope = session.scope();
+        let mut map = self.orchestrators.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(id)
+                .or_insert_with(|| Arc::new(Orchestrator::new(session, AgentId::new(), scope))),
         )
     }
 }

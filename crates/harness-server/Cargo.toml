@@ -43,6 +43,8 @@ harness-security = { workspace = true }
 # §18: per-request spans, the metric instruments the handlers record into, and the
 # audit sink the store hands out.
 harness-telemetry = { workspace = true }
+# §24.1 intent/task group: the read-projection stores (§14) the RPC methods answer from.
+harness-orchestration = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

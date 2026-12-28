@@ -712,6 +712,151 @@ describe("replay (§34)", () => {
   });
 });
 
+describe("intent/task surface (§14, M6 PR-G)", () => {
+  it("intentCreate defaults away an unset source and returns the v1", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.intentCreate("s1", "把导出改成 CSV");
+    const req = sock.lastRequest();
+    expect(req.method).toBe("intent/create");
+    // No `source` key when omitted: the server defaults it to user_edit, and sending
+    // `null` would be an unknown source rather than a default.
+    expect(req.params).toEqual({ session_id: "s1", statement: "把导出改成 CSV" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { intent_id: "int-1", version: 1, source: "user_edit", supersedes: null },
+    });
+    await expect(p).resolves.toMatchObject({ version: 1, supersedes: null });
+
+    const q = client.intentCreate("s1", "回滚", { source: "regression_feedback" });
+    expect(sock.lastRequest().params).toEqual({
+      session_id: "s1",
+      statement: "回滚",
+      source: "regression_feedback",
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { intent_id: "int-2", version: 1, source: "regression_feedback", supersedes: null },
+    });
+    await expect(q).resolves.toMatchObject({ source: "regression_feedback" });
+  });
+
+  it("intentGet/List read the chain, taskList omits an unset limit", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const g = client.intentGet("s1", "int-1");
+    expect(sock.lastRequest()).toMatchObject({ method: "intent/get" });
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", intent_id: "int-1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: {
+        intent_id: "int-1",
+        head: 2,
+        revisions: [
+          { version: 1, statement: "初稿", supersedes: null, source: "user_edit" },
+          { version: 2, statement: "改法", supersedes: 1, source: "user_edit" },
+        ],
+      },
+    });
+    await expect(g).resolves.toMatchObject({ head: 2, revisions: [{ version: 1 }, { version: 2 }] });
+
+    const l = client.intentList("s1");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { session_id: "s1", count: 1, intents: [] },
+    });
+    await expect(l).resolves.toMatchObject({ count: 1 });
+
+    const t = client.taskList("s1");
+    expect(sock.lastRequest().method).toBe("task/list");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { session_id: "s1", count: 0, tasks: [] },
+    });
+    await expect(t).resolves.toMatchObject({ count: 0 });
+  });
+
+  it("taskStateSet forwards reason/actor only when set", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.taskStateSet("s1", "task-1", "running");
+    expect(sock.lastRequest().method).toBe("task/state/set");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", task_id: "task-1", to: "running" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { task_id: "task-1", from: "pending", to: "running", reason: null, actor: "a-1" },
+    });
+    await expect(p).resolves.toMatchObject({ from: "pending", to: "running" });
+
+    const q = client.taskStateSet("s1", "task-1", "done", { reason: "验收通过", actor: "agent-9" });
+    expect(sock.lastRequest().params).toEqual({
+      session_id: "s1",
+      task_id: "task-1",
+      to: "done",
+      reason: "验收通过",
+      actor: "agent-9",
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { task_id: "task-1", from: "running", to: "done", reason: "验收通过", actor: "agent-9" },
+    });
+    await expect(q).resolves.toMatchObject({ to: "done", actor: "agent-9" });
+  });
+
+  it("separates a 1008 stale-base verdict from a -32602 ahead-base mistake (§24.2)", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    expect(Codes.IntentVersionStale).toBe(1008);
+
+    const stale = client.intentUpdate("s1", "int-1", "再改", 1);
+    const req = sock.lastRequest();
+    expect(req.method).toBe("intent/update");
+    expect(req.params).toEqual({
+      session_id: "s1",
+      intent_id: "int-1",
+      statement: "再改",
+      intent_version: 1,
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      error: { code: Codes.IntentVersionStale, message: "intent is at v2, base v1 is stale" },
+    });
+    const err = await stale.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.IntentVersionStale);
+
+    // A base ahead of the head is a bad anchor, not a concurrency verdict, so it must not
+    // arrive under 1008.
+    const ahead = client.intentUpdate("s1", "int-1", "超前", 9);
+    const req2 = sock.lastRequest();
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req2.id,
+      error: { code: -32602, message: "intent_version v9 is ahead of head v2" },
+    });
+    const err2 = await ahead.then(() => null).catch((e) => e as { code: number });
+    expect(err2?.code).toBe(-32602);
+    expect(err2?.code).not.toBe(Codes.IntentVersionStale);
+  });
+});
+
 describe("fetchToken", () => {
   it("POSTs to /auth/token and parses the bearer response", async () => {
     const calls: { url: string; init: Record<string, unknown> }[] = [];

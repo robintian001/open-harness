@@ -1,7 +1,7 @@
 {
   "name": "@open-harness/ui",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
   "description": "open-harness web/desktop UI: a React SPA that consumes @open-harness/sdk (M5).",
   "scripts": {

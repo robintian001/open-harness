@@ -69,9 +69,12 @@ jobs:
   # client side: type-check both packages and run their vitest suites.
   # Order matters: `ui` resolves the SDK through its `types`, which point at the
   # gitignored `sdk/dist`, so the SDK must be built before the UI is checked.
-  # `desktop/` is deliberately not here yet: its Tauri build needs native system
-  # libraries (webkit2gtk & co.) and `desktop/src-tauri` has no committed
-  # Cargo.lock, so `--locked` cannot be honoured — see architecture doc §36.
+  # `desktop/` is deliberately not here: its Tauri build links native system
+  # libraries (webkit2gtk & co.) the ubuntu runner does not carry, so it stays out
+  # of the fmt/clippy/msrv/test/deny gates (§3 workspace `exclude`). It now has a
+  # committed `desktop/src-tauri/Cargo.lock`, so its own build is reproducible under
+  # `--locked` — a packaging guarantee, not a reason to pull the native tree into these
+  # gates. The in/out decision is recorded in the architecture doc §36 (M6 PR-G).
   frontend:
     name: frontend (sdk + ui)
     runs-on: ubuntu-latest

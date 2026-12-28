@@ -282,6 +282,10 @@ pub(crate) fn core_err(e: CoreError) -> ErrorObject {
         // `CoreError::Gate` at -32602 rather than borrowing a code §24.2 does not list.
         CoreError::ReplayReadonly(s) => ErrorObject::new(codes::REPLAY_READONLY, s),
         CoreError::Replay(s) => ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, s),
+        // §14.1 / §24.2: a revise against a base version behind the head is 1008, not a
+        // silent fork of the intent chain — the caller must re-read the head first. Only
+        // `intent/update` produces it.
+        CoreError::IntentVersionStale(s) => ErrorObject::new(codes::INTENT_VERSION_STALE, s),
         CoreError::EventNotFound(s) => {
             ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, format!("no such event: {s}"))
         }

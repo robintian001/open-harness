@@ -22,6 +22,11 @@ import type {
   GateRunResult,
   GateStatusResult,
   InboundFrame,
+  IntentCreateResult,
+  IntentListResult,
+  IntentSource,
+  IntentUpdateResult,
+  IntentView,
   ReleaseNext,
   ReplayDiffResult,
   ReplayPromoteResult,
@@ -30,6 +35,10 @@ import type {
   RpcError,
   SessionEvent,
   SessionMeta,
+  TaskListResult,
+  TaskStateSetResult,
+  TaskStatus,
+  TaskView,
   ToolCallResult,
   ToolDescriptor,
 } from "./types.js";
@@ -502,6 +511,94 @@ export class HarnessClient {
    */
   replayPromote(sessionId: string, replayId: string): Promise<ReplayPromoteResult> {
     return this.request("replay/promote", { session_id: sessionId, replay_id: replayId });
+  }
+
+  /**
+   * §14.1 `intent/create(session_id, statement[, source])` — agree to a v1 intent. The
+   * durable record is the `intent/version@1` the orchestrator appends, so a replay rebuilds
+   * the chain; `source` defaults to `user_edit` when omitted.
+   */
+  intentCreate(
+    sessionId: string,
+    statement: string,
+    opts?: { source?: IntentSource },
+  ): Promise<IntentCreateResult> {
+    const { source } = opts ?? {};
+    return this.request("intent/create", {
+      session_id: sessionId,
+      statement,
+      ...(source ? { source } : {}),
+    });
+  }
+  /**
+   * §14.1 `intent/get(session_id, intent_id)` — the whole revision chain plus its head, so a
+   * panel renders the statement and its lineage in one call. An unknown id is invalid-params.
+   */
+  intentGet(sessionId: string, intentId: string): Promise<IntentView> {
+    return this.request("intent/get", { session_id: sessionId, intent_id: intentId });
+  }
+  /** §14.1 `intent/list(session_id)` — every intent this session has agreed to. */
+  intentList(sessionId: string): Promise<IntentListResult> {
+    return this.request("intent/list", { session_id: sessionId });
+  }
+  /**
+   * §14.1 `intent/update(session_id, intent_id, statement, intentVersion[, source])` — append a
+   * superseding version under optimistic concurrency. The caller names the `intentVersion` it
+   * read; if it is behind the head the revise would silently fork the chain, so the server
+   * rejects with 1008 (`Codes.IntentVersionStale`) rather than fork.
+   */
+  intentUpdate(
+    sessionId: string,
+    intentId: string,
+    statement: string,
+    intentVersion: number,
+    opts?: { source?: IntentSource },
+  ): Promise<IntentUpdateResult> {
+    const { source } = opts ?? {};
+    return this.request("intent/update", {
+      session_id: sessionId,
+      intent_id: intentId,
+      statement,
+      intent_version: intentVersion,
+      ...(source ? { source } : {}),
+    });
+  }
+
+  /**
+   * §14.2 `task/list(session_id[, limit])` — the session's tasks, title-then-id so polls are
+   * stable. There is deliberately no `task/create`: a task is born from the loop or a
+   * sub-agent hand-off, not from a panel call (§24.1).
+   */
+  taskList(sessionId: string, opts?: { limit?: number }): Promise<TaskListResult> {
+    const { limit } = opts ?? {};
+    return this.request("task/list", {
+      session_id: sessionId,
+      ...(limit !== undefined ? { limit } : {}),
+    });
+  }
+  /** §14.2 `task/get(session_id, task_id)` — one task, or invalid-params if this session never had it. */
+  taskGet(sessionId: string, taskId: string): Promise<TaskView> {
+    return this.request("task/get", { session_id: sessionId, task_id: taskId });
+  }
+  /**
+   * §14.2 `task/state/set(session_id, task_id, to[, reason][, actor])` — move a task between
+   * lifecycle states. Moving *into* `running` runs §33's gate first, so a task whose upstream
+   * bar is not green is refused with 1009 (`Codes.TaskGateUnmet`) and stays `pending`.
+   */
+  taskStateSet(
+    sessionId: string,
+    taskId: string,
+    to: TaskStatus,
+    opts?: { reason?: string; actor?: string },
+  ): Promise<TaskStateSetResult> {
+    const { reason, actor } = opts ?? {};
+    return this.request("task/state/set", {
+      session_id: sessionId,
+      task_id: taskId,
+      to,
+      ...(reason ? { reason } : {}),
+      ...(actor ? { actor } : {}),
+    });
   }
 
   /** Typed helper: subscribe to the `session/event` stream. */

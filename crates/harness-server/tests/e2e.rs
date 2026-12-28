@@ -3387,3 +3387,168 @@ async fn replay_group_is_routed_and_refuses_foreign_tenants() {
         );
     }
 }
+
+/// §14.1 / §24.1: the intent group is routed and a revise guarded by an optimistic base
+/// version behaves exactly as §24.2 promises — a base behind the head is **1008**, the
+/// code's only production point, and nothing else about the call happened. The task group is
+/// routed too (no `task/create` per §24.1), and both read tables start empty on a fresh session.
+#[tokio::test]
+async fn intent_version_stale_is_1008_and_groups_are_routed() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("ivt".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "ivt").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create a v1 intent.
+    let created = c
+        .request(
+            "intent/create",
+            json!({"session_id": &sid, "statement": "ship feature X"}),
+            &mut pending,
+        )
+        .await;
+    let iid = created["result"]["intent_id"].as_str().unwrap().to_string();
+    assert_eq!(created["result"]["version"], json!(1), "{created}");
+    assert_eq!(created["result"]["source"], json!("user_edit"), "{created}");
+
+    // Read it back: head is v1 and the chain has one revision.
+    let got = c
+        .request(
+            "intent/get",
+            json!({"session_id": &sid, "intent_id": &iid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(got["result"]["head"], json!(1), "{got}");
+    assert_eq!(got["result"]["revisions"].as_array().unwrap().len(), 1);
+
+    // List shows the one intent for this session.
+    let listed = c
+        .request("intent/list", json!({"session_id": &sid}), &mut pending)
+        .await;
+    assert_eq!(listed["result"]["count"], json!(1), "{listed}");
+
+    // Revise against the head (base v1) succeeds and appends v2 superseding v1.
+    let updated = c
+        .request(
+            "intent/update",
+            json!({"session_id": &sid, "intent_id": &iid, "statement": "ship X then Y", "intent_version": 1}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(updated["result"]["version"], json!(2), "{updated}");
+    assert_eq!(updated["result"]["supersedes"], json!(1), "{updated}");
+
+    // The same base is now stale: the head moved to v2, so a revise from v1 is refused
+    // with 1008 rather than silently forking the chain (§24.2).
+    let stale = c
+        .request(
+            "intent/update",
+            json!({"session_id": &sid, "intent_id": &iid, "statement": "forked", "intent_version": 1}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        stale["error"]["code"].as_i64(),
+        Some(codes::INTENT_VERSION_STALE),
+        "a stale base is 1008, not a fork: {stale}"
+    );
+    // The refusal left the head untouched.
+    let after = c
+        .request(
+            "intent/get",
+            json!({"session_id": &sid, "intent_id": &iid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(after["result"]["head"], json!(2), "{after}");
+
+    // The task group is routed (not -32601) and reads an empty table on a fresh session;
+    // §24.1 lists no `task/create`, so it is absent from the registry.
+    for method in ["task/list", "task/get", "task/state/set"] {
+        let reply = c
+            .request(method, json!({"session_id": &sid}), &mut pending)
+            .await;
+        assert_ne!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::METHOD_NOT_FOUND),
+            "{method} is registered (§24.1)"
+        );
+    }
+    let empty = c
+        .request("task/list", json!({"session_id": &sid}), &mut pending)
+        .await;
+    assert_eq!(empty["result"]["count"], json!(0), "{empty}");
+    let no_create = c.request("task/create", json!({}), &mut pending).await;
+    assert_eq!(
+        no_create["error"]["code"].as_i64(),
+        Some(jsonrpc_codes::METHOD_NOT_FOUND),
+        "{no_create}"
+    );
+}
+
+/// §24.1 / §16: the intent and task groups are tenant-gated like every other group — a
+/// foreign scope reaches the method but never another tenant's session (1003).
+#[tokio::test]
+async fn intent_task_groups_refuse_foreign_tenants() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("itf".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "itf").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut other = Client::connect(addr).await;
+    let mut op = Vec::new();
+    let handshake = other
+        .request(
+            "auth",
+            json!({"token": "itf", "scope": "org/other"}),
+            &mut op,
+        )
+        .await;
+    assert_eq!(handshake["result"]["auth"], "ok", "{handshake}");
+    for (method, params) in [
+        ("intent/list", json!({"session_id": &sid})),
+        (
+            "intent/get",
+            json!({"session_id": &sid, "intent_id": uuid_like()}),
+        ),
+        (
+            "intent/update",
+            json!({"session_id": &sid, "intent_id": uuid_like(), "statement": "x", "intent_version": 1}),
+        ),
+        ("task/list", json!({"session_id": &sid})),
+        (
+            "task/state/set",
+            json!({"session_id": &sid, "task_id": uuid_like(), "to": "running"}),
+        ),
+    ] {
+        let denied = other.request(method, params, &mut op).await;
+        assert_eq!(
+            denied["error"]["code"],
+            codes::SCOPE_DENIED,
+            "one tenant cannot read another's orchestration: {denied}"
+        );
+    }
+}

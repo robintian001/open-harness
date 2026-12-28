@@ -2,29 +2,35 @@
 
 Rust Agent Runtime — event-sourced session log + capability seams + plugin host.
 
-Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.23.
+Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md) v0.24.
 
 ## Status
 
-Milestone **M5** (access authentication + frontend-facing surface) has landed at
-version `0.5.0`. It follows M1 (vertical slice, `0.1.0`), M2 (concurrency,
-durability, real tools, metering, `0.2.0`), M3 (JSON-RPC/WS server + security
-foundation, `0.3.0`) and M4 (plugin host + multi-agent orchestration, `0.4.0`).
-**M6 is in progress on the same `0.5.0`** (no bump until the milestone closes):
-PR-1 landed the §27 scope tree and the write side of tenancy, PR-2 wired scope
-validation into every trust boundary and pushed tenant visibility filtering into
-SQL, PR-3 delivered the event identity + DAG truth + the §22.1 `checkpoint_wait`
-suspension point (making error code 1011 reachable for the first time). The
-close-out round then follows: PR-A gave the three consumers (SDK / UI / CLI) the
-checkpoint surface and corrected the reconciliation ledger, PR-B landed §18
-observability — the new `harness-telemetry` crate plus a tamper-evident audit
-chain in `harness-persist` — and PR-C completed §17.2 (the last two session event
-kinds, `system/message@1` and `session/end-seed@1`, both with real producers) and
-§17.4's payload migration chain as pure functions. For a
-code-as-truth list of what the protocol surface actually implements (15 of the
-§24 methods today), see **§36 (implementation-status reconciliation)**
-in `docs/harness-rust-architecture.md` — the design doc's "done" markers mean
-*specified*, not *implemented*. Current workspace (13 crates):
+Milestone **M6** (protocol-surface close-out) has landed at version `0.6.0`. It
+follows M1 (vertical slice, `0.1.0`), M2 (concurrency, durability, real tools,
+metering, `0.2.0`), M3 (JSON-RPC/WS server + security foundation, `0.3.0`),
+M4 (plugin host + multi-agent orchestration, `0.4.0`) and M5 (access
+authentication + frontend-facing surface, `0.5.0`).
+**M6 ran PR-1 … PR-G on the same `0.5.0` and settled with a single `0.6.0`
+bump at PR-G** (tag `m6-complete`): PR-1 landed the §27 scope tree and the write
+side of tenancy, PR-2 wired scope validation into every trust boundary and pushed
+tenant visibility filtering into SQL, PR-3 delivered the event identity + DAG
+truth + the §22.1 `checkpoint_wait` suspension point (making error code 1011
+reachable for the first time). The close-out round then followed: PR-A gave the
+three consumers (SDK / UI / CLI) the checkpoint surface and corrected the
+reconciliation ledger, PR-B landed §18 observability — the new `harness-telemetry`
+crate plus a tamper-evident audit chain in `harness-persist` — PR-C completed
+§17.2 (the last two session event kinds, `system/message@1` and
+`session/end-seed@1`, both with real producers) and §17.4's payload migration
+chain as pure functions, PR-D built the §32 attribution index, PR-E the §33 gate
+runner (making 1009 reachable) and PR-F the §34 replay engine + snapshot store
+(making 1010 reachable and finally giving `branch` a producer), and PR-G delivered
+the `intent/*` / `task/*` RPC group (making 1008 reachable), removed the
+`#[deprecated] SessionLog` alias and bumped the workspace to `0.6.0`. For a
+code-as-truth list of what the protocol surface actually implements (31 of the
+§24 methods, 27 event kinds, `SCHEMA_VERSION` 12), see **§36 (implementation-status
+reconciliation)** in `docs/harness-rust-architecture.md` — the design doc's "done"
+markers mean *specified*, not *implemented*. Current workspace (13 crates):
 
 | crate                 | role                                                        |
 |-----------------------|-------------------------------------------------------------|
@@ -136,7 +142,7 @@ event to the session log — is now covered against the durable backend by
   sessions → live event stream → tool/approval panels) built on the SDK; `desktop/`
   wraps the same SPA in a Tauri v2 shell (excluded from the workspace).
 
-## What M6 has landed (still `0.5.0`)
+## What M6 landed (PR-1 … PR-G, settled at `0.6.0`)
 
 The first M6 PR (still version `0.5.0` — no bump until the milestone closes)
 turns the §27 scope tree from a design sketch into real code and closes the
@@ -312,6 +318,73 @@ missing kinds and §17.4's replay-as-pure-function rule, with no new crate:
   method, no error-code change, and `SCHEMA_VERSION` stays **8** — this PR touches
   payloads, not DDL.
 
+The fourth close-out PR (PR-D) builds the §32 attribution index **inside
+`harness-core` + `harness-persist`** — no new crate (still `0.5.0`):
+
+- **`file/change@1`** (§17.3): the tool pipeline's `post_process` stage diffs a
+  write against the prior file (`similar`) and the loop appends one attributed
+  change per touched file, keyed by a new `ChangeId`.
+- **Lookup + history** (§24): `attribution/lookup(session, file, line)` and
+  `attribution/history` RPC, backed by migrations V9/V10 (`SCHEMA_VERSION` → 10).
+  An empty range is a first-class verdict ("no attributed change covers this"),
+  not a miss — the SDK carries `rangeIsEmpty()` / `rangeCovers()` so both sides
+  read the same rule. **1012 `ATTRIBUTION_STALE`** becomes reachable.
+- **Release budget** (§20): `attribution_budgets` asserts lookup stays under 5 ms
+  over 10⁵ blocks and a cold index rebuild under 3 s (release profile, CI perf job).
+
+The fifth close-out PR (PR-E) delivers the §33 gate runner, again **in core +
+`harness-tools`** rather than a new crate (still `0.5.0`):
+
+- **`gate/result@1`** (§17.3): L0–L3 verification levels; `harness-tools`
+  reuses the sandbox to run the commands, and an unfinished run publishes
+  nothing — `pending`/`running` are *not* a verdict.
+- **RPC + DAG** (§24): `gate/run` / `gate/status` / `gate/list`, migration V11
+  (`SCHEMA_VERSION` → 11). A task whose prerequisite bar is unmet is refused
+  **1009 `TASK_GATE_UNMET`** — an adjudication, not a retryable failure; the same
+  sentence also arrives as a `gate/list` `blocked` reply, so it has two exits.
+- **Release budget** (§20): `gate_l0_under_100ms` / `gate_l1_startup_under_5s`.
+
+The sixth close-out PR (PR-F) ships the §34 replay engine and the §15.3 snapshot
+store, once more without a dedicated crate (still `0.5.0`):
+
+- **`session/branch_promoted@1`** (§17.3): replay runs from an anchor under a new
+  instruction, produces a branch, and promotion appends onto `main` — **this is
+  the runtime's first non-`main` `branch` producer**, so the §36.2 branch row moves
+  from half-done to `[code]` (the capability is *replay-scoped*, not general
+  forking).
+- **Read-only branches** (§24): `replay/start` / `replay/status` / `replay/diff` /
+  `replay/promote`, migration V12 (`SCHEMA_VERSION` → **12**). Writing to an
+  un-promoted branch raises **1010 `REPLAY_READONLY`** via
+  `Session::ensure_writable`; the correct response is `replay/promote`, not a retry.
+  `SnapshotStore` (save/load/gc/checksum) lets derived history start from a
+  snapshot, and a checksum mismatch falls back to full replay.
+- **Release budget** (§20): `replay_start_under_2s` / `replay_diff_under_500ms` /
+  `snapshot_save_under_200ms`, plus the §19 branch-diff and snapshot-consistency
+  contract tests.
+
+The final close-out PR (PR-G) is the API settlement and the **`0.5.0` → `0.6.0`
+bump** — one commit, the only place this milestone tags and pushes:
+
+- **`intent/*` + `task/*` RPC** (§24.1): `intent/create` / `intent/get` /
+  `intent/list` / `intent/update` and `task/list` / `task/get` / `task/state/set`
+  (**24 → 31 registered**). `harness-server` depends on `harness-orchestration`
+  for the first time — the read projection hangs off a per-session lazily built
+  `Orchestrator`, while the durable source of truth stays the event stream
+  (`intent/version@1` / `task/state@1`, kinds both pre-existing — **PR-G adds no
+  new kind**). There is no `task/create`: tasks are born in the loop / sub-agents.
+- **1008 `INTENT_VERSION_STALE` becomes reachable** (its first and only
+  production point): `intent/update` refuses a silent intent-chain fork when the
+  client's `intent_version` trails the head; a version *ahead* of head is a bad
+  anchor and returns `-32602` instead.
+- **API settlement**: the `#[deprecated] pub use Session as SessionLog` alias is
+  removed, so PR-3's `EventDraft` breaking signature and the deletion of
+  `append_with_parent` take effect with the release. Consumer doc §8 moves from
+  "pending inside 0.5.0" to "settled at 0.6.0".
+- **SDK** (§26): `intentCreate/Get/List/Update` + `taskList/Get/StateSet` (9
+  types) — SDK wrapper count now **31 = server registrations 31**.
+- **Still `-32601`**: the three `update/*` methods, which belong to **M7** (OTA,
+  §11) — deliberately out of M6.
+
 ## Build & Run
 
 Rust **1.94** is the MSRV (`workspace.package.rust-version`) — the floor the
@@ -396,35 +469,34 @@ through `Cargo.toml` version ranges; the runtime contract is JSON-RPC 2.0
 over WebSocket (§24) plus the thin SDK (§26). No product name (ADE or
 otherwise) may appear under `crates/**` outside this README and `docs/`.
 
-## What comes next (M6+)
+## What comes next (M7+)
 
-M1–M5 are on `main` (tags `m1-complete` … `m5-complete`). Remaining roadmap items:
+M1–M6 are on `main` (tags `m1-complete` … `m6-complete`, the last at `0.6.0`).
+Remaining roadmap items:
 
-- **M6** — after PR-1 (write isolation), PR-2 (trust-boundary validation +
-  SQL filtering), PR-3 (event identity, DAG truth, `checkpoint_wait`) and the
-  close-out PR-A (checkpoint consumers), PR-B (§18 observability) and PR-C
-  (§17.2 event completion + §17.4 payload chain), what remains is protocol
-  delivery rather than tenancy: the `intent/*` / `task/*` RPC group (§31.3) — the
-  envelope columns those methods would populate are being written since PR-3, but
-  no RPC reads them back yet; the §32 attribution index, §33 gate runner and §34
-  replay engine, which PR-3 deliberately left out so each can be validated against
-  its own §20 performance target; a `SessionId` wire form carrying its scope prefix
-  (currently enforced by two runtime checks); and the close-out bump to `0.6.0`
-  (which is where `SessionLog` finally goes away, the PR-3 API break is settled, and
-  the §17.4 `@1 → @2` declaration is allowed to be published).
+- **M7** — the `update/*` method group (`update/status` / `update/trigger` /
+  `update/rollback`) and the §11.6 OTA state machine with canary/rollback, still
+  returning `-32601`; removal of the M3 legacy handshake `auth.params.scope`
+  (deprecated since PR-1); and publishing the §17.4 `@1 → @2` payload declaration
+  (declared in the PR-C chain, unpublished because renaming a shipped kind is a
+  wire break).
+- **M8** — §10.4 platform acceptance, cross-platform sandbox/plugin security test
+  gates, and a `SessionId` wire form carrying its scope prefix (currently enforced
+  by two runtime checks).
 - Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is
-  reserved), Bundle packaging / OTA (§11), and further platform work.
+  reserved) and further platform work.
 
 A note on the envelope fields (`parent_event_id`, `branch`, `task_id`,
-`intent_version`) and the `event_id` PR-3 added: as of PR-3 the log mints,
-stores and round-trips all five, and the agent loop plus
-`harness-orchestration` are real producers for `event_id`, `parent_event_id`,
-`task_id` and `intent_version`. `branch` is the exception — the column, the
-draft field and the read-back path all work, but no runtime code writes anything
-but `main` until §34 lands, so a consumer must not build a branch-aware
-trajectory graph on it yet (see §36 of the architecture doc). Hosts that append
-events outside the agent loop must pass `EventDraft` explicitly or set
-`Session::set_attribution`; the defaults will not invent a parent.
+`intent_version`) and the `event_id` PR-3 added: the log mints, stores and
+round-trips all five, and the agent loop plus `harness-orchestration` are real
+producers for `event_id`, `parent_event_id`, `task_id` and `intent_version`.
+`branch` now has a producer too, but only via the §34 replay engine (PR-F): a
+replay writes a `branch_N`, and only `session/branch_promoted@1` folds it back
+onto `main`. There is still **no general forking of a live session onto a branch**,
+so a consumer must not build a branch-aware trajectory graph on `main` alone
+(see §36 of the architecture doc). Hosts that append events outside the agent loop
+must pass `EventDraft` explicitly or set `Session::set_attribution`; the defaults
+will not invent a parent.
 
 ## License
 

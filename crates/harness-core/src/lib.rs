@@ -71,11 +71,3 @@ pub use session::{
     events_to_history, events_to_history_provenance, is_end_seed, split_end_seed,
     CompactionResolver, Session, TurnGuard,
 };
-
-/// M1 name for the session handle, kept so early consumers compile while they
-/// migrate to the async API.
-#[deprecated(
-    since = "0.2.0",
-    note = "renamed to `Session`; the log is now a `SessionPersistence` backend"
-)]
-pub use Session as SessionLog;

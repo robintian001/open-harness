@@ -250,6 +250,7 @@ impl ServerBuilder {
             default_scope,
             checkpoints,
             watches: Mutex::new(HashMap::new()),
+            orchestrators: Mutex::new(HashMap::new()),
             audit: obs.audit,
             metrics: obs.metrics,
             telemetry: obs.pipeline,

@@ -137,6 +137,11 @@ impl Orchestrator {
         self.intents.lock().await.get(id).cloned()
     }
 
+    /// Every intent this session has agreed to, newest-creation order stable by id (§14.1).
+    pub async fn list_intents(&self) -> Vec<Intent> {
+        self.intents.lock().await.list()
+    }
+
     // ---- Task -------------------------------------------------------------
 
     /// Register a pending task (bound to the orchestrator's session). No event
@@ -154,6 +159,11 @@ impl Orchestrator {
 
     pub async fn task(&self, id: TaskId) -> Option<Task> {
         self.tasks.lock().await.get(id).cloned()
+    }
+
+    /// Every registered task for this session, title-then-id ordered (§14.2).
+    pub async fn list_tasks(&self) -> Vec<Task> {
+        self.tasks.lock().await.list()
     }
 
     /// §14: name the agent that owns `task` in the task table.

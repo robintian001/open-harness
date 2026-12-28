@@ -4,7 +4,7 @@
 //! no longer the crash-recovery mechanism — WAL atomicity is. It survives here
 //! as the exchange format, which is where a torn tail *can* legitimately show
 //! up (a file copied mid-write, a truncated download), so M1's
-//! `SessionLog::repair` truncation lives on as `repair_file` / `decode_repair`
+//! session-repair truncation lives on as `repair_file` / `decode_repair`
 //! ahead of an import.
 
 use std::io::{BufReader, Cursor};

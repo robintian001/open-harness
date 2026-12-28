@@ -59,6 +59,15 @@ impl IntentStore {
         self.intents.get(&id)
     }
 
+    /// Every intent, ordered by id so a caller sees the same list twice. Like the
+    /// task table this is a projection of the log (§14), and an unordered map walk
+    /// would make a panel's list jitter between polls for no reason.
+    pub fn list(&self) -> Vec<Intent> {
+        let mut all: Vec<Intent> = self.intents.values().cloned().collect();
+        all.sort_by_key(|i| i.id.to_string());
+        all
+    }
+
     /// Create a v1 intent; returns the intent id and the `intent/version@1`
     /// payload to record.
     pub fn create(

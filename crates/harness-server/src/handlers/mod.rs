@@ -11,8 +11,10 @@ pub mod attribution;
 pub mod checkpoint;
 pub mod event;
 pub mod gate;
+pub mod intent;
 pub mod replay;
 pub mod session;
+pub mod task;
 pub mod tool;
 
 use serde_json::{json, Value as Json};
@@ -151,6 +153,18 @@ async fn route(
         "replay/status" => replay::status(state, scope, params).await,
         "replay/diff" => replay::diff(state, scope, params).await,
         "replay/promote" => replay::promote(state, scope, params).await,
+        // §24.1 intent group: the §14.1 read projection and its optimistic-concurrency
+        // revise. `create`/`update` append `intent/version@1` and so are actions; `get`/`list`
+        // are silent reads. `update` against a stale base is the one producer of 1008.
+        "intent/create" => intent::create(state, scope, params).await,
+        "intent/get" => intent::get(state, scope, params).await,
+        "intent/list" => intent::list(state, scope, params).await,
+        "intent/update" => intent::update(state, scope, params).await,
+        // §24.1 task group: read the table and move a task (§14.2). Only `state/set` writes
+        // (a `task/state@1`, and §33's gate check on a start), so it is the one action here.
+        "task/list" => task::list(state, scope, params).await,
+        "task/get" => task::get(state, scope, params).await,
+        "task/state/set" => task::state_set(state, scope, params).await,
         "health/ping" => admin::ping().await,
         "config/get" => admin::config(state).await,
         _ => Err(ErrorObject::new(

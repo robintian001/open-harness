@@ -104,7 +104,7 @@ pub fn decode_raw_line<R: BufRead>(r: &mut R) -> Result<Option<Vec<u8>>, FrameEr
 /// Convenience: read every intact event from a byte stream, stopping at the
 /// first incomplete/corrupt frame. Trailing bytes past the last good frame
 /// are dropped (caller can `seek` to `last_good_offset` and truncate the
-/// file — see `SessionLog::repair` in `session` module).
+/// file — see `repair_file` in `harness-persist`'s jsonl module).
 pub fn read_all<R: BufRead>(mut r: R) -> Result<Vec<SessionEvent>, FrameError> {
     let mut out = Vec::new();
     loop {
