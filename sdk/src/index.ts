@@ -15,7 +15,7 @@ export type {
 export { fetchToken } from "./auth.js";
 export type { FetchLike, FetchTokenOptions } from "./auth.js";
 
-export { Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty } from "./types.js";
+export { Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty, runIsOpen } from "./types.js";
 export type {
   ApiErrorCode,
   AttributionChange,
@@ -29,6 +29,16 @@ export type {
   DeltaEvent,
   EventKind,
   FileChangeData,
+  GateBar,
+  GateCommandSpec,
+  GateFailure,
+  GateKind,
+  GateLevel,
+  GateListResult,
+  GateResultData,
+  GateRunResult,
+  GateStatusResult,
+  GateVerdict,
   InboundFrame,
   LineRange,
   ReleaseNext,
@@ -39,4 +49,6 @@ export type {
   ToolCallResult,
   ToolDescriptor,
   TokenResponse,
+  VerificationRun,
+  VerificationStatus,
 } from "./types.js";

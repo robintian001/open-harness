@@ -10,6 +10,7 @@ pub mod approval;
 pub mod attribution;
 pub mod checkpoint;
 pub mod event;
+pub mod gate;
 pub mod session;
 pub mod tool;
 
@@ -136,6 +137,12 @@ async fn route(
         // (§32). Reads, so they are audit-silent unless the tenant check refuses them.
         "attribution/lookup" => attribution::lookup(state, scope, params).await,
         "attribution/history" => attribution::history(state, scope, params).await,
+        // §24.1 gate group: run one level, then read the verdicts and the bars (§33).
+        // `run` executes inside the pipeline's sandbox, so it is audited; the two reads
+        // are silent unless a tenant check refuses them.
+        "gate/run" => gate::run(state, scope, params).await,
+        "gate/status" => gate::status(state, scope, params).await,
+        "gate/list" => gate::list(state, scope, params).await,
         "health/ping" => admin::ping().await,
         "config/get" => admin::config(state).await,
         _ => Err(ErrorObject::new(
@@ -177,6 +184,9 @@ fn audit_kind(method: &str) -> Option<&'static str> {
         "checkpoint/set" => kinds::CHECKPOINT_SET,
         "checkpoint/clear" => kinds::CHECKPOINT_CLEAR,
         "checkpoint/release" => kinds::CHECKPOINT_RELEASE,
+        // §33: running a CI command against the workspace is an action, whatever its
+        // verdict — a red gate is still a command that ran.
+        "gate/run" => kinds::GATE_RUN,
         _ => return None,
     })
 }
@@ -230,6 +240,11 @@ fn audit_payload(method: &str, target: &str, result: Option<&Json>) -> Json {
             "verdict",
             "cancelled",
             "format",
+            // §33: which run, for which task, at which level — the three coordinates an
+            // investigator needs to replay a gate decision from the chain alone.
+            "verification_id",
+            "task_id",
+            "level",
         ] {
             if let Some(v) = r.get(key) {
                 p.insert(key.into(), v.clone());
@@ -246,10 +261,16 @@ fn string_field(json: &Json, key: &str) -> Option<String> {
 /// The object a request names for itself, used when the reply does not carry one
 /// (an MCP `tools/call` reply has neither a session nor a tool name in it).
 pub fn request_target(params: &Json) -> String {
-    ["session_id", "name", "checkpoint_id", "approval_id"]
-        .iter()
-        .find_map(|k| string_field(params, k))
-        .unwrap_or_default()
+    [
+        "session_id",
+        "name",
+        "checkpoint_id",
+        "approval_id",
+        "verification_id",
+    ]
+    .iter()
+    .find_map(|k| string_field(params, k))
+    .unwrap_or_default()
 }
 
 /// Metric side of the same funnel: only the counters an RPC handler can know.

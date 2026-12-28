@@ -247,6 +247,16 @@ pub(crate) fn core_err(e: CoreError) -> ErrorObject {
         // §32 / §24.2: "nobody owns this line" is an answer, not a failure, so it has
         // its own code instead of being folded into 1002 or an empty list.
         CoreError::AttributionMiss(s) => ErrorObject::new(codes::ATTRIBUTION_MISS, s),
+        // §33 / §24.2: 1009 carries both readings — a bar that is not green and a
+        // verification nobody ever ran (the table folds `TASK_NOT_FOUND` in). The
+        // messages differ, the code does not, and only `GateLedger` words them.
+        CoreError::TaskGateUnmet(s) | CoreError::TaskNotFound(s) => {
+            ErrorObject::new(codes::TASK_GATE_UNMET, s)
+        }
+        // A level the deployment does not advertise, or a runner that could not start:
+        // a caller/config mistake rather than a verdict about a task, so it keeps the
+        // standard -32602 instead of borrowing 1009 (§33).
+        CoreError::Gate(s) => ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, s),
         CoreError::EventNotFound(s) => {
             ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, format!("no such event: {s}"))
         }

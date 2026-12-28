@@ -11,6 +11,7 @@ pub mod context;
 pub mod error;
 pub mod event;
 pub mod event_bus;
+pub mod gate;
 pub mod hooks;
 pub mod ids;
 pub mod llm;
@@ -30,8 +31,8 @@ pub use checkpoint::{
     ReleaseDirective,
 };
 pub use config::{
-    ApprovalPolicy, AttributionConfig, CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig,
-    LlmProviderKind, SecurityConfig, SessionConfig, ToolConfig,
+    ApprovalPolicy, AttributionConfig, CompactionPolicy, ContextConfig, GateCommand, GateConfig,
+    HarnessConfig, LlmConfig, LlmProviderKind, SecurityConfig, SessionConfig, ToolConfig,
 };
 pub use context::{
     estimate_history_tokens, Budget, CharRatioEstimator, Compaction, CompactionPlan,
@@ -42,11 +43,16 @@ pub use event::{
     decode_line, encode_line, Content, EventBuilder, EventPayload, SessionEvent, MAX_FRAME_LEN,
 };
 pub use event_bus::{EventBus, ScopeSubscriber};
+pub use gate::{
+    run_batch, summary, CommandSpec, GateError, GateKind, GateLedger, GateLevel, GateOutcome,
+    GateRecorder, GateReport, GateRunner, GateStore, InMemoryGateStore, StubCall, StubGateRunner,
+    TaskDependency, TestFailure, VerificationRun, VerificationStatus,
+};
 pub use hooks::{Hook, HookContext, HookOutcome, HookPoint, HookRegistry};
 pub use ids::{
     ActorId, AgentId, ApprovalId, AuditId, BranchId, ChangeId, CheckpointId, CompactionId,
     ContentRef, EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ScopeId,
-    SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId, WorkflowId,
+    SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId, VerificationId, WorkflowId,
 };
 pub use observability::{NoUsageSink, UsageSink};
 pub use persist::{

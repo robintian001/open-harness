@@ -158,6 +158,19 @@ impl TaskStore {
         self.tasks.get(&id)
     }
 
+    /// Every registered task, ordered by title then id so a caller sees the same list twice.
+    /// The table is a projection of the log (§14), so an unordered map walk would make a
+    /// panel's list jitter between polls for no reason.
+    pub fn list(&self) -> Vec<Task> {
+        let mut all: Vec<Task> = self.tasks.values().cloned().collect();
+        all.sort_by(|a, b| {
+            a.title
+                .cmp(&b.title)
+                .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+        });
+        all
+    }
+
     /// Register a new pending task. No event is emitted for creation; the first
     /// transition records the state change.
     pub fn create(

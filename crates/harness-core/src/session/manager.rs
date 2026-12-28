@@ -35,6 +35,9 @@ pub struct SessionManager {
     /// the lookup budget and the per-file cap are an operator decision rather than a
     /// compiled-in constant.
     attribution: crate::config::AttributionConfig,
+    /// §33 / §29 `[gate]`: the commands, levels and enforcement flag every session opened
+    /// here runs its verifications under.
+    gate: crate::config::GateConfig,
     open: tokio::sync::Mutex<HashMap<SessionId, Arc<Session>>>,
 }
 
@@ -47,6 +50,7 @@ impl SessionManager {
             default_scope: ScopeId::default_local(),
             scope_tree: false,
             attribution: crate::config::AttributionConfig::default(),
+            gate: crate::config::GateConfig::default(),
             open: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -61,6 +65,7 @@ impl SessionManager {
             default_scope: ScopeId::default_local(),
             scope_tree: false,
             attribution: crate::config::AttributionConfig::default(),
+            gate: crate::config::GateConfig::default(),
             open: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -106,6 +111,18 @@ impl SessionManager {
     /// The attribution budgets this manager hands out (§32).
     pub fn attribution(&self) -> &crate::config::AttributionConfig {
         &self.attribution
+    }
+
+    /// §33: give sessions opened here these gate budgets. Applies to sessions opened
+    /// afterwards, which for a server means all of them.
+    pub fn with_gate(mut self, cfg: crate::config::GateConfig) -> Self {
+        self.gate = cfg;
+        self
+    }
+
+    /// The `[gate]` config this manager hands out (§33).
+    pub fn gate(&self) -> &crate::config::GateConfig {
+        &self.gate
     }
 
     /// Tenant used when a caller does not name one.
@@ -169,6 +186,9 @@ impl SessionManager {
         // §32: the budgets are applied before anything is recorded, so the per-file cap
         // the operator asked for is the cap the first block already sits under.
         session = session.with_attribution_config(self.attribution.clone());
+        // §33: same ordering rule — the config the operator asked for is the config the
+        // first verification of this process runs under.
+        session = session.with_gate_config(self.gate.clone());
         // §15.2 step 3: a session this process is reopening rather than creating gets
         // its attribution index back from the checkpoint watermark, so `attribution/lookup`
         // is answered from the live projection instead of re-reading the table per query.
@@ -179,6 +199,18 @@ impl SessionManager {
                 tracing::warn!(
                     session = %id,
                     "attribution rebuild at open failed (§15.2 step 3): {e}"
+                );
+            }
+        }
+        // §33: a reopened session has to remember which bars were already cleared, or a
+        // task that passed L1 before the restart could start again without one. Rows
+        // first, then the log; a failure only costs the live shortcut, since
+        // `gate/status` and `gate/list` still read the table directly.
+        if reopening && self.gate.enabled {
+            if let Err(e) = session.rebuild_gates().await {
+                tracing::warn!(
+                    session = %id,
+                    "gate rebuild at open failed (§15.2 step 3): {e}"
                 );
             }
         }

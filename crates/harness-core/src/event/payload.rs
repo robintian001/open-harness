@@ -11,10 +11,11 @@
 
 use crate::attribution::{ChangeFile, LineRange};
 use crate::error::ErrorInfo;
+use crate::gate::{GateKind, GateLevel, TestFailure};
 use crate::ids::{
     ActorId, AgentId, ApprovalId, ChangeId, CheckpointId, CompactionId, ContentRef, EventId,
     GoalId, IntentId, IntentVersion, MessageId, ModelId, StepId, TaskId, ToolCallId, TurnId,
-    WorkflowId,
+    VerificationId, WorkflowId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -591,6 +592,59 @@ pub struct FileChangePayload {
     pub supersedes: Option<ChangeId>,
 }
 
+/// `gate/result@1` (§17.3, §33): the §33 `verdict` field, which replaced the original
+/// `gate.passed` / `gate.failed` pair of kinds.
+///
+/// Three values because §33 needs the third one honestly: a level that is advertised
+/// but has no command configured (`[gate].per_level_commands` without an L2 entry, as in
+/// the stock config) reported as `skipped`, which is neither a green light nor a
+/// failure. A run that could not be expressed at all is a harness error, not an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GateVerdict {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+impl GateVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GateVerdict::Passed => "passed",
+            GateVerdict::Failed => "failed",
+            GateVerdict::Skipped => "skipped",
+        }
+    }
+}
+
+impl std::fmt::Display for GateVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `gate/result@1` (§17.3, §33): one verification run closing.
+///
+/// §17.3's row verbatim, with two deliberate omissions: no `command` and no
+/// `session_id`. The command is on the run row (`verification_runs`) and in the trace
+/// span, and repeating it per event would put an operator-editable string in the log the
+/// projection folds; the session is the envelope's. `task_id` is required here rather
+/// than optional, per §17.1's rule that orchestration and gate events name their task.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct GateResultPayload {
+    pub verification_id: VerificationId,
+    pub task_id: TaskId,
+    pub level: GateLevel,
+    pub kind: GateKind,
+    pub verdict: GateVerdict,
+    pub failures: Vec<TestFailure>,
+    /// A regression run names the failure event it exists to re-check (§33 闭环).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_of: Option<EventId>,
+    pub duration_ms: u32,
+}
+
 /// Discriminated union of every event payload, tagged on-wire by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", content = "data")]
@@ -645,6 +699,8 @@ pub enum EventPayload {
     GoalState(GoalStatePayload),
     #[serde(rename = "file/change@1")]
     FileChange(FileChangePayload),
+    #[serde(rename = "gate/result@1")]
+    GateResult(GateResultPayload),
 }
 
 /// Convenience for `(IntentId, IntentVersion)` stored in envelope when set.
@@ -684,6 +740,7 @@ impl EventPayload {
         "session/end-seed@1",
         "goal/state@1",
         "file/change@1",
+        "gate/result@1",
     ];
 
     /// The stable wire `kind` tag for this payload (§17.2), e.g.
@@ -716,6 +773,7 @@ impl EventPayload {
             EventPayload::SessionEndSeed(_) => "session/end-seed@1",
             EventPayload::GoalState(_) => "goal/state@1",
             EventPayload::FileChange(_) => "file/change@1",
+            EventPayload::GateResult(_) => "gate/result@1",
         }
     }
 }

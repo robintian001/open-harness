@@ -125,6 +125,10 @@ newtype_uuid_id!(AuditId, "aud");
 // the `post_process` stage and carried by `file/change@1`, so a `(file, line)`
 // lookup can name the change even after later edits moved the lines around.
 newtype_uuid_id!(ChangeId, "chg");
+// §33 gate: one verification run's identity. Minted when the run opens and carried by
+// `gate/result@1` plus the `verification_runs` row, so a trace panel can point at a run
+// that a later attempt of the same level has already superseded.
+newtype_uuid_id!(VerificationId, "ver");
 
 newtype_str_id!(ModelId);
 newtype_str_id!(BranchId);
@@ -456,6 +460,10 @@ mod tests {
             GoalId::new().to_string(),
             CheckpointId::new().to_string(),
             ActorId::new().to_string(),
+            // §33: a verification run, whose `ver_` prefix keeps it distinct from a
+            // change block's `chg_` even though both name an event-adjacent fact.
+            ChangeId::new().to_string(),
+            VerificationId::new().to_string(),
         ]
         .into_iter()
         .map(|s| {
@@ -476,5 +484,15 @@ mod tests {
         assert_eq!(ckpt.to_string().parse::<CheckpointId>().unwrap(), ckpt);
         let actor = ActorId::new();
         assert_eq!(actor.to_string().parse::<ActorId>().unwrap(), actor);
+        let chg = ChangeId::new();
+        assert_eq!(chg.to_string().parse::<ChangeId>().unwrap(), chg);
+        let ver = VerificationId::new();
+        assert_eq!(ver.to_string().parse::<VerificationId>().unwrap(), ver);
+        assert!(ver.to_string().starts_with("ver_"));
+        // Same bytes, different identity: a run id must not parse as a change id.
+        assert_ne!(
+            VerificationId::from_uuid(chg.as_uuid()).to_string(),
+            chg.to_string()
+        );
     }
 }

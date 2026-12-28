@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::ScopeError;
 use crate::event::payload::SubagentMode;
+use crate::gate::{GateKind, GateLevel};
 use crate::ids::{ModelId, ScopeId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -600,6 +601,129 @@ pub struct HarnessConfig {
     /// answers rather than a disabled feature.
     #[serde(default)]
     pub attribution: AttributionConfig,
+    /// §33 / §29: the gate ladder. Absent in a pre-§33 TOML, which is the documented
+    /// default: L0/L1 wired to the CI entry points the repo's own workflow runs, L2
+    /// advertised with nothing configured yet — so an L2 run reports `skipped` instead
+    /// of inventing a green light, and L3 (human acceptance) is not auto-planned at all.
+    #[serde(default)]
+    pub gate: GateConfig,
+}
+
+/// §33 / §29: one verification command at one level.
+///
+/// argv, not a shell string, and not a harness-specific verb: the same entry
+/// `.github/workflows/ci.yml` invokes. "门禁 = CI 微化" (§33) is only true if the gate
+/// and the workflow run byte-identical commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct GateCommand {
+    pub level: GateLevel,
+    pub kind: GateKind,
+    /// `program` first, then its arguments.
+    pub command: Vec<String>,
+    /// What the panel calls this run; defaults to the argv itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Overrides `[gate].timeout_secs` for this command alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl GateCommand {
+    pub fn new(level: GateLevel, kind: GateKind, argv: &[&str]) -> Self {
+        Self {
+            level,
+            kind,
+            command: argv.iter().map(|s| s.to_string()).collect(),
+            label: None,
+            timeout_secs: None,
+        }
+    }
+
+    /// The same entry with a name attached, which is how the defaults say "format"
+    /// instead of showing an argv in a status bar.
+    pub fn labelled(level: GateLevel, kind: GateKind, argv: &[&str], label: &str) -> Self {
+        Self {
+            label: Some(label.to_string()),
+            ..Self::new(level, kind, argv)
+        }
+    }
+}
+
+/// §33 / §29: the gate runner's own settings.
+///
+/// `levels` is the advertised set — a level outside it is refused rather than silently
+/// skipped — and `per_level_commands` is what a level runs. The two stay separate
+/// because §33's L2/L3 are a deployment's business: a stock harness does not run a
+/// minute-long integration suite just because a client asked for `l2`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct GateConfig {
+    /// Run gate commands at all. Off, `gate/run` refuses and the bars are inert.
+    pub enabled: bool,
+    /// The levels this deployment advertises, cheapest first (§33's ladder).
+    pub levels: Vec<GateLevel>,
+    /// The CI entry points, grouped by the level they verify.
+    pub per_level_commands: Vec<GateCommand>,
+    /// Cap for one command; a run that hits it is `failed` with a timeout failure.
+    pub timeout_secs: u64,
+    /// How many commands of one level may run at once.
+    pub parallelism: u32,
+    /// §33's hard block: an upstream bar that is not green keeps its dependents out of
+    /// `running` (1009). Off, the bars are recorded and reported but never intercept.
+    pub dependency_enforcement: bool,
+    /// §33's 回归喂回: a failed run opens a pending regression run pointing back at the
+    /// event that failed.
+    pub failure_generates_regression: bool,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // L3 is human acceptance (§33) and is never auto-planned, so it is not in
+            // the advertised set either; `gate/run l3` answers "not advertised".
+            levels: vec![GateLevel::L0, GateLevel::L1, GateLevel::L2],
+            // The two entries the repo's own CI runs first, in the same spelling
+            // (`.github/workflows/ci.yml`). L2 is advertised with no command: clippy
+            // and the full test suite are the operator's call, and until they are
+            // configured an L2 run reports `skipped` rather than a false green.
+            per_level_commands: vec![
+                GateCommand::labelled(
+                    GateLevel::L0,
+                    GateKind::Lint,
+                    &["cargo", "fmt", "--all", "--check"],
+                    "format",
+                ),
+                GateCommand::labelled(
+                    GateLevel::L1,
+                    GateKind::Unit,
+                    &["cargo", "check", "--workspace", "--all-targets"],
+                    "types",
+                ),
+            ],
+            // A gate command is a CI job, not a tool call: minutes, not seconds.
+            timeout_secs: 900,
+            // One at a time: two cargo invocations of the same workspace contend for
+            // the target-dir lock, which turns a green gate red for the wrong reason.
+            parallelism: 1,
+            dependency_enforcement: true,
+            failure_generates_regression: true,
+        }
+    }
+}
+
+impl GateConfig {
+    /// Every command configured for one advertised level.
+    pub fn commands_for(&self, level: GateLevel) -> impl Iterator<Item = &GateCommand> {
+        self.per_level_commands
+            .iter()
+            .filter(move |c| c.level == level)
+    }
+
+    pub fn advertises(&self, level: GateLevel) -> bool {
+        self.enabled && self.levels.contains(&level)
+    }
 }
 
 /// §32 / §29: the attribution index's own limits.
@@ -722,6 +846,7 @@ impl Default for HarnessConfig {
             auth: AuthConfig::default(),
             telemetry: TelemetryConfig::default(),
             attribution: AttributionConfig::default(),
+            gate: GateConfig::default(),
         }
     }
 }

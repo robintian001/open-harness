@@ -12,10 +12,13 @@
 //!     + projection cache + §15.2 recovery
 //!   * `jsonl` — export / import with torn-tail repair
 //!   * `audit` — §18 append-only, hash-chained audit channel
+//!   * `gate` — §33 `verification_runs`, the durable projection of `gate/result@1`
 
 /// §32 change-block table: the durable projection of `file/change@1`.
 pub mod attribution;
 pub mod audit;
+/// §33 verification-run table: the durable projection of `gate/result@1`.
+pub mod gate;
 pub mod jsonl;
 pub mod memory;
 pub mod schema;
@@ -23,6 +26,7 @@ pub mod sqlite;
 
 pub use attribution::SqliteAttributionStore;
 pub use audit::{AuditChainStatus, AuditLog, AuditRecord, GENESIS_HASH};
+pub use gate::SqliteGateStore;
 pub use harness_core::audit::{kinds, AuditEntry, AuditSink, MemoryAuditSink, NullAuditSink};
 pub use harness_core::persist::now_ms;
 pub use jsonl::{

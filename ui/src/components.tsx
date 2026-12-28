@@ -4,15 +4,25 @@
  * product-neutral (execution / trace / approval) rather than product-branded.
  */
 import { useState } from "react";
-import type { ReleaseNext, SessionEvent, SessionMeta, ToolDescriptor } from "@open-harness/sdk";
-import { rangeIsEmpty } from "@open-harness/sdk";
+import type {
+  GateLevel,
+  ReleaseNext,
+  SessionEvent,
+  SessionMeta,
+  ToolDescriptor,
+  VerificationRun,
+} from "@open-harness/sdk";
+import { rangeIsEmpty, runIsOpen } from "@open-harness/sdk";
 import {
   changeFromEvent,
   checkpointFromEvent,
+  gateResultFromEvent,
   type AttributionAnswer,
   type CheckpointHitRecord,
   type ConnectionStatus,
   type FileChangeRecord,
+  type GateResultRecord,
+  type GateSnapshot,
   type PendingApproval,
   type WaitingCheckpoint,
 } from "./state";
@@ -109,6 +119,14 @@ export function EventStreamPanel(props: {
                 const hit = checkpointFromEvent(e);
                 return hit ? <span className={`ckpt-badge ckpt-${hit.transition}`}>{hit.transition}</span> : null;
               })()}{" "}
+              {(() => {
+                const gate = gateResultFromEvent(e);
+                return gate ? (
+                  <span className={`gate-badge gate-${gate.verdict}`}>
+                    {gate.level} {gate.verdict}
+                  </span>
+                ) : null;
+              })()}{" "}
               <span className="muted">{describeEvent(e)}</span>
               {change && props.onAsk && (
                 <button
@@ -196,12 +214,18 @@ function describeEvent(e: SessionEvent): string {
   // instead of leaving the trace line blank.
   const hit = checkpointFromEvent(e);
   if (hit) return `checkpoint ${shortId(hit.checkpointId)} @ ${shortId(hit.atEventId)}`;
+  // §33: a gate row has no text either; the run it closes and how much it cost do.
+  const gate = gateResultFromEvent(e);
+  if (gate) {
+    const suffix = gate.failureCount > 0 ? `, ${gate.failureCount} failure${gate.failureCount === 1 ? "" : "s"}` : "";
+    return `verification ${shortId(gate.verificationId)} in ${gate.durationMs}ms${suffix}`;
+  }
   return "";
 }
 
 function shortId(id: string | undefined): string {
   if (!id) return "—";
-  const bare = id.replace(/^(ckpt|ses|chg|tsk)_/, "");
+  const bare = id.replace(/^(ckpt|ses|chg|tsk|ver)_/, "");
   return bare.length > 8 ? bare.slice(0, 8) : bare;
 }
 
@@ -344,6 +368,147 @@ export function AttributionPanel(props: {
           line in the trace.
         </p>
       )}
+    </section>
+  );
+}
+
+/** One chip's reading. `open` is amber, `none` is the absence §33 insists on naming. */
+interface GateChip {
+  tone: "passed" | "failed" | "skipped" | "open" | "none";
+  label: string;
+}
+
+/**
+ * The newest reading for one level: the server's row first (it knows about runs this
+ * client never watched, §15.2), the stream's verdict as a stop-gap until the next read.
+ */
+function chipFor(
+  level: GateLevel,
+  runs: VerificationRun[],
+  watched: GateResultRecord | undefined,
+): GateChip {
+  const run = runs.find((r) => r.level === level);
+  if (run) {
+    if (runIsOpen(run)) return { tone: "open", label: `${level} ${run.status}` };
+    const tone = run.verdict ?? (run.status === "skipped" ? "skipped" : "failed");
+    return { tone, label: `${level} ${tone}` };
+  }
+  if (watched) return { tone: watched.verdict, label: `${level} ${watched.verdict}` };
+  return { tone: "none", label: `${level} —` };
+}
+
+/**
+ * The §33 task panel's gate strip: one chip per advertised level, the bar that holds the
+ * task, and a button per level. It renders only once there is a task to speak about.
+ *
+ * The blocked sentence is quoted, never rewritten: `blocked.reason` is the same string a
+ * 1009 refusal carries (`GateLedger::block_reason`), and a panel that paraphrased it would
+ * break the one guarantee §19's adjudication contract asks of the UI — that the strip and
+ * the refusal cannot say two different things.
+ */
+export function GatePanel(props: {
+  snapshot: GateSnapshot | null;
+  /** Watched `gate/result@1` verdicts, newest first (fills the gap before a re-read). */
+  results: GateResultRecord[];
+  onCheck: (taskId: string) => void;
+  onRun: (taskId: string, level: GateLevel) => void;
+  onClear: () => void;
+}) {
+  const subject = props.snapshot?.taskId ?? props.results.find((r) => r.taskId)?.taskId;
+  const [draft, setDraft] = useState("");
+  if (!subject) return null;
+  const snapshot = props.snapshot;
+  const advertised = snapshot?.advertised ?? [];
+  // A level this client saw a verdict for is worth a chip even when the deployment stopped
+  // advertising it — otherwise a green L2 silently disappears from a strip the user read.
+  const seen = new Set<GateLevel>([
+    ...advertised,
+    ...props.results.map((r) => r.level),
+    ...(snapshot?.runs.map((r) => r.level) ?? []),
+  ]);
+  const levels = (["l0", "l1", "l2", "l3"] as GateLevel[]).filter((l) => seen.has(l));
+  const newestWatched = (level: GateLevel): GateResultRecord | undefined =>
+    props.results.find((r) => r.level === level && (!r.taskId || r.taskId === subject));
+  const failing = (snapshot?.runs ?? []).find((r) => r.status === "failed");
+  return (
+    <section className="panel gate" aria-label="gate">
+      <h2>Gate</h2>
+      <p className="muted" data-testid="gate-target">
+        Task {shortId(subject)}
+        {snapshot && !snapshot.enabled ? " — gates disabled in this deployment" : ""}
+      </p>
+      <div className="gate-strip" data-testid="gate-strip">
+        {levels.map((level) => {
+          const chip = chipFor(level, snapshot?.runs ?? [], newestWatched(level));
+          return (
+            <span
+              key={level}
+              className={`gate-chip gate-${chip.tone}`}
+              data-testid={`gate-chip-${level}`}
+            >
+              {chip.label}
+            </span>
+          );
+        })}
+        {levels.length === 0 && (
+          <span className="muted" data-testid="gate-no-levels">
+            no level advertised
+          </span>
+        )}
+      </div>
+      {snapshot?.blocked && (
+        <p className="gate-blocked" data-testid="gate-blocked">
+          <code>{snapshot.blocked.reason ?? snapshot.blocked.summary}</code>
+        </p>
+      )}
+      {snapshot && snapshot.bars.length > 0 && (
+        <ul className="gate-bars">
+          {snapshot.bars.map((b, i) => (
+            <li key={`${b.task_id}-${b.requires}-${b.gate}-${i}`}>
+              <span className={snapshot.blocked ? "muted" : "gate-clear"}>{b.summary}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {failing && (
+        <p className="muted" data-testid="gate-failures">
+          {failing.command_line} — {failing.failures.length} failure
+          {failing.failures.length === 1 ? "" : "s"}
+          {failing.duration_ms ? ` · ${failing.duration_ms}ms` : ""}
+        </p>
+      )}
+      <div className="row">
+        {(snapshot?.advertised ?? []).map((level) => (
+          <button key={level} onClick={() => props.onRun(subject, level)}>
+            Run {level}
+          </button>
+        ))}
+        <button className="ghost" onClick={() => props.onCheck(subject)}>
+          Re-check
+        </button>
+        <button className="ghost" onClick={props.onClear}>
+          Dismiss
+        </button>
+      </div>
+      <div className="row">
+        <label htmlFor="gate-task">Another task</label>
+        <input
+          id="gate-task"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="task id"
+        />
+        <button
+          onClick={() => {
+            const id = draft.trim();
+            if (!id) return;
+            props.onCheck(id);
+            setDraft("");
+          }}
+        >
+          Check
+        </button>
+      </div>
     </section>
   );
 }

@@ -9,11 +9,16 @@
 import type {
   AttributionChange,
   CheckpointTransition,
+  GateBar,
+  GateKind,
+  GateLevel,
+  GateVerdict,
   LineRange,
   ReleaseNextEcho,
   SessionEvent,
   SessionMeta,
   ToolDescriptor,
+  VerificationRun,
 } from "@open-harness/sdk";
 
 export type ConnectionStatus = "idle" | "connecting" | "connected" | "error";
@@ -66,6 +71,48 @@ export interface FileChangeRecord {
   supersedes?: string;
 }
 
+/**
+ * One `gate/result@1` read off the stream (§33): the verdict a verification run closed
+ * with. Like the change record it needs no round trip — the event is already in the trace
+ * — so a panel can light up while the user is still watching the run.
+ */
+export interface GateResultRecord {
+  verificationId: string;
+  taskId?: string;
+  level: GateLevel;
+  kind: GateKind;
+  verdict: GateVerdict;
+  failureCount: number;
+  regressionOf?: string;
+  durationMs: number;
+  seq: number;
+}
+
+/**
+ * The `gate/list` answer for one task, kept so the strip outlives the call (§33).
+ *
+ * `blocked.reason` is core's 1009 sentence verbatim: the panel quotes it rather than
+ * writing its own, so a strip that says "waiting on X" and a start that refuses with 1009
+ * cannot disagree (§19's adjudication contract).
+ */
+export interface GateSnapshot {
+  taskId: string;
+  runs: VerificationRun[];
+  advertised: GateLevel[];
+  enabled: boolean;
+  bars: GateBar[];
+  blocked: GateBar | null;
+}
+
+export interface GateState {
+  /** Verdicts this client watched land, oldest first. */
+  results: GateResultRecord[];
+  /** The last `gate/list` reading, or null when nothing has been asked for. */
+  snapshot: GateSnapshot | null;
+  /** The task whose strip is open, which the stream alone cannot name. */
+  taskId?: string;
+}
+
 /** The answer to one `attribution/lookup`, kept so it outlives the click (§19). */
 export interface AttributionAnswer {
   file: string;
@@ -101,11 +148,14 @@ export interface AppState {
   checkpoint: CheckpointState;
   /** §32 attribution slice: what landed, who owns a line, which row is jumped to. */
   attribution: AttributionState;
+  /** §33 gate slice: watched verdicts plus the last server reading of a task's bars. */
+  gate: GateState;
 }
 
 export const MAX_EVENTS = 500;
 export const MAX_CHECKPOINT_HITS = 50;
 export const MAX_CHANGES = 200;
+export const MAX_GATE_RESULTS = 200;
 
 export const initialState: AppState = {
   status: "idle",
@@ -119,6 +169,7 @@ export const initialState: AppState = {
   approvals: [],
   checkpoint: { waiting: null, history: [] },
   attribution: { changes: [], answer: null, focusSeq: null },
+  gate: { results: [], snapshot: null },
 };
 
 export type Action =
@@ -139,6 +190,8 @@ export type Action =
   | { type: "attribution/answer"; answer: AttributionAnswer }
   | { type: "attribution/focus"; seq: number | null }
   | { type: "attribution/clear" }
+  | { type: "gate/snapshot"; snapshot: GateSnapshot }
+  | { type: "gate/clear" }
   | { type: "error"; message: string }
   | { type: "logout" };
 
@@ -224,6 +277,57 @@ export function changeFromEvent(event: SessionEvent): FileChangeRecord | null {
   };
 }
 
+/**
+ * Turn a `gate/result@1` event into a strip record, if it is one (§33).
+ *
+ * A row whose verdict is unreadable is dropped rather than guessed at: a strip that
+ * rendered an unknown payload as grey would be claiming "nothing ran" where the server
+ * said something this client does not understand yet.
+ */
+export function gateResultFromEvent(event: SessionEvent): GateResultRecord | null {
+  if (event.kind !== "gate/result@1") return null;
+  const level = pickField(event, "level");
+  const kind = pickField(event, "kind");
+  const verdict = pickField(event, "verdict");
+  const verificationId = pickField(event, "verification_id");
+  if (typeof verificationId !== "string") return null;
+  if (!isGateLevel(level) || !isGateKind(kind) || !isGateVerdict(verdict)) return null;
+  const failures = pickField(event, "failures");
+  const task = pickField(event, "task_id") ?? event.task_id;
+  const regression = pickField(event, "regression_of");
+  const duration = pickField(event, "duration_ms");
+  return {
+    verificationId,
+    taskId: typeof task === "string" ? task : undefined,
+    level,
+    kind,
+    verdict,
+    failureCount: Array.isArray(failures) ? failures.length : 0,
+    regressionOf: typeof regression === "string" ? regression : undefined,
+    durationMs: typeof duration === "number" ? duration : 0,
+    seq: event.seq,
+  };
+}
+
+function isGateLevel(v: unknown): v is GateLevel {
+  return v === "l0" || v === "l1" || v === "l2" || v === "l3";
+}
+
+function isGateKind(v: unknown): v is GateKind {
+  return (
+    v === "syntax" ||
+    v === "unit" ||
+    v === "integration" ||
+    v === "lint" ||
+    v === "security" ||
+    v === "manual"
+  );
+}
+
+function isGateVerdict(v: unknown): v is GateVerdict {
+  return v === "passed" || v === "failed" || v === "skipped";
+}
+
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case "login/set":
@@ -286,7 +390,15 @@ export function reducer(state: AppState, action: Action): AppState {
         const changes = [...state.attribution.changes, change].slice(-MAX_CHANGES);
         attribution = { ...state.attribution, changes };
       }
-      return { ...state, events: trimmed, approvals, checkpoint, attribution };
+      // §33: a verdict is worth showing before the next `gate/list`, and the task it names
+      // becomes the strip's subject if the user had not chosen one.
+      const result = gateResultFromEvent(action.event);
+      let gate = state.gate;
+      if (result) {
+        const results = [...state.gate.results, result].slice(-MAX_GATE_RESULTS);
+        gate = { ...state.gate, results, taskId: state.gate.taskId ?? result.taskId };
+      }
+      return { ...state, events: trimmed, approvals, checkpoint, attribution, gate };
     }
     case "delta/append":
       return {
@@ -342,6 +454,16 @@ export function reducer(state: AppState, action: Action): AppState {
         ...state,
         attribution: { ...state.attribution, answer: null, focusSeq: null },
       };
+    case "gate/snapshot":
+      // Deliberately does not clear `state.error`: a strip read is not an answer to a
+      // failed run. `runGate` only swallows the codes that are verdicts about the task
+      // (1009), so anything still on the banner happened to *this* client.
+      return {
+        ...state,
+        gate: { ...state.gate, snapshot: action.snapshot, taskId: action.snapshot.taskId },
+      };
+    case "gate/clear":
+      return { ...state, gate: { ...state.gate, snapshot: null } };
     case "error":
       return { ...state, error: action.message };
     case "logout":
@@ -415,4 +537,28 @@ export function recentChanges(state: AppState): FileChangeRecord[] {
 /** Selector: the row the trace should highlight after a jump, if any. */
 export function attributionFocus(state: AppState): number | null {
   return state.attribution.focusSeq;
+}
+
+/** Selector: watched gate verdicts, newest first (for the strip and the timeline). */
+export function recentGateResults(state: AppState): GateResultRecord[] {
+  return [...state.gate.results].reverse();
+}
+
+/**
+ * Selector: the newest watched verdict per level, which is what a strip chip shows.
+ *
+ * `skipped` is kept as its own reading rather than folded into "no row": §33 advertises a
+ * level with no command configured, and a strip that greyed that out would read as
+ * "nothing ran yet" exactly where the server said "there is nothing to run".
+ */
+export function gateStrip(
+  state: AppState,
+  taskId?: string,
+): Partial<Record<GateLevel, GateResultRecord>> {
+  const out: Partial<Record<GateLevel, GateResultRecord>> = {};
+  for (const r of state.gate.results) {
+    if (taskId && r.taskId !== taskId) continue;
+    if (!out[r.level] || out[r.level]!.seq < r.seq) out[r.level] = r;
+  }
+  return out;
 }

@@ -210,6 +210,22 @@ fn summarize(payload: &EventPayload) -> String {
             p.old_range.end,
             p.change_id,
         ),
+        // §33: a gate verdict. The failure count goes on its own so a reader can tell
+        // `failed` (something ran and said no) from `skipped` (nothing was configured) —
+        // showing only the verdict collapses the two readings §33 insists on keeping apart.
+        EventPayload::GateResult(p) => format!(
+            "gate/result@1     level={} kind={} {}{} in {}ms run={}",
+            p.level.as_str(),
+            p.kind.as_str(),
+            p.verdict.as_str(),
+            if p.failures.is_empty() {
+                String::new()
+            } else {
+                format!(" failures={}", p.failures.len())
+            },
+            p.duration_ms,
+            p.verification_id,
+        ),
         EventPayload::SessionEndSeed(p) => format!(
             "session/end-seed@1  {} last_seq={}{}",
             p.seed_ref.reason.as_str(),
@@ -261,9 +277,10 @@ fn truncate(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
     use harness_core::event::payload::{
-        CheckpointHitPayload, CheckpointNext, CheckpointTransition,
+        CheckpointHitPayload, CheckpointNext, CheckpointTransition, GateResultPayload, GateVerdict,
     };
-    use harness_core::ids::{ActorId, CheckpointId, EventId};
+    use harness_core::gate::{GateKind, GateLevel, TestFailure};
+    use harness_core::ids::{ActorId, CheckpointId, EventId, TaskId, VerificationId};
 
     fn hit(transition: CheckpointTransition, next: Option<CheckpointNext>) -> String {
         summarize(&EventPayload::CheckpointHit(CheckpointHitPayload {
@@ -301,5 +318,42 @@ mod tests {
             "a stop is not a resume: {stopped}"
         );
         assert!(hit(CheckpointTransition::Cleared, None).contains("CLEARED (gate dropped)"));
+    }
+
+    fn gate(verdict: GateVerdict, failures: Vec<TestFailure>) -> String {
+        summarize(&EventPayload::GateResult(GateResultPayload {
+            verification_id: VerificationId::new(),
+            task_id: TaskId::new(),
+            level: GateLevel::L1,
+            kind: GateKind::Unit,
+            verdict,
+            failures,
+            regression_of: None,
+            duration_ms: 12,
+        }))
+    }
+
+    /// §33: `skipped` and `failed` must not print with the same shape — the reader needs
+    /// to see whether a command ran at all before deciding what to do about the bar.
+    #[test]
+    fn a_gate_line_tells_red_from_skipped_from_green() {
+        let red = gate(
+            GateVerdict::Failed,
+            vec![TestFailure::new("keeps_the_ledger", "assertion failed")],
+        );
+        assert!(
+            red.starts_with("gate/result@1     level=l1 kind=unit"),
+            "{red}"
+        );
+        assert!(red.contains("failed failures=1"), "{red}");
+        assert!(red.contains("in 12ms run=ver"), "{red}");
+
+        let skipped = gate(GateVerdict::Skipped, vec![]);
+        assert!(skipped.contains("skipped in 12ms"), "{skipped}");
+        assert!(
+            !skipped.contains("failures="),
+            "a skipped run must not claim a failure count: {skipped}"
+        );
+        assert!(gate(GateVerdict::Passed, vec![]).contains("passed in 12ms"));
     }
 }

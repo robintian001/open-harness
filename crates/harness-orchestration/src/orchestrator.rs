@@ -31,10 +31,10 @@ use crate::team::{AgentTeam, TeamMember, WorkItem};
 
 /// A team + intent/task tables bound to one recording session.
 pub struct Orchestrator {
-    session: Arc<Session>,
-    team: Mutex<AgentTeam>,
-    intents: Mutex<IntentStore>,
-    tasks: Mutex<TaskStore>,
+    pub(crate) session: Arc<Session>,
+    pub(crate) team: Mutex<AgentTeam>,
+    pub(crate) intents: Mutex<IntentStore>,
+    pub(crate) tasks: Mutex<TaskStore>,
 }
 
 impl Orchestrator {
@@ -156,11 +156,26 @@ impl Orchestrator {
         self.tasks.lock().await.get(id).cloned()
     }
 
+    /// §14: name the agent that owns `task` in the task table.
+    ///
+    /// Distinct from [`Orchestrator::assign`], which queues work for a member and records
+    /// `team/assign@1`: this is the ownership the §33 regression hand-off reads, so it has to
+    /// be set even for a task nobody has been handed a brief for yet.
+    pub async fn assign_task(&self, task: TaskId, agent: AgentId) -> Result<()> {
+        self.tasks.lock().await.set_assignee(task, agent)
+    }
+
     /// Move a task to `to`, recording `task/state@1` with actor / reason.
     ///
     /// The transition also stamps the session's attribution slot with this task and
     /// the intent version it was cut from, so the turns that follow are attributable
     /// without the caller repeating the ids (§32).
+    ///
+    /// §33: moving *into* `running` is the gate's interception point. An upstream bar that is
+    /// not green is refused here with `CoreError::TaskGateUnmet` (wire **1009**) before the
+    /// task table changes, so a blocked task stays `pending` and no `task/state@1` claims a
+    /// start that the gates forbid. With `[gate].dependency_enforcement = false` the bars are
+    /// still recorded and reported (§19's "仅记录不拦截") and every start goes through.
     pub async fn transit_task(
         &self,
         id: TaskId,
@@ -168,6 +183,9 @@ impl Orchestrator {
         reason: Option<String>,
         actor: ActorId,
     ) -> Result<TaskStatePayload> {
+        if to == TaskStatus::Running {
+            self.session.gates().require_can_start(id)?;
+        }
         let (payload, intent_id) = {
             let mut tasks = self.tasks.lock().await;
             let payload = tasks.transit(id, to, reason, actor)?;

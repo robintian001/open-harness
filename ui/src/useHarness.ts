@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { Codes, HarnessClient, fetchToken } from "@open-harness/sdk";
-import type { ReleaseNext, RpcError } from "@open-harness/sdk";
+import type { GateLevel, ReleaseNext, RpcError } from "@open-harness/sdk";
 
 import {
   activeEvents,
@@ -17,6 +17,7 @@ import {
   reducer,
   type AppState,
   type AttributionAnswer,
+  type GateSnapshot,
 } from "./state";
 
 export interface HarnessApi {
@@ -35,6 +36,11 @@ export interface HarnessApi {
   askWhoChanged: (file: string, line: number) => Promise<void>;
   focusEvent: (seq: number | null) => void;
   clearAttribution: () => void;
+  /** §33: read one task's gate strip (`gate/list`). */
+  checkGate: (taskId: string) => Promise<void>;
+  /** §33: run one level for one task (`gate/run`); a 1009 lands as the bar, not an error. */
+  runGate: (taskId: string, level: GateLevel) => Promise<void>;
+  clearGate: () => void;
 }
 
 /**
@@ -238,6 +244,69 @@ export function useHarness(): HarnessApi {
     dispatch({ type: "attribution/focus", seq });
   }, []);
 
+  /**
+   * §33: the strip for one task. The reading is kept even when `blocked` is set — the
+   * panel's job is to say which bar holds the task, and only the caller can decide not to
+   * start. A failure to read at all is a real error and stays one.
+   */
+  const checkGateWith = useCallback(async (client: HarnessClient, taskId: string) => {
+    const id = activeRef.current;
+    if (!id) return;
+    try {
+      const got = await client.gateList(id, { taskId });
+      const snapshot: GateSnapshot = {
+        taskId,
+        runs: got.runs ?? [],
+        advertised: got.advertised ?? [],
+        enabled: got.enabled,
+        bars: got.bars ?? [],
+        blocked: got.blocked ?? null,
+      };
+      dispatch({ type: "gate/snapshot", snapshot });
+    } catch (e) {
+      dispatch({ type: "error", message: `gate status failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  const checkGate = useCallback(
+    async (taskId: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      await checkGateWith(client, taskId);
+    },
+    [checkGateWith],
+  );
+
+  /**
+   * §33 / §19: run one level. A 1009 reply is the DAG's answer and not a transport
+   * failure, so the panel re-reads the strip — whose `blocked.reason` is the very sentence
+   * the refusal carried (both come from `GateLedger::block_reason`), which is the point of
+   * showing it. `-32602` (a level `[gate].levels` does not advertise) is a caller mistake
+   * and stays an error.
+   */
+  const runGate = useCallback(
+    async (taskId: string, level: GateLevel) => {
+      const client = clientRef.current;
+      const id = activeRef.current;
+      if (!client || !id) return;
+      try {
+        await client.gateRun(id, taskId, level);
+      } catch (e) {
+        if (rpcCodeOf(e) !== Codes.TaskGateUnmet) {
+          dispatch({ type: "error", message: `gate run failed: ${rpcMessageOf(e)}` });
+        }
+      }
+      // Either way the strip has to be re-read: a pass moves the bar, and the blocked case
+      // above needs the sentence to render.
+      await checkGateWith(client, taskId);
+    },
+    [checkGateWith],
+  );
+
+  const clearGate = useCallback(() => {
+    dispatch({ type: "gate/clear" });
+  }, []);
+
   const clearAttribution = useCallback(() => {
     dispatch({ type: "attribution/clear" });
   }, []);
@@ -267,6 +336,9 @@ export function useHarness(): HarnessApi {
       askWhoChanged,
       focusEvent,
       clearAttribution,
+      checkGate,
+      runGate,
+      clearGate,
     }),
     [
       state,
@@ -283,6 +355,9 @@ export function useHarness(): HarnessApi {
       askWhoChanged,
       focusEvent,
       clearAttribution,
+      checkGate,
+      runGate,
+      clearGate,
     ],
   );
 }

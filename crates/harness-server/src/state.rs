@@ -11,6 +11,7 @@ use harness_core::audit::{AuditSink, NullAuditSink};
 use harness_core::checkpoint::{CheckpointStore, CheckpointWatch};
 use harness_core::config::HarnessConfig;
 use harness_core::event_bus::EventBus;
+use harness_core::gate::GateRunner;
 use harness_core::ids::{ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
 use harness_core::session::manager::SessionManager;
@@ -29,6 +30,11 @@ pub struct ServerState {
     /// The tool pipeline owner, so `tools/call` can drive it directly without
     /// going through the agent loop's step logic (§24 `tools/call`).
     pub invoker: Arc<RegistryInvoker>,
+    /// §33: what actually executes a gate command. The server binds it to
+    /// `harness_tools::ShellGateRunner` over the *same* sandbox the tool pipeline runs
+    /// in, so `gate/run` cannot reach outside the box `bash` is confined to. A host
+    /// with no runner gets one that refuses loudly rather than reporting a pass.
+    pub gates: Arc<dyn GateRunner>,
     /// Approval gate. `approval/respond` resolves its pending map; the tool
     /// pipeline blocks on the same map during a turn.
     pub approval: Arc<ApprovalEngine>,

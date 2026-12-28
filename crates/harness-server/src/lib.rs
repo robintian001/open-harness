@@ -51,6 +51,10 @@ pub struct ServerBuilder {
     /// §14.3 registry. Left unset, the build reuses the event backend's own table
     /// (`SqlitePersistence`) and falls back to a process-local registry otherwise.
     checkpoint_store: Option<Arc<dyn CheckpointStore>>,
+    /// §33: override what executes a gate command. Left unset, the build uses
+    /// `ShellGateRunner` on the pipeline's own sandbox; a test injects a stub so the
+    /// contract asserts on the adjudication rather than on this machine's toolchain.
+    gate_runner: Option<Arc<dyn harness_core::gate::GateRunner>>,
     token: Option<String>,
 }
 
@@ -61,6 +65,7 @@ impl ServerBuilder {
             adapter: None,
             store: None,
             checkpoint_store: None,
+            gate_runner: None,
             token: None,
         }
     }
@@ -84,6 +89,12 @@ impl ServerBuilder {
 
     pub fn token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// §33: bind the gate runner (see [`ServerBuilder::gate_runner`]).
+    pub fn gate_runner(mut self, runner: Arc<dyn harness_core::gate::GateRunner>) -> Self {
+        self.gate_runner = Some(runner);
         self
     }
 
@@ -145,7 +156,12 @@ impl ServerBuilder {
                 // §32: `[attribution]` budgets reach every session this manager opens,
                 // so the index limits are a server setting rather than a default each
                 // embedder has to remember to apply.
-                .with_attribution(cfg.attribution.clone()),
+                .with_attribution(cfg.attribution.clone())
+                // §33: the same reasoning for `[gate]` — the levels advertised, the
+                // commands each level runs and whether the bars intercept are server
+                // settings, and `gate/run` on a session opened without them would
+                // otherwise answer from `GateConfig::default()`.
+                .with_gate(cfg.gate.clone()),
         );
 
         // Approval gate mirrors the config default policy; timeout maps to Deny
@@ -157,6 +173,17 @@ impl ServerBuilder {
 
         let registry = Arc::new(registry_for(&cfg));
         let sandbox = harness_sandbox::build(&cfg.sandbox, cfg.workspace.clone()).await;
+        // §33: the gate runner shares the pipeline's sandbox rather than building its
+        // own, so a command `[sandbox]` will not allow for `bash` is refused for
+        // `gate/run` too — "门禁 = CI 微化" only holds if the gate runs inside the same
+        // box. Cloned before the sandbox moves into the pipeline below.
+        let gates: Arc<dyn harness_core::gate::GateRunner> = match self.gate_runner {
+            Some(r) => r,
+            None => Arc::new(harness_tools::ShellGateRunner::new(
+                Arc::clone(&sandbox),
+                cfg.workspace.clone(),
+            )),
+        };
         let pipeline = Pipeline::new(cfg.workspace.clone())
             .with_sandbox_config(cfg.sandbox.clone())
             .with_capabilities(&cfg.tools)
@@ -197,6 +224,7 @@ impl ServerBuilder {
             engine,
             registry,
             invoker,
+            gates,
             approval,
             token: self.token,
             default_scope,

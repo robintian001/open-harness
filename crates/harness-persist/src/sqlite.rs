@@ -617,6 +617,13 @@ impl SessionPersistence for SqlitePersistence {
     fn attribution_store(&self) -> Option<Arc<dyn harness_core::attribution::AttributionStore>> {
         Some(Arc::new(self.attribution_index()))
     }
+
+    /// §33: the run table shares the log's database for the same reason — a gate verdict
+    /// is only meaningful next to the `gate/result@1` event that recorded it, and 1009
+    /// must survive a restart.
+    fn gate_store(&self) -> Option<Arc<dyn harness_core::gate::GateStore>> {
+        Some(Arc::new(self.gate_index()))
+    }
 }
 
 /// §14.3 / §22.1: armed checkpoints live in the same database as the log they
@@ -723,6 +730,11 @@ impl SqlitePersistence {
     /// §32: the change-block table over the same database.
     pub fn attribution_index(&self) -> crate::attribution::SqliteAttributionStore {
         crate::attribution::SqliteAttributionStore::from_pool(self.pool.clone())
+    }
+
+    /// §33: the verification-run table over the same database.
+    pub fn gate_index(&self) -> crate::gate::SqliteGateStore {
+        crate::gate::SqliteGateStore::from_pool(self.pool.clone())
     }
 }
 

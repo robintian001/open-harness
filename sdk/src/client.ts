@@ -16,6 +16,11 @@ import type {
   CheckpointReleaseResult,
   CheckpointSetResult,
   DeltaEvent,
+  GateKind,
+  GateLevel,
+  GateListResult,
+  GateRunResult,
+  GateStatusResult,
   InboundFrame,
   ReleaseNext,
   RpcError,
@@ -362,6 +367,64 @@ export class HarnessClient {
       session_id: sessionId,
       ...(taskId ? { task_id: taskId } : {}),
       ...(eventId ? { event_id: eventId } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+  }
+
+  /**
+   * `gate/run(session_id, task_id, level[, kinds][, requires])` — execute one gate level
+   * for one task on the server's runner (§33). One `gate/result@1` lands per command.
+   *
+   * `requires` re-registers the task's DAG bars: dependency edges are deliberately not
+   * rows, so a session reopened after a restart has its verdicts back from the table and
+   * not its edges. A caller that owns the graph passes it again here and gets the 1009
+   * answer for free. Omit `kinds` to run every command the level advertises — an empty
+   * array is refused rather than read as "run nothing".
+   *
+   * An unadvertised `level` rejects with `-32602` (a config/caller mistake); a task whose
+   * upstream bar is unmet reports it in `blocked`, whose `reason` is byte-identical to the
+   * 1009 sentence `task/state/set` would carry.
+   */
+  gateRun(
+    sessionId: string,
+    taskId: string,
+    level: GateLevel,
+    opts?: { kinds?: GateKind[]; requires?: string[] },
+  ): Promise<GateRunResult> {
+    const { kinds, requires } = opts ?? {};
+    return this.request("gate/run", {
+      session_id: sessionId,
+      task_id: taskId,
+      level,
+      ...(kinds ? { kinds } : {}),
+      ...(requires ? { requires } : {}),
+    });
+  }
+  /**
+   * `gate/status(session_id, verification_id)` — one run by id, whether this process
+   * executed it or a previous one did (§15.2). An unknown id rejects with 1009
+   * (`Codes.TaskGateUnmet`, the code §24.2 folds `TASK_NOT_FOUND` into).
+   */
+  gateStatus(sessionId: string, verificationId: string): Promise<GateStatusResult> {
+    return this.request("gate/status", {
+      session_id: sessionId,
+      verification_id: verificationId,
+    });
+  }
+  /**
+   * `gate/list(session_id[, task_id][, level][, limit])` — the runs, newest first, plus
+   * the bars a task is waiting on: what a task panel's gate strip reads. The backend
+   * defaults `limit` to 50 and clamps it to 500 (§24.1).
+   */
+  gateList(
+    sessionId: string,
+    filter?: { taskId?: string; level?: GateLevel; limit?: number },
+  ): Promise<GateListResult> {
+    const { taskId, level, limit } = filter ?? {};
+    return this.request("gate/list", {
+      session_id: sessionId,
+      ...(taskId ? { task_id: taskId } : {}),
+      ...(level ? { level } : {}),
       ...(limit !== undefined ? { limit } : {}),
     });
   }

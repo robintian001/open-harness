@@ -4,7 +4,7 @@
  * routing, the auth handshake, JSON-RPC error mapping and `fetchToken`.
  */
 import { describe, expect, it, vi } from "vitest";
-import { HarnessClient, fetchToken, Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty } from "../src/index.js";
+import { HarnessClient, fetchToken, Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty, runIsOpen } from "../src/index.js";
 import type { SocketLike } from "../src/index.js";
 
 /** A controllable fake socket that records outbound frames. */
@@ -246,7 +246,7 @@ describe("checkpoint method surface (§22.1, M6 PR-A)", () => {
   });
 });
 
-describe("event kind surface (§17.2/§17.3, M6 PR-C + PR-D)", () => {
+describe("event kind surface (§17.2/§17.3, M6 PR-C + PR-D + PR-E)", () => {
   it("carries every kind the harness speaks with its own voice", () => {
     // `system/message@1` is how a compaction notice, a budget warning or a
     // crash-recovery statement reaches the transcript; `session/end-seed@1` is the
@@ -255,9 +255,11 @@ describe("event kind surface (§17.2/§17.3, M6 PR-C + PR-D)", () => {
     expect(EVENT_KINDS).toContain("session/end-seed@1");
     // §32: the attribution record, written by the pipeline's post_process stage.
     expect(EVENT_KINDS).toContain("file/change@1");
+    // §33: one verification run closing — the single kind for all three verdicts.
+    expect(EVENT_KINDS).toContain("gate/result@1");
     // The list mirrors `EventPayload::KINDS` in harness-core — §36.4 diffs the two
     // files, and the count is the early warning for a kind added on one side only.
-    expect(EVENT_KINDS).toHaveLength(25);
+    expect(EVENT_KINDS).toHaveLength(26);
     expect(new Set(EVENT_KINDS).size).toBe(EVENT_KINDS.length);
   });
 });
@@ -352,6 +354,190 @@ describe("attribution surface (§32, M6 PR-D)", () => {
     expect(rangeIsEmpty({ start: 1, end: 3 })).toBe(false);
     expect(rangeCovers({ start: 1, end: 3 }, 3)).toBe(true);
     expect(rangeCovers({ start: 1, end: 3 }, 4)).toBe(false);
+  });
+});
+
+describe("gate surface (§33, M6 PR-E)", () => {
+  /** One closed L1 row, spelled the way `gate/*` serialises it (§17.3's field names). */
+  function passedRun(over: Record<string, unknown> = {}) {
+    return {
+      verification_id: "ver-1",
+      session_id: "s1",
+      scope: "acme/tenant",
+      task_id: "task-1",
+      trace_event_id: "evt-9",
+      level: "l1",
+      kind: "unit",
+      command: { argv: ["cargo", "check", "--workspace", "--all-targets"], timeout_secs: 900 },
+      command_line: "cargo check --workspace --all-targets",
+      status: "passed",
+      verdict: "passed",
+      failures: [],
+      duration_ms: 4210,
+      branch: "main",
+      ...over,
+    };
+  }
+
+  it("gateRun sends {session_id, task_id, level[, kinds][, requires]}", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.gateRun("s1", "task-1", "l1");
+    const req = sock.lastRequest();
+    expect(req.method).toBe("gate/run");
+    // Omitting `kinds` means "every command the level advertises", so the key stays off
+    // the wire instead of arriving as an empty filter.
+    expect(req.params).toEqual({ session_id: "s1", task_id: "task-1", level: "l1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        session_id: "s1",
+        task_id: "task-1",
+        level: "l1",
+        verdict: "passed",
+        passed: true,
+        duration_ms: 4210,
+        runs: [passedRun()],
+        regressions: [],
+        bars: [],
+        blocked: null,
+      },
+    });
+    const got = await p;
+    expect(got.passed).toBe(true);
+    expect(got.runs[0]!.verdict).toBe("passed");
+    // One uuid, one spelling: the row never echoes back a bare `id`.
+    expect(got.runs[0]!.verification_id).toBe("ver-1");
+    expect((got.runs[0] as unknown as { id?: string }).id).toBeUndefined();
+
+    const q = client.gateRun("s1", "task-2", "l0", {
+      kinds: ["lint"],
+      requires: ["task-1"],
+    });
+    expect(sock.lastRequest().params).toEqual({
+      session_id: "s1",
+      task_id: "task-2",
+      level: "l0",
+      kinds: ["lint"],
+      requires: ["task-1"],
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { verdict: "skipped", passed: false, runs: [], regressions: [], bars: [], blocked: null },
+    });
+    // A skipped level is neither a green light nor a failure (§33).
+    await expect(q).resolves.toMatchObject({ verdict: "skipped", passed: false });
+  });
+
+  it("gateStatus reads one run back and gate/list reports the strip", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.gateStatus("s1", "ver-1");
+    expect(sock.lastRequest().method).toBe("gate/status");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", verification_id: "ver-1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: {
+        session_id: "s1",
+        verification_id: "ver-1",
+        task_id: "task-1",
+        status: "passed",
+        verdict: "passed",
+        run: passedRun(),
+      },
+    });
+    await expect(p).resolves.toMatchObject({ verification_id: "ver-1", status: "passed" });
+
+    const q = client.gateList("s1", { taskId: "task-1", level: "l1", limit: 5 });
+    expect(sock.lastRequest().method).toBe("gate/list");
+    expect(sock.lastRequest().params).toEqual({
+      session_id: "s1",
+      task_id: "task-1",
+      level: "l1",
+      limit: 5,
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: {
+        session_id: "s1",
+        count: 2,
+        runs: [passedRun(), passedRun({ verification_id: "ver-0", status: "running", verdict: null })],
+        advertised: ["l0", "l1", "l2"],
+        enabled: true,
+        bars: [
+          {
+            task_id: "task-1",
+            requires: "task-0",
+            gate: "l1",
+            summary: "task task-0 needs task task-1 to pass gate l1",
+            reason: "task-1 is blocked: its newest run is failed",
+          },
+        ],
+        blocked: {
+          task_id: "task-1",
+          requires: "task-0",
+          gate: "l1",
+          summary: "task task-0 needs task task-1 to pass gate l1",
+          reason: "task-1 is blocked: its newest run is failed",
+        },
+      },
+    });
+    const got = await q;
+    expect(got.advertised).toEqual(["l0", "l1", "l2"]);
+    // An open row has no verdict yet; `runIsOpen` is how a panel tells amber from green.
+    expect(runIsOpen(got.runs[1]!)).toBe(true);
+    expect(got.runs[1]!.verdict).toBeNull();
+    expect(runIsOpen(got.runs[0]!)).toBe(false);
+    // The strip's wording is core's, so the panel and a refused 1009 cannot disagree.
+    expect(got.blocked?.reason).toContain("is blocked:");
+
+    // No filter is the session's whole run history.
+    const all = client.gateList("s1");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { count: 0, runs: [], advertised: [], enabled: false, bars: [], blocked: null },
+    });
+    await expect(all).resolves.toMatchObject({ count: 0, enabled: false });
+  });
+
+  it("separates a 1009 verdict from a -32602 config mistake (§24.2)", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const unknown = client.gateStatus("s1", "ver-missing");
+    const req = sock.lastRequest();
+    expect(Codes.TaskGateUnmet).toBe(1009);
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      error: { code: Codes.TaskGateUnmet, message: "no such verification run" },
+    });
+    const err = await unknown.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.TaskGateUnmet);
+
+    // L3 not advertised by `[gate].levels` is a caller/config error, not a verdict about
+    // a task, so it must not arrive under the same code.
+    const unadvertised = client.gateRun("s1", "task-1", "l3");
+    const req2 = sock.lastRequest();
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req2.id,
+      error: { code: -32602, message: "gate level l3 is not in [gate].levels" },
+    });
+    const err2 = await unadvertised.then(() => null).catch((e) => e as { code: number });
+    expect(err2?.code).toBe(-32602);
+    expect(err2?.code).not.toBe(Codes.TaskGateUnmet);
   });
 });
 

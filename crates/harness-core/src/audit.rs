@@ -34,6 +34,10 @@ pub mod kinds {
     pub const CHECKPOINT_SET: &str = "checkpoint/set";
     pub const CHECKPOINT_CLEAR: &str = "checkpoint/clear";
     pub const CHECKPOINT_RELEASE: &str = "checkpoint/release";
+    /// §33: a gate command was executed against the workspace. This is the one RPC
+    /// action that runs a program the model chose to ask for, so it belongs beside
+    /// `tools/call` in the chain regardless of whether the verdict was green.
+    pub const GATE_RUN: &str = "gate/run";
     /// A request refused because its token's scope does not own the target
     /// (§16). Recorded even though nothing else about the call happened — an
     /// attempted cross-tenant read is the reason the channel exists.

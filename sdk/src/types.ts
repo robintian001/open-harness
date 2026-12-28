@@ -126,6 +126,9 @@ export const EVENT_KINDS = [
   // §32 (M6 PR-D): one attributed change to one file, emitted by the pipeline's
   // `post_process` stage (§23 stage 6) whenever a tool touched the workspace.
   "file/change@1",
+  // §33 (M6 PR-E): one executed verification, one per command of the level. A run that
+  // never finished publishes nothing — `pending`/`running` have no verdict (§17.3).
+  "gate/result@1",
 ] as const;
 
 /** The `kind` discriminator carried by every persisted session event (§17). */
@@ -249,6 +252,141 @@ export function rangeIsEmpty(range: LineRange): boolean {
 /** §32: does the range own `line`? An empty range never owns any line. */
 export function rangeCovers(range: LineRange, line: number): boolean {
   return !rangeIsEmpty(range) && line >= range.start && line <= range.end;
+}
+
+/** §33 gate level, cheapest first (`[gate].levels` advertises a subset). */
+export type GateLevel = "l0" | "l1" | "l2" | "l3";
+
+/** §33 `kind`: which family of verification a run belongs to. */
+export type GateKind =
+  | "syntax"
+  | "unit"
+  | "integration"
+  | "lint"
+  | "security"
+  | "manual";
+
+/** §33 `VerificationStatus` — where the run itself is. */
+export type VerificationStatus =
+  | "pending"
+  | "running"
+  | "passed"
+  | "failed"
+  | "skipped";
+
+/** §17.3: the three readings a closed run publishes as `gate/result@1`. */
+export type GateVerdict = "passed" | "failed" | "skipped";
+
+/** §33 `TestFailure { test, message }`. */
+export interface GateFailure {
+  test: string;
+  message: string;
+}
+
+/**
+ * §33 `CommandSpec`: the CI entry point in argv form, with the budget it ran under.
+ * The server stores the whole spec, so a timeout reads as a timeout rather than a hang.
+ */
+export interface GateCommandSpec {
+  argv: string[];
+  cwd?: string;
+  timeout_secs: number;
+}
+
+/**
+ * §33 `TaskDependency`: a DAG edge that carries a gate bar. `summary` is core's short
+ * label; `reason` is the sentence 1009 will carry, present only on the bar that is
+ * actually holding the task (`GateLedger::block_reason`, worded once in the tree).
+ */
+export interface GateBar {
+  task_id: string;
+  requires: string;
+  gate: GateLevel;
+  summary: string;
+  reason?: string | null;
+}
+
+/**
+ * §33 `VerificationRun` as `gate/*` serialises it. The row's own field is `id`; the wire
+ * calls it `verification_id`, byte-identical to `gate/result@1`'s payload field.
+ */
+export interface VerificationRun {
+  verification_id: string;
+  session_id: string;
+  scope: string;
+  task_id: string;
+  /** The event this verification checked (§17.1's parent of the landed event). */
+  trace_event_id: string;
+  level: GateLevel;
+  kind: GateKind;
+  command: GateCommandSpec;
+  command_line: string;
+  status: VerificationStatus;
+  /** `null`/absent while the run is open (§17.3 has no pending verdict). */
+  verdict?: GateVerdict | null;
+  failures: GateFailure[];
+  /** Set on a regression follow-up: the event it exists to re-check (§33 喂回). */
+  regression_of?: string;
+  started_at?: number;
+  finished_at?: number;
+  duration_ms: number;
+  exit_code?: number | null;
+  branch: string;
+}
+
+/** The `gate/result@1` body (`GateResultPayload`, §17.3). */
+export interface GateResultData {
+  verification_id: string;
+  task_id: string;
+  level: GateLevel;
+  kind: GateKind;
+  verdict: GateVerdict;
+  failures: GateFailure[];
+  regression_of?: string;
+  duration_ms: number;
+}
+
+/** `gate/run(session_id, task_id, level[, kinds][, requires])` response (§24.1). */
+export interface GateRunResult {
+  session_id: string;
+  task_id: string;
+  level: GateLevel;
+  /** The roll-up of every command the level ran; a skipped run is not a pass. */
+  verdict: GateVerdict;
+  passed: boolean;
+  duration_ms: number;
+  runs: VerificationRun[];
+  /** Pending follow-ups this call opened (§33's regression feed-back). */
+  regressions: VerificationRun[];
+  bars: GateBar[];
+  blocked: GateBar | null;
+}
+
+/** `gate/status(session_id, verification_id)` response. */
+export interface GateStatusResult {
+  session_id: string;
+  verification_id: string;
+  task_id: string;
+  status: VerificationStatus;
+  verdict?: GateVerdict | null;
+  run: VerificationRun;
+}
+
+/** `gate/list(session_id[, task_id][, level][, limit])` response. */
+export interface GateListResult {
+  session_id: string;
+  count: number;
+  runs: VerificationRun[];
+  /** What `[gate]` advertises, so a panel can tell "no row" from "never advertised". */
+  advertised: GateLevel[];
+  enabled: boolean;
+  bars: GateBar[];
+  blocked: GateBar | null;
+}
+
+/** §33: is the run still open (so a verdict has not been published for it)? */
+export function runIsOpen(run: VerificationRun): boolean {
+  return run.status === "pending" || run.status === "running";
 }
 
 export interface RpcError {

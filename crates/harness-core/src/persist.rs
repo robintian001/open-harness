@@ -251,6 +251,14 @@ pub trait SessionPersistence: Send + Sync {
         None
     }
 
+    /// §33: the verification-run table sharing this backend, so a gate decision outlives
+    /// the process that made it — which is what lets 1009 be answered from rows after a
+    /// restart instead of only from a live ledger. `None` = this store keeps no run rows,
+    /// and the caller adjudicates from what it has seen in-process.
+    fn gate_store(&self) -> Option<Arc<dyn crate::gate::GateStore>> {
+        None
+    }
+
     /// Events with `seq > after_seq` in ascending order, capped at `limit`.
     async fn read(
         &self,
@@ -314,6 +322,10 @@ pub struct InMemoryPersistence {
     /// on the memory backend gets an attribution index that is as durable (and as
     /// ephemeral) as its log.
     attribution: Arc<crate::attribution::InMemoryAttributionStore>,
+    /// §33: same arrangement for the gate rows — the reference store owns a run table
+    /// with the same lifetime as its log, so an embedder on memory keeps the §33
+    /// behaviour instead of losing the durable half of it.
+    gates: Arc<crate::gate::InMemoryGateStore>,
 }
 
 #[derive(Debug, Default)]
@@ -331,6 +343,11 @@ impl InMemoryPersistence {
     /// The §32 change-block table behind this store, for test assertions.
     pub fn attribution_rows(&self) -> Arc<crate::attribution::InMemoryAttributionStore> {
         self.attribution.clone()
+    }
+
+    /// The §33 verification-run table behind this store, for test assertions.
+    pub fn gate_rows(&self) -> Arc<crate::gate::InMemoryGateStore> {
+        self.gates.clone()
     }
 
     /// Total events persisted across all sessions (test assertion helper).
@@ -505,6 +522,10 @@ impl SessionPersistence for InMemoryPersistence {
 
     fn attribution_store(&self) -> Option<Arc<dyn crate::attribution::AttributionStore>> {
         Some(self.attribution.clone())
+    }
+
+    fn gate_store(&self) -> Option<Arc<dyn crate::gate::GateStore>> {
+        Some(self.gates.clone())
     }
 }
 

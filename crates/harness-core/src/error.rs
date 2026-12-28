@@ -128,6 +128,22 @@ pub enum CoreError {
     /// RPC code of its own; the server reports it as a bad request.
     #[error("attribution error: {0}")]
     Attribution(String),
+    /// A task may not start because an upstream task has no passed run at the level
+    /// its DAG edge names (§33). Maps to `TASK_GATE_UNMET` (1009, §24.2), and is
+    /// spelled by exactly one function — `GateLedger::require_can_start` — so the
+    /// core, orchestration and RPC paths cannot drift into three sentences.
+    #[error("task gate unmet: {0}")]
+    TaskGateUnmet(String),
+    /// No verification run / task by that id is known to this session (§33). Also
+    /// 1009: §24.2 collapses `TASK_NOT_FOUND` and `TASK_GATE_UNMET` into one code,
+    /// because both answers mean "the orchestration you are addressing is not here".
+    #[error("task not found: {0}")]
+    TaskNotFound(String),
+    /// The gate runner itself failed — no runner wired, a command that could not
+    /// start. Not a red light (§33 distinguishes a failing command from a harness that
+    /// cannot run one), and not an RPC code of its own.
+    #[error("gate error: {0}")]
+    Gate(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

@@ -1,8 +1,9 @@
 /**
- * `useHarness` checkpoint behaviour (§22.1, M6 PR-A).
+ * `useHarness` checkpoint and gate behaviour (§22.1 / §33).
  *
  * The SDK is mocked wholesale — the point is the wiring: a 1011 reply must become
- * the waiting gate rather than an error banner, and answering it must clear it.
+ * the waiting gate rather than an error banner, and answering it must clear it. The
+ * §33 half is the same shape: a 1009 is the DAG's answer about a task, not a failure.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
@@ -13,6 +14,8 @@ const sessionSend = vi.fn();
 const sessionStart = vi.fn();
 const checkpointRelease = vi.fn();
 const checkpointClear = vi.fn();
+const gateRun = vi.fn();
+const gateList = vi.fn();
 
 vi.mock("@open-harness/sdk", async () => {
   const actual = await vi.importActual<typeof import("@open-harness/sdk")>("@open-harness/sdk");
@@ -29,6 +32,8 @@ vi.mock("@open-harness/sdk", async () => {
     sessionSend = sessionSend;
     checkpointRelease = checkpointRelease;
     checkpointClear = checkpointClear;
+    gateRun = gateRun;
+    gateList = gateList;
   }
   return { ...actual, HarnessClient: FakeClient };
 });
@@ -40,6 +45,8 @@ beforeEach(() => {
   sessionStart.mockReset();
   checkpointRelease.mockReset();
   checkpointClear.mockReset();
+  gateRun.mockReset();
+  gateList.mockReset();
   sessionStart.mockResolvedValue({ session_id: "s1" });
 });
 
@@ -117,5 +124,90 @@ describe("useHarness checkpoint gate", () => {
     expect(checkpointClear).toHaveBeenCalledWith(`ckpt_${CP}`);
     // Clearing an unrelated id must not silently open a parked gate elsewhere.
     expect(result.current.state.checkpoint.waiting).toBeNull();
+  });
+});
+
+describe("useHarness gate strip (§33, M6 PR-E)", () => {
+  const TASK = "9a9b1d0c-0000-4000-8000-0000000000aa";
+
+  function listReply(over: Record<string, unknown> = {}) {
+    return {
+      session_id: "s1",
+      count: 1,
+      runs: [],
+      advertised: ["l0", "l1", "l2"],
+      enabled: true,
+      bars: [],
+      blocked: null,
+      ...over,
+    };
+  }
+
+  it("checkGate reads the strip for the active session", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    gateList.mockResolvedValueOnce(listReply());
+
+    await act(async () => {
+      await result.current.checkGate(TASK);
+    });
+
+    expect(gateList).toHaveBeenCalledWith("s1", { taskId: TASK });
+    expect(result.current.state.gate.snapshot).toMatchObject({ taskId: TASK, advertised: ["l0", "l1", "l2"] });
+  });
+
+  it("turns a 1009 gate run into the bar, not an error banner", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    const reason = `task_${TASK} is blocked: it has no run at that level`;
+    gateRun.mockRejectedValueOnce({ code: 1009, message: reason });
+    gateList.mockResolvedValueOnce(
+      listReply({
+        blocked: { task_id: TASK, requires: "upstream", gate: "l1", summary: "needs it", reason },
+      }),
+    );
+
+    await act(async () => {
+      await result.current.runGate(TASK, "l1");
+    });
+
+    // The refusal's sentence is re-read off `gate/list`, which quotes core's
+    // `GateLedger::block_reason` — so the strip and the 1009 cannot disagree (§19).
+    expect(result.current.state.error).toBeUndefined();
+    expect(result.current.state.gate.snapshot?.blocked?.reason).toBe(reason);
+    expect(gateList).toHaveBeenCalledWith("s1", { taskId: TASK });
+  });
+
+  it("keeps -32602 a real error: asking for an unadvertised level is a caller mistake", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    gateRun.mockRejectedValueOnce({ code: -32602, message: "gate level l3 is not in [gate].levels" });
+    gateList.mockResolvedValueOnce(listReply());
+
+    await act(async () => {
+      await result.current.runGate(TASK, "l3");
+    });
+
+    expect(result.current.state.error).toContain("not in [gate].levels");
+  });
+
+  it("reports a failed strip read as an error, and clears only the reading", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    gateList.mockRejectedValueOnce({ code: 1003, message: "scope denied" });
+    await act(async () => {
+      await result.current.checkGate(TASK);
+    });
+    expect(result.current.state.error).toContain("scope denied");
+    expect(result.current.state.gate.snapshot).toBeNull();
+
+    gateList.mockResolvedValueOnce(listReply());
+    await act(async () => {
+      await result.current.checkGate(TASK);
+    });
+    await act(async () => {
+      result.current.clearGate();
+    });
+    expect(result.current.state.gate.snapshot).toBeNull();
   });
 });

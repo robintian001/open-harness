@@ -173,6 +173,40 @@ CREATE TABLE IF NOT EXISTS attribution_checkpoint(
 );
 "#;
 
+/// §33 `verification_runs`: one row per gate run, the durable projection of
+/// `gate/result@1`.
+///
+/// Keyed on `verification_id` rather than on `(session, task, level)`: §33's history is
+/// append-only — a re-run of a red L1 is a new attempt with its own verdict, which is
+/// what lets `gate/list` show the ladder a task climbed rather than only its last rung.
+/// `command` is a JSON argv array, not a shell string, because §33's "门禁 = CI 微化"
+/// promise only holds if the table shows the program that ran. `scope` is denormalised
+/// from the session (§27) and `branch` off the run, so a replay branch's verdicts (§34)
+/// cannot answer a query about `main`.
+const V11_VERIFICATION_RUNS: &str = r#"
+CREATE TABLE IF NOT EXISTS verification_runs(
+  verification_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  branch TEXT NOT NULL DEFAULT 'main',
+  task_id TEXT NOT NULL,
+  trace_event_id TEXT NOT NULL,
+  level TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  command TEXT NOT NULL,
+  status TEXT NOT NULL,
+  failures_json TEXT NOT NULL DEFAULT '[]',
+  regression_of TEXT,
+  exit_code INTEGER,
+  started_at INTEGER,
+  finished_at INTEGER,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  recorded_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verification_task ON verification_runs(session_id, task_id, level);
+CREATE INDEX IF NOT EXISTS idx_verification_trace ON verification_runs(session_id, trace_event_id);
+"#;
+
 /// Every migration, newest last. Adding a statement here is the whole cost of
 /// a schema change; `migrate` applies only what a database has not seen.
 pub const MIGRATIONS: &[&str] = &[
@@ -186,6 +220,7 @@ pub const MIGRATIONS: &[&str] = &[
     V8_AUDIT,
     V9_ATTRIBUTION,
     V10_ATTRIBUTION_CHECKPOINT,
+    V11_VERIFICATION_RUNS,
 ];
 
 /// The step that adds `events.event_id`, i.e. the one [`PostMigration`] backfills
@@ -428,6 +463,7 @@ mod tests {
             "audit",
             "change_blocks",
             "attribution_checkpoint",
+            "verification_runs",
             "schema_version",
         ] {
             let exists: i64 = sqlx::query(

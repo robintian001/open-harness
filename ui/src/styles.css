@@ -164,3 +164,81 @@ button.link {
 .attribution ul {
   font-size: 12px;
 }
+/* §33: the gate strip reads like a CI badge row, so the verdicts get the three colours a
+   developer already expects — and the two absences (amber "still running", grey "never
+   ran") get their own, because §33 refuses to fold skipped into passed. */
+.panel.gate {
+  border-color: #4a5568;
+}
+.gate-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+.gate-chip {
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 12px;
+  border: 1px solid #3a3f4b;
+  color: #c9d4ff;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.gate-chip.gate-passed {
+  border-color: #2f7d4f;
+  background: #142a1d;
+  color: #7ef0b0;
+}
+.gate-chip.gate-failed {
+  border-color: #a13a44;
+  background: #2d1518;
+  color: #ff9aa2;
+}
+.gate-chip.gate-skipped {
+  border-color: #7d5c2f;
+  background: #2a2114;
+  color: #e3cfa7;
+}
+.gate-chip.gate-open {
+  border-color: #7a5cff;
+  color: #d6c9ff;
+}
+.gate-chip.gate-none {
+  border-style: dashed;
+  color: #7c8695;
+}
+.gate-blocked code {
+  display: block;
+  font-size: 12px;
+  color: #ff9aa2;
+  background: #2d1518;
+  border-left: 2px solid #a13a44;
+  padding: 4px 6px;
+}
+.gate-bars {
+  font-size: 12px;
+  margin: 4px 0;
+}
+.gate-clear {
+  color: #7ef0b0;
+}
+.gate-badge {
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 11px;
+  border: 1px solid #3a3f4b;
+  text-transform: lowercase;
+}
+.gate-badge.gate-passed {
+  border-color: #2f7d4f;
+  color: #a7e3bd;
+}
+.gate-badge.gate-failed {
+  border-color: #a13a44;
+  color: #ff9aa2;
+}
+.gate-badge.gate-skipped {
+  border-color: #7d5c2f;
+  color: #e3cfa7;
+}

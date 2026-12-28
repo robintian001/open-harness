@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { useHarness } from "./useHarness";
-import { activeEvents, attributionFocus, openApprovals, recentChanges, waitingCheckpoint } from "./state";
+import { activeEvents, attributionFocus, openApprovals, recentChanges, recentGateResults, waitingCheckpoint } from "./state";
 import {
   ApprovalPanel,
   AttributionPanel,
   CheckpointPanel,
   EventStreamPanel,
+  GatePanel,
   LoginPanel,
   SessionListPanel,
   ToolsPanel,
@@ -26,6 +27,9 @@ export default function App() {
     askWhoChanged,
     focusEvent,
     clearAttribution,
+    checkGate,
+    runGate,
+    clearGate,
   } = useHarness();
   const [draft, setDraft] = useState("");
 
@@ -94,6 +98,13 @@ export default function App() {
           changes={recentChanges(state)}
           onFocus={(seq) => focusEvent(seq)}
           onClear={() => clearAttribution()}
+        />
+        <GatePanel
+          snapshot={state.gate.snapshot}
+          results={recentGateResults(state)}
+          onCheck={(taskId) => void checkGate(taskId)}
+          onRun={(taskId, level) => void runGate(taskId, level)}
+          onClear={() => clearGate()}
         />
       </div>
     </main>

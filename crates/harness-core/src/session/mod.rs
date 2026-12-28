@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::attribution::{AttributionIndex, AttributionRecorder, ChangeBlock, ChangeHunk};
 use crate::chat::{context_hash, ChatMessage};
-use crate::config::AttributionConfig;
+use crate::config::{AttributionConfig, GateConfig};
 use crate::context::{estimate_history_tokens, UsageTracker};
 use crate::error::{CoreError, Result};
 use crate::event::payload::{
@@ -38,7 +38,13 @@ use crate::event::payload::{
 };
 use crate::event::{frame, SessionEvent};
 use crate::event_bus::EventBus;
-use crate::ids::{ContentRef, EventId, MessageId, ScopeId, SessionId, TaskId};
+use crate::gate::{
+    run_batch, GateKind, GateLevel, GateOutcome, GateRecorder, GateReport, GateRunner, TestFailure,
+    VerificationRun, VerificationStatus,
+};
+use crate::ids::{
+    BranchId, ContentRef, EventId, MessageId, ScopeId, SessionId, TaskId, VerificationId,
+};
 use crate::persist::{now_ms, EventDraft, Projection, SessionPersistence, SessionStatus};
 
 /// A session bound to a persistence backend.
@@ -66,6 +72,10 @@ pub struct Session {
     /// `(file, line)` query costs no disk and answers 1012 honestly when nothing
     /// owns the line. Mirrored into the store when the backend has the table.
     changes: AttributionRecorder,
+    /// §33: this session's verification runs and the DAG bars registered against them,
+    /// so a task cannot enter `running` while an upstream level is red (§33's
+    /// precondition reading) and a `gate/run` has one place to land its verdicts.
+    gates: GateRecorder,
 }
 
 impl Session {
@@ -77,6 +87,7 @@ impl Session {
     ) -> Result<Self> {
         store.ensure_session(id, scope.clone()).await?;
         let changes = Self::bind_attribution(id, &scope, &store);
+        let gates = Self::bind_gates(id, &scope, &store);
         Ok(Self {
             id,
             scope,
@@ -87,6 +98,7 @@ impl Session {
             bus: Arc::new(EventBus::with_default_capacity()),
             attribution: std::sync::Mutex::new(None),
             changes,
+            gates,
         })
     }
 
@@ -100,6 +112,7 @@ impl Session {
     ) -> Result<Self> {
         store.ensure_session(id, scope.clone()).await?;
         let changes = Self::bind_attribution(id, &scope, &store);
+        let gates = Self::bind_gates(id, &scope, &store);
         Ok(Self {
             id,
             scope,
@@ -110,6 +123,7 @@ impl Session {
             bus,
             attribution: std::sync::Mutex::new(None),
             changes,
+            gates,
         })
     }
 
@@ -126,6 +140,21 @@ impl Session {
         match store.attribution_store() {
             Some(table) => AttributionRecorder::with_store(cfg, id, scope.clone(), table),
             None => AttributionRecorder::new(cfg, id, scope.clone()),
+        }
+    }
+
+    /// §33: same arrangement for the gate ledger — the run rows are a projection of the
+    /// `gate/result@1` events, so a backend without the table still answers from the
+    /// log (§33's replay path) and from the live ledger.
+    fn bind_gates(
+        id: SessionId,
+        scope: &ScopeId,
+        store: &Arc<dyn SessionPersistence>,
+    ) -> GateRecorder {
+        let cfg = GateConfig::default();
+        match store.gate_store() {
+            Some(table) => GateRecorder::with_store(cfg, id, scope.clone(), table),
+            None => GateRecorder::new(cfg, id, scope.clone()),
         }
     }
 
@@ -319,6 +348,225 @@ impl Session {
         let from = self.changes.watermark_seq().await?;
         let events = self.store.read(self.id, from, None).await?;
         self.changes.hydrate(&events).await
+    }
+
+    /// §33: the live gate ledger — this session's verification runs and the bars
+    /// registered against them, plus the `[gate]` config that decides what a level runs.
+    pub fn gates(&self) -> &GateRecorder {
+        &self.gates
+    }
+
+    /// Replace the `[gate]` budgets/commands on a freshly opened session (§29). Runs
+    /// recorded before the call stay in the ledger — history is not rewritten by a
+    /// config change — but a level that drops out of `[gate].levels` stops clearing its
+    /// bars until it is run again, which is the honest reading of §33.
+    pub fn with_gate_config(mut self, cfg: GateConfig) -> Self {
+        self.gates = self.gates.with_config(cfg);
+        self
+    }
+
+    /// The event a verification of `task` anchors to (§33 `trace_event_id`), and the
+    /// branch the result is filed under.
+    ///
+    /// The attribution chain first — a gate exists to check a change, so a run should
+    /// point at the `file/change@1` it verifies — then the task's newest event, then the
+    /// session's newest. A session with no event at all cannot be verified: 1005.
+    pub async fn gate_trace_event(&self, task: TaskId) -> Result<(EventId, BranchId)> {
+        const TAIL: u64 = 1024;
+        let head = self.store.latest_seq(self.id).await?;
+        let events = self
+            .store
+            .read(self.id, head.saturating_sub(TAIL), None)
+            .await?;
+        let found = events
+            .iter()
+            .rev()
+            .find(|ev| {
+                ev.task_id == Some(task) && matches!(ev.payload, EventPayload::FileChange(_))
+            })
+            .or_else(|| events.iter().rev().find(|ev| ev.task_id == Some(task)))
+            .or_else(|| events.last());
+        let ev = found.ok_or_else(|| {
+            CoreError::EventNotFound(format!(
+                "session {} has no event to anchor task {task}'s verification to",
+                self.id
+            ))
+        })?;
+        let id = ev.event_id.ok_or_else(|| {
+            CoreError::EventNotFound(format!("event seq {} carries no identity (§17.1)", ev.seq))
+        })?;
+        Ok((id, ev.branch.clone()))
+    }
+
+    /// §33: run one level for one task and land one `gate/result@1` per command.
+    ///
+    /// Three §33 rules decide the shape. The level must be advertised, or the call is a
+    /// config mistake rather than a verdict ([`CoreError::Gate`], not 1009 — the gate was
+    /// asked about, not a task gated out of starting). An advertised level with no
+    /// command reports `skipped`, which is neither green nor red. And the events land in
+    /// **plan order** even when the runner finished out of order, so a replay of the log
+    /// sees the same seq ordering (§19).
+    ///
+    /// A red run also opens its regression follow-up (§33 喂回) when
+    /// `[gate].failure_generates_regression`; the follow-up is a pending row, never an
+    /// event, because §17.3 has no `pending` verdict.
+    pub async fn run_gate(
+        &self,
+        task: TaskId,
+        level: GateLevel,
+        kinds: Option<&[GateKind]>,
+        runner: &dyn GateRunner,
+    ) -> Result<GateReport> {
+        if !self.gates.advertises(level) {
+            return Err(CoreError::Gate(format!(
+                "level {level} is not in [gate].levels, so there is nothing to run for task {task}"
+            )));
+        }
+        let (trace, branch) = self.gate_trace_event(task).await?;
+        let cfg = self.gates.config();
+        let planned = self.gates.plan(level, kinds);
+        let mut report = GateReport::default();
+
+        if planned.is_empty() {
+            let run = VerificationRun::skipped(
+                self.id,
+                self.scope.clone(),
+                branch.as_str(),
+                task,
+                trace,
+                level,
+                GateKind::Manual,
+                "[gate].per_level_commands has no entry for this level",
+            );
+            self.append_gate_result(&run).await?;
+            self.gates.record_closed(&run).await?;
+            report.runs.push(run);
+            return Ok(report);
+        }
+
+        let branch = branch.as_str().to_string();
+        let mut opens = Vec::with_capacity(planned.len());
+        for plan in planned {
+            let run = VerificationRun::open(
+                self.id,
+                self.scope.clone(),
+                branch.clone(),
+                task,
+                trace,
+                level,
+                plan.kind,
+                plan.command,
+            );
+            // The open row is durable before the command runs: a process killed
+            // mid-verification leaves a `running` row rather than no row at all.
+            self.gates.record_open(&run)?;
+            self.gates.persist(&run).await?;
+            opens.push(run);
+        }
+
+        for (mut run, outcome) in run_batch(opens, runner, cfg.parallelism).await {
+            let finished = now_ms();
+            match outcome {
+                Ok(o) => run.apply(&o, finished),
+                // A runner that could not answer is a red run with the reason written
+                // down: §33 has no fourth verdict, and silently dropping the command
+                // would let a level look green.
+                Err(e) => {
+                    let elapsed = run
+                        .started_at
+                        .map(|s| (finished - s).max(0) as u32)
+                        .unwrap_or(0);
+                    run.apply(
+                        &GateOutcome::failed(
+                            vec![TestFailure::new("runner", e.to_string())],
+                            None,
+                            elapsed,
+                        ),
+                        finished,
+                    );
+                }
+            }
+            self.append_gate_result(&run).await?;
+            self.gates.record_closed(&run).await?;
+            if run.status == VerificationStatus::Failed {
+                if let Some(regression) = self.gates.record_regression(&run) {
+                    self.gates.persist(&regression).await?;
+                    report.regressions.push(regression);
+                }
+            }
+            report.runs.push(run);
+        }
+        Ok(report)
+    }
+
+    /// The one place a `gate/result@1` is appended: the envelope states the anchor
+    /// (§17.1's parent), the owning task (§17.1's `task_id`, required by gate events) and
+    /// the branch the run was taken on.
+    async fn append_gate_result(&self, run: &VerificationRun) -> Result<SessionEvent> {
+        self.append_draft(
+            EventPayload::GateResult(run.to_payload()),
+            &EventDraft {
+                parent: Some(run.trace_event_id),
+                branch: Some(BranchId::new(run.branch.clone())),
+                task_id: Some(run.task_id),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// One run by id: the live ledger first, then the rows (§24 `gate/status`).
+    pub async fn gate_status(&self, id: VerificationId) -> Result<VerificationRun> {
+        if let Some(run) = self.gates.get(id) {
+            return Ok(run);
+        }
+        if let Some(store) = self.gates.store_handle() {
+            if let Some(run) = store.get_run(self.id, id).await? {
+                return Ok(run);
+            }
+        }
+        self.gates.lookup_or_missing(id)
+    }
+
+    /// Runs for a task / level, newest first (§24 `gate/list`). Rows win over the live
+    /// ledger for a task filter, the same reading `attribution/history` uses: asking
+    /// across a restart is exactly what the in-memory table cannot see.
+    pub async fn gate_history(
+        &self,
+        task: Option<TaskId>,
+        level: Option<GateLevel>,
+        limit: u32,
+    ) -> Result<Vec<VerificationRun>> {
+        if let Some(store) = self.gates.store_handle() {
+            let rows = store.list_runs(self.id, task, level, limit).await?;
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
+        let mut live = match task {
+            Some(task) => self.gates.runs_for(task),
+            None => self.gates.runs(),
+        };
+        if let Some(level) = level {
+            live.retain(|r| r.level == level);
+        }
+        live.reverse();
+        live.truncate(limit.max(1) as usize);
+        Ok(live)
+    }
+
+    /// Rebuild the ledger from its rows after a restart (§15.2), then from the log past
+    /// the rows: a session imported from JSONL has no `verification_runs` at all, and
+    /// §33's adjudication must still refuse a task whose bar is red.
+    pub async fn rebuild_gates(&self) -> Result<usize> {
+        let mut loaded = 0usize;
+        if let Some(store) = self.gates.store_handle() {
+            let rows = store.list_runs(self.id, None, None, u32::MAX).await?;
+            loaded = rows.len();
+            self.gates.hydrate(rows).await;
+        }
+        let events = self.store.read(self.id, 0, None).await?;
+        Ok(loaded + self.gates.hydrate_from_log(&events))
     }
 
     /// Every persisted event, oldest first.
@@ -838,11 +1086,13 @@ pub fn history_hash(history: &[ChatMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::GateCommand;
     use crate::event::payload::{
         Content, EndSeedReason, FinishReason, SystemMessagePayload, SystemMessageReason,
         ToolCallRef, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus,
     };
     use crate::event::EventBuilder;
+    use crate::gate::StubGateRunner;
     use crate::ids::{AgentId, MessageId, ToolCallId, TurnId};
     use serde_json::json;
 
@@ -1193,5 +1443,212 @@ mod tests {
         );
         // Nothing above changed the boundary: the session is closed, and stays closed.
         assert!(s.is_closed().await.unwrap());
+    }
+
+    /// §33: append the one event a verification needs to exist — a task-stated message
+    /// standing in for the change the gate is going to check.
+    async fn seeded(task: TaskId) -> (Session, EventId) {
+        let s = session().await;
+        let ev = s
+            .append_draft(
+                EventPayload::UserMessage(UserMessagePayload {
+                    message_id: MessageId::new(),
+                    content: Content::text("change the code"),
+                    attachments: Vec::new(),
+                }),
+                &EventDraft {
+                    task_id: Some(task),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        (s, ev.event_id.expect("appended events carry an identity"))
+    }
+
+    fn l1_cfg() -> GateConfig {
+        GateConfig {
+            levels: vec![GateLevel::L1],
+            per_level_commands: vec![
+                GateCommand::new(GateLevel::L1, GateKind::Unit, &["cargo", "test"]),
+                GateCommand::new(GateLevel::L1, GateKind::Lint, &["cargo", "clippy"]),
+            ],
+            ..GateConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn run_gate_lands_one_event_per_command_and_mirrors_the_rows() {
+        let task = TaskId::new();
+        let (s, anchor) = seeded(task).await;
+        let s = s.with_gate_config(l1_cfg());
+        let runner = StubGateRunner::scripted(vec![GateOutcome::passed(3), GateOutcome::passed(4)]);
+        let report = s
+            .run_gate(task, GateLevel::L1, None, &runner)
+            .await
+            .unwrap();
+
+        assert_eq!(report.runs.len(), 2, "both L1 entries ran");
+        assert!(report.passed());
+        assert_eq!(
+            runner.calls(),
+            vec![
+                (
+                    task,
+                    GateLevel::L1,
+                    GateKind::Unit,
+                    "cargo test".to_string()
+                ),
+                (
+                    task,
+                    GateLevel::L1,
+                    GateKind::Lint,
+                    "cargo clippy".to_string()
+                ),
+            ],
+            "the gate runs the configured CI argv, in plan order (§33)"
+        );
+
+        let events = s.read_all().await.unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|ev| matches!(ev.payload, EventPayload::GateResult(_)))
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].parent_event_id,
+            Some(anchor),
+            "a verdict hangs off the event it verifies (§17.1)"
+        );
+        assert_eq!(
+            results[0].task_id,
+            Some(task),
+            "gate events name their task"
+        );
+        assert!(
+            results[0].seq < results[1].seq,
+            "the log keeps the plan order"
+        );
+        assert_eq!(
+            results[1].seq,
+            results[0].seq + 1,
+            "nothing is interleaved between two commands of one level"
+        );
+
+        // The rows follow the events, so a restart can still answer (§15.2).
+        let status = s.gate_status(report.runs[0].id).await.unwrap();
+        assert_eq!(status.status, VerificationStatus::Passed);
+        assert_eq!(status.id, report.runs[0].id);
+        let history = s
+            .gate_history(Some(task), Some(GateLevel::L1), 10)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0].id, report.runs[1].id,
+            "gate/list is newest first (§24)"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unadvertised_level_is_a_config_error_and_an_unconfigured_one_is_a_skip() {
+        let task = TaskId::new();
+        let (s, _anchor) = seeded(task).await;
+        // L3 is not in the stock `[gate].levels`: asking for it is an operator mistake,
+        // not a verdict — and not 1009, which is about a task's bars.
+        let err = s
+            .run_gate(task, GateLevel::L3, None, &StubGateRunner::passing())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Gate(_)), "got {err:?}");
+
+        // An advertised level with no command answers `skipped`, once, honestly.
+        let s = s.with_gate_config(GateConfig {
+            levels: vec![GateLevel::L2],
+            per_level_commands: Vec::new(),
+            ..GateConfig::default()
+        });
+        let report = s
+            .run_gate(task, GateLevel::L2, None, &StubGateRunner::passing())
+            .await
+            .unwrap();
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(
+            report.verdict(),
+            crate::event::payload::GateVerdict::Skipped
+        );
+        assert!(!report.passed(), "a skip is not a green light (§33)");
+        assert_eq!(
+            s.read_all()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|ev| matches!(ev.payload, EventPayload::GateResult(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_red_run_feeds_a_regression_row_and_the_verdict_survives_a_restart() {
+        use crate::gate::TaskDependency;
+
+        let task = TaskId::new();
+        let dependent = TaskId::new();
+        let (s, _anchor) = seeded(task).await;
+        let s = s.with_gate_config(l1_cfg());
+        let runner = StubGateRunner::scripted(vec![
+            GateOutcome::failed(vec![TestFailure::new("types", "mismatch")], Some(101), 4),
+            GateOutcome::passed(5),
+        ]);
+        let report = s
+            .run_gate(
+                task,
+                GateLevel::L1,
+                Some(&[GateKind::Unit, GateKind::Lint]),
+                &runner,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.verdict(), crate::event::payload::GateVerdict::Failed);
+        assert_eq!(report.regressions.len(), 1, "§33's loop opened a follow-up");
+        let regression = &report.regressions[0];
+        assert_eq!(regression.status, VerificationStatus::Pending);
+        assert_eq!(
+            s.read_all()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|ev| matches!(ev.payload, EventPayload::GateResult(_)))
+                .count(),
+            2,
+            "the pending regression is a work item, never an event (§17.3)"
+        );
+
+        s.gates()
+            .depend(TaskDependency::new(dependent, task, GateLevel::L1));
+        assert!(
+            s.gates().require_can_start(dependent).is_err(),
+            "a red L1 keeps its dependent out of running"
+        );
+
+        // A second process over the same store: the *verdicts* come back from the rows,
+        // the bars come back from whoever drives the DAG (§33's design note).
+        let store = s.store().clone();
+        let reopened = Session::open(store, s.id(), s.scope()).await.unwrap();
+        reopened.rebuild_gates().await.unwrap();
+        assert_eq!(
+            reopened.gates().status_of(task, GateLevel::L1),
+            Some(VerificationStatus::Failed)
+        );
+        assert!(
+            reopened.gates().require_can_start(dependent).is_ok(),
+            "edges are not runs: nobody has re-registered the bar yet"
+        );
+        reopened
+            .gates()
+            .depend(TaskDependency::new(dependent, task, GateLevel::L1));
+        assert!(reopened.gates().require_can_start(dependent).is_err());
     }
 }

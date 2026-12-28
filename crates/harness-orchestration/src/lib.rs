@@ -7,6 +7,8 @@
 //! replays and fans out through the same bus as ordinary turns.
 
 pub mod error;
+/// §33: gate bars on the task DAG, the 1009 interception point, the regression feed-back.
+pub mod gate;
 pub mod goal;
 pub mod orchestrator;
 pub mod store;
@@ -15,6 +17,7 @@ pub mod team;
 pub mod workflow;
 
 pub use error::{OrchestrationError, Result};
+pub use gate::require_can_start;
 pub use goal::{Goal, GoalStore, GoalTracker};
 pub use orchestrator::Orchestrator;
 pub use store::{Intent, IntentRevision, IntentStore, Task, TaskStore};

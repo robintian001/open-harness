@@ -4,12 +4,15 @@ import {
   attributionFocus,
   changeFromEvent,
   checkpointFromEvent,
+  gateResultFromEvent,
+  gateStrip,
   initialState,
   MAX_EVENTS,
   normalizeCheckpointId,
   normalizeSessionId,
   openApprovals,
   recentChanges,
+  recentGateResults,
   reducer,
   toWsUrl,
   waitingCheckpoint,
@@ -293,5 +296,110 @@ describe("attribution (§32, M6 PR-D)", () => {
     });
     expect(s.attribution.answer).toMatchObject({ miss: 1012, chain: [] });
     expect(s.error).toBeUndefined();
+  });
+});
+
+describe("gate slice (§33, M6 PR-E)", () => {
+  const TASK = "9a9b1d0c-0000-4000-8000-0000000000aa";
+
+  function gateEvent(over: Record<string, unknown> = {}) {
+    return ev({
+      kind: "gate/result@1",
+      seq: 11,
+      event_id: "evt-11",
+      data: {
+        verification_id: `ver_${TASK}`,
+        task_id: TASK,
+        level: "l1",
+        kind: "unit",
+        verdict: "failed",
+        failures: [{ test: "a::b", message: "assertion failed" }],
+        duration_ms: 4210,
+        ...over,
+      },
+    });
+  }
+
+  it("reads a gate/result@1 payload and drops a row it cannot name", () => {
+    const got = gateResultFromEvent(gateEvent());
+    expect(got).toMatchObject({
+      verificationId: `ver_${TASK}`,
+      taskId: TASK,
+      level: "l1",
+      kind: "unit",
+      verdict: "failed",
+      failureCount: 1,
+      durationMs: 4210,
+      seq: 11,
+    });
+    // A verdict outside the three §33 publishes is not a reading, so the strip stays grey
+    // rather than inventing one.
+    expect(gateResultFromEvent(gateEvent({ verdict: "unknown" }))).toBeNull();
+    expect(gateResultFromEvent(gateEvent({ level: "l9" }))).toBeNull();
+    expect(gateResultFromEvent(gateEvent({ verification_id: undefined }))).toBeNull();
+    expect(gateResultFromEvent(ev({ kind: "turn/end@1" }))).toBeNull();
+  });
+
+  it("accumulates watched verdicts and adopts the task they name", () => {
+    let s = reducer(initialState, { type: "event/append", event: gateEvent() });
+    s = reducer(s, {
+      type: "event/append",
+      event: gateEvent({ seq: 12, verification_id: "ver_second", level: "l0", verdict: "passed", failures: [] }),
+    });
+    expect(s.gate.taskId).toBe(TASK);
+    expect(s.gate.results.map((r) => r.level)).toEqual(["l1", "l0"]);
+    expect(recentGateResults(s).map((r) => r.verificationId)).toEqual(["ver_second", `ver_${TASK}`]);
+    // Newest per level, which is what a chip has to show.
+    expect(gateStrip(s, TASK).l1?.verificationId).toBe(`ver_${TASK}`);
+    expect(gateStrip(s, "other-task")).toEqual({});
+  });
+
+  it("caps the watched verdicts like the other timelines", () => {
+    let s: AppState = initialState;
+    for (let i = 0; i < 220; i += 1) {
+      s = reducer(s, { type: "event/append", event: gateEvent({ verification_id: `ver_${i}` }) });
+    }
+    expect(s.gate.results.length).toBeLessThanOrEqual(200);
+    expect(recentGateResults(s)[0]!.verificationId).toBe("ver_219");
+  });
+
+  it("gate/snapshot quotes the bar's sentence and outlives a dismissal", () => {
+    let s = reducer(initialState, { type: "error", message: "boom" });
+    s = reducer(s, { type: "event/append", event: gateEvent() });
+    s = reducer(s, {
+      type: "gate/snapshot",
+      snapshot: {
+        taskId: TASK,
+        runs: [],
+        advertised: ["l0", "l1", "l2"],
+        enabled: true,
+        bars: [],
+        blocked: {
+          task_id: TASK,
+          requires: "upstream",
+          gate: "l1",
+          summary: `task ${TASK} needs task upstream to pass gate l1`,
+          reason: `task_${TASK} is blocked: its newest run is failed`,
+        },
+      },
+    });
+    // A strip read is not an answer to a failed run, so it leaves an unrelated banner up;
+    // `runGate` never sets one for a 1009 in the first place (§19).
+    expect(s.error).toBe("boom");
+    expect(s.gate.snapshot?.blocked?.reason).toContain("is blocked:");
+    s = reducer(s, { type: "gate/clear" });
+    expect(s.gate.snapshot).toBeNull();
+    // The verdicts that landed are history; dismissing the strip does not erase them.
+    expect(s.gate.results).toHaveLength(1);
+  });
+
+  it("logout resets the gate slice with the rest", () => {
+    let s = reducer(initialState, { type: "event/append", event: gateEvent() });
+    s = reducer(s, {
+      type: "gate/snapshot",
+      snapshot: { taskId: TASK, runs: [], advertised: [], enabled: false, bars: [], blocked: null },
+    });
+    s = reducer(s, { type: "logout" });
+    expect(s.gate).toEqual({ results: [], snapshot: null });
   });
 });

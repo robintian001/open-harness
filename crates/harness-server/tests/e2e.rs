@@ -2313,3 +2313,421 @@ async fn attribution_group_is_routed_and_refuses_foreign_tenants() {
         "{denied_history}"
     );
 }
+// --- PR-E (§33): the gate group over the wire --------------------------------
+
+/// §19's 门禁依赖裁决 contract, over the wire: a green L1 upstream clears the bar its
+/// dependent hangs on, a dependent of a task that never ran stays blocked with core's one
+/// wording, a red run opens its regression follow-up, and a level the deployment does not
+/// advertise is the caller's mistake (-32602) rather than a verdict (1009).
+///
+/// The commands are answered by a stub runner: §19's contract is the *adjudication*, and a
+/// wire test that shelled out to `cargo` would measure this machine's toolchain instead of
+/// the gate (§33, §20 — which measures L1's startup overhead for exactly this reason).
+#[tokio::test]
+async fn gate_dependency_contract() {
+    use harness_core::gate::{GateOutcome, StubGateRunner, TestFailure};
+    use harness_core::ids::TaskId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let mut cfg = auto_allow_config();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.session.backend = StorageBackend::Sqlite;
+    cfg.session.db_path = db.path().join("gate.db");
+    let sqlite = Arc::new(SqlitePersistence::open(&cfg.session.db_path).await.unwrap());
+    let audit = sqlite.audit_log();
+    let store: Arc<dyn harness_core::persist::SessionPersistence> = sqlite;
+    // Four commands get executed, in call order: three greens and then the red that
+    // starts §33's loop. Anything after the script falls back to passing.
+    let state = ServerBuilder::new(cfg)
+        .store(store)
+        .adapter(Arc::new(MockAdapter::fs_write_scenario(
+            "gated.txt",
+            "alpha\nbeta\n",
+        )))
+        .gate_runner(Arc::new(StubGateRunner::scripted(vec![
+            GateOutcome::passed(4),
+            GateOutcome::passed(5),
+            GateOutcome::passed(6),
+            GateOutcome::failed(
+                vec![TestFailure::new("types::gate_wire", "left == right")],
+                Some(101),
+                9,
+            ),
+        ])))
+        .token(Some("gate".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "gate").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "写两行"}),
+        &mut pending,
+    )
+    .await;
+    // The change first, so the log order is pinned: §33 would anchor on it if the change
+    // belonged to the task being verified.
+    let change = wait_event(&mut c, &mut pending, of_kind("file/change@1")).await;
+    let change_id = change["params"]["event_id"].as_str().unwrap().to_string();
+    let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    assert_eq!(end["params"]["data"]["status"], "completed", "{end}");
+    // §33's anchor rule in order: the task's `file/change@1`, else the task's newest
+    // event, else the session head. These tasks own no event — the wire has no task slot
+    // until `task/*` lands (PR-G) — so the run anchors on the head, which is still a real
+    // event id rather than an invented one.
+    let anchor = end["params"]["event_id"].as_str().unwrap().to_string();
+    assert_ne!(
+        anchor, change_id,
+        "the fallback is the head, not the first change"
+    );
+
+    // Typed ids: `json!` writes them in the wire spelling (`Serialize` gives the bare
+    // uuid, the form §17.3 and every reply here use), while `Display`'s `task_…` form is
+    // what the §33 sentence quotes. Both parse back on the way in.
+    let upstream = TaskId::new();
+    let dependent = TaskId::new();
+    let stranded = TaskId::new();
+    let never_ran = TaskId::new();
+
+    let first = c
+        .request(
+            "gate/run",
+            json!({"session_id": &sid, "task_id": &upstream, "level": "l1"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(first["result"]["verdict"], "passed", "{first}");
+    let runs = first["result"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "one command is configured for L1: {first}");
+    assert_eq!(
+        runs[0]["command_line"], "cargo check --workspace --all-targets",
+        "the gate runs the configured CI argv, not a paraphrase (§33)"
+    );
+    assert_eq!(
+        runs[0]["trace_event_id"], anchor,
+        "the row anchors an event"
+    );
+    assert!(runs[0]["regression_of"].is_null());
+    assert_eq!(runs[0]["exit_code"], 0);
+    let vid = runs[0]["verification_id"].as_str().unwrap().to_string();
+    assert!(
+        runs[0]["id"].is_null(),
+        "one spelling for one uuid on the wire: {first}"
+    );
+    let landed = wait_event(&mut c, &mut pending, of_kind("gate/result@1")).await;
+    assert_eq!(landed["params"]["data"]["verdict"], "passed", "{landed}");
+    assert_eq!(
+        landed["params"]["data"]["verification_id"], vid,
+        "the id on the wire and the id in the log are one string (§17.3 join)"
+    );
+
+    // The dependent's bar hangs on a task that is now green at that level.
+    let second = c
+        .request(
+            "gate/run",
+            json!({
+                "session_id": &sid, "task_id": &dependent, "level": "l1",
+                "requires": [&upstream],
+            }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(second["result"]["verdict"], "passed", "{second}");
+    assert_eq!(second["result"]["bars"].as_array().unwrap().len(), 1);
+    assert!(
+        second["result"]["blocked"].is_null(),
+        "the upstream cleared L1, so the edge is open: {second}"
+    );
+    wait_event(&mut c, &mut pending, of_kind("gate/result@1")).await;
+
+    // A bar on a task with no run at all stays shut — and the reason is core's sentence,
+    // not one this handler wrote (§33's single 1009出口).
+    let third = c
+        .request(
+            "gate/run",
+            json!({
+                "session_id": &sid, "task_id": &stranded, "level": "l1",
+                "requires": [&never_ran],
+            }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        third["result"]["verdict"], "passed",
+        "its own run went green; the bar is somebody else's"
+    );
+    let blocked = third["result"]["blocked"].clone();
+    assert_eq!(blocked["gate"], "l1", "{third}");
+    assert_eq!(blocked["requires"], json!(never_ran));
+    let reason = blocked["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&format!("task {never_ran} must pass gate l1")),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(&format!("{stranded} is blocked:")),
+        "the read side quotes 1009 verbatim, not a paraphrase: {reason}"
+    );
+    assert!(
+        reason.contains("it has no run at that level"),
+        "\"never ran\" is its own answer: {reason}"
+    );
+    assert_eq!(
+        blocked["summary"].as_str(),
+        Some(format!("task {stranded} needs task {never_ran} to pass gate l1").as_str()),
+        "{third}"
+    );
+    wait_event(&mut c, &mut pending, of_kind("gate/result@1")).await;
+
+    // §33's loop: the red L0 reports itself and opens the pending follow-up that points
+    // back at the verified event. The follow-up is a row, never an event — §17.3 has no
+    // `pending` verdict.
+    let red = c
+        .request(
+            "gate/run",
+            json!({"session_id": &sid, "task_id": &upstream, "level": "l0"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(red["result"]["verdict"], "failed", "{red}");
+    assert_eq!(red["result"]["runs"][0]["exit_code"], 101);
+    assert_eq!(
+        red["result"]["runs"][0]["failures"][0]["test"],
+        "types::gate_wire"
+    );
+    let gated = wait_event(&mut c, &mut pending, of_kind("gate/result@1")).await;
+    assert_eq!(gated["params"]["data"]["verdict"], "failed", "{gated}");
+    let listed = c
+        .request(
+            "gate/list",
+            json!({"session_id": &sid, "task_id": &upstream, "level": "l0"}),
+            &mut pending,
+        )
+        .await;
+    let rows = listed["result"]["runs"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the red run plus its pending regression: {listed}"
+    );
+    assert_eq!(rows[0]["status"], "pending", "newest first");
+    assert_eq!(
+        rows[0]["regression_of"], rows[1]["trace_event_id"],
+        "the follow-up points back at the event its red run verified (§33 喂回): {listed}"
+    );
+    assert_eq!(rows[1]["status"], "failed");
+    assert!(rows[1]["regression_of"].is_null());
+
+    // `gate/status` answers from the id, and an id nobody ran is 1009 (§24.2 folds
+    // `TASK_NOT_FOUND` into the gate code rather than inventing a fifth one).
+    let one = c
+        .request(
+            "gate/status",
+            json!({"session_id": &sid, "verification_id": &vid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(one["result"]["status"], "passed", "{one}");
+    assert_eq!(one["result"]["run"]["task_id"], json!(upstream));
+    let missing = c
+        .request(
+            "gate/status",
+            json!({"session_id": &sid, "verification_id": uuid_like()}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        missing["error"]["code"],
+        codes::TASK_GATE_UNMET,
+        "an unknown verification is 1009: {missing}"
+    );
+
+    // The read side of the panel: what is advertised, and what the task is waiting on.
+    let panel = c
+        .request(
+            "gate/list",
+            json!({"session_id": &sid, "task_id": &stranded}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        panel["result"]["advertised"],
+        json!(["l0", "l1", "l2"]),
+        "{panel}"
+    );
+    assert_eq!(panel["result"]["enabled"], json!(true));
+    assert!(
+        panel["result"]["blocked"]["gate"].is_string(),
+        "the bar on a never-run upstream still reads blocked: {panel}"
+    );
+
+    // Three refusals, each a different mistake, and none of them 1009: L3 is not
+    // advertised here (config), a typo'd kind would run nothing (params), and a task that
+    // gates itself could never start (params).
+    let unadvertised = c
+        .request(
+            "gate/run",
+            json!({"session_id": &sid, "task_id": &upstream, "level": "l3"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        unadvertised["error"]["code"],
+        jsonrpc_codes::INVALID_PARAMS,
+        "{unadvertised}"
+    );
+    assert!(
+        unadvertised["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("not in [gate].levels")),
+        "{unadvertised}"
+    );
+    let bad_kind = c
+        .request(
+            "gate/run",
+            json!({"session_id": &sid, "task_id": &upstream, "level": "l0", "kinds": ["nope"]}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        bad_kind["error"]["code"],
+        jsonrpc_codes::INVALID_PARAMS,
+        "{bad_kind}"
+    );
+    let self_ref = c
+        .request(
+            "gate/run",
+            json!({
+                "session_id": &sid, "task_id": &upstream, "level": "l1",
+                "requires": [&upstream],
+            }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        self_ref["error"]["code"],
+        jsonrpc_codes::INVALID_PARAMS,
+        "a self-bar could never open: {self_ref}"
+    );
+
+    // §18: an executed gate is an action, so every green and the one red are in the
+    // chain — and the chain still verifies with them in it.
+    let local = ScopeId::default_local();
+    let gate_rows = audit
+        .list(Some(&local), Some("gate/run"), 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        gate_rows.len(),
+        4,
+        "the refused calls ran nothing and are not audited: {:?}",
+        gate_rows.iter().map(|r| &r.kind).collect::<Vec<_>>()
+    );
+    assert!(
+        gate_rows
+            .iter()
+            .all(|r| r.target == sid && !r.actor.is_empty()),
+        "{gate_rows:?}"
+    );
+    let verdicts: Vec<Json> = gate_rows
+        .iter()
+        .map(|r| serde_json::from_str::<Json>(&r.payload_json).unwrap())
+        .collect();
+    assert_eq!(
+        verdicts.iter().filter(|p| p["verdict"] == "passed").count(),
+        3,
+        "{verdicts:?}"
+    );
+    assert!(
+        verdicts.iter().any(|p| p["verdict"] == "failed"),
+        "{verdicts:?}"
+    );
+    assert!(
+        verdicts.iter().all(|p| p["level"].is_string()),
+        "the audit row states which level ran: {verdicts:?}"
+    );
+    let chain = audit.verify_chain(&local).await.unwrap();
+    assert!(chain.ok, "gate rows broke the chain: {:?}", chain.reason);
+}
+
+/// §24.1: the gate group is routed — the table has grown from the 17 methods PR-D left to
+/// **20** — and it is tenant-gated like everything else (§27). `gate/run` executes commands
+/// in the workspace, so a foreign tenant reaching it is worse than a read leak.
+#[tokio::test]
+async fn gate_group_is_routed_and_refuses_foreign_tenants() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("grt".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "grt").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Registered: the honest answer to "no params at all" is invalid params, and -32601
+    // would mean the group was never wired in.
+    for method in ["gate/run", "gate/status", "gate/list"] {
+        let reply = c.request(method, json!({}), &mut pending).await;
+        assert_ne!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::METHOD_NOT_FOUND),
+            "{method} is registered (§24.1)"
+        );
+        assert_eq!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::INVALID_PARAMS),
+            "{method}: {reply}"
+        );
+    }
+
+    let mut other = Client::connect(addr).await;
+    let mut op = Vec::new();
+    let handshake = other
+        .request(
+            "auth",
+            json!({"token": "grt", "scope": "org/other"}),
+            &mut op,
+        )
+        .await;
+    assert_eq!(handshake["result"]["auth"], "ok", "{handshake}");
+    for (method, params) in [
+        (
+            "gate/run",
+            json!({"session_id": &sid, "task_id": "task_x", "level": "l0"}),
+        ),
+        (
+            "gate/status",
+            json!({"session_id": &sid, "verification_id": uuid_like()}),
+        ),
+        ("gate/list", json!({"session_id": &sid})),
+    ] {
+        let denied = other.request(method, params, &mut op).await;
+        assert_eq!(
+            denied["error"]["code"],
+            codes::SCOPE_DENIED,
+            "one tenant cannot drive another's gate: {denied}"
+        );
+    }
+}
+
+/// A syntactically valid id that nothing ever minted.
+fn uuid_like() -> String {
+    harness_core::ids::VerificationId::new().to_string()
+}
