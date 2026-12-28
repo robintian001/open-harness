@@ -129,6 +129,10 @@ newtype_uuid_id!(ChangeId, "chg");
 // `gate/result@1` plus the `verification_runs` row, so a trace panel can point at a run
 // that a later attempt of the same level has already superseded.
 newtype_uuid_id!(VerificationId, "ver");
+// §34 replay: one branch replay's identity. Minted when the replay starts and carried by
+// `session/branch_promoted@1` plus the `replays` row, so `replay/status` and `replay/promote`
+// can name a branch that was created by an earlier request (or an earlier process).
+newtype_uuid_id!(ReplayId, "rpl");
 
 newtype_str_id!(ModelId);
 newtype_str_id!(BranchId);
@@ -162,6 +166,26 @@ impl fmt::Display for IntentVersion {
 impl BranchId {
     pub fn main() -> Self {
         Self::new("main")
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.0 == "main"
+    }
+
+    /// §34: the naming scheme the design states (`branch_1`, `branch_2`, …). Allocated by
+    /// the replay engine rather than by callers, so two what-ifs cannot be filed under one
+    /// column value by accident.
+    pub fn replay(n: u64) -> Self {
+        Self::new(format!("branch_{n}"))
+    }
+
+    /// The number in `branch_N`, or `None` for the trunk and for any name this scheme did
+    /// not mint — which is how the engine picks the next free branch.
+    pub fn replay_number(branch: &BranchId) -> Option<u64> {
+        branch
+            .0
+            .strip_prefix("branch_")
+            .and_then(|n| n.parse().ok())
     }
 }
 

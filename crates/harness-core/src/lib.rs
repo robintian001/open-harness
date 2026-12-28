@@ -18,6 +18,7 @@ pub mod llm;
 pub mod loop_engine;
 pub mod observability;
 pub mod persist;
+pub mod replay;
 pub mod session;
 
 pub use attribution::{
@@ -32,7 +33,8 @@ pub use checkpoint::{
 };
 pub use config::{
     ApprovalPolicy, AttributionConfig, CompactionPolicy, ContextConfig, GateCommand, GateConfig,
-    HarnessConfig, LlmConfig, LlmProviderKind, SecurityConfig, SessionConfig, ToolConfig,
+    HarnessConfig, LlmConfig, LlmProviderKind, ReplayConfig, SecurityConfig, SessionConfig,
+    ToolConfig,
 };
 pub use context::{
     estimate_history_tokens, Budget, CharRatioEstimator, Compaction, CompactionPlan,
@@ -51,13 +53,18 @@ pub use gate::{
 pub use hooks::{Hook, HookContext, HookOutcome, HookPoint, HookRegistry};
 pub use ids::{
     ActorId, AgentId, ApprovalId, AuditId, BranchId, ChangeId, CheckpointId, CompactionId,
-    ContentRef, EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ScopeId,
-    SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId, VerificationId, WorkflowId,
+    ContentRef, EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ReplayId,
+    ScopeId, SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId, VerificationId, WorkflowId,
 };
 pub use observability::{NoUsageSink, UsageSink};
 pub use persist::{
     EventDraft, InMemoryPersistence, Projection, RecoveryReport, SessionMeta, SessionPersistence,
     SessionStatus,
+};
+pub use replay::{
+    promoted_branches, visible_to, BranchDiff, BranchStep, InMemoryReplayStore,
+    InMemorySnapshotStore, ReplayEngine, ReplayRecord, ReplayRequest, ReplayResult, ReplayRunner,
+    ReplaySnapshot, ReplayStatus, ReplayStore, SnapshotState, SnapshotStore, MAIN_BRANCH,
 };
 pub use session::manager::SessionManager;
 pub use session::{

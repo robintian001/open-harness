@@ -2731,3 +2731,659 @@ async fn gate_group_is_routed_and_refuses_foreign_tenants() {
 fn uuid_like() -> String {
     harness_core::ids::VerificationId::new().to_string()
 }
+
+// --- PR-F (§34): branch replay over the wire ---------------------------------
+
+/// One model turn that writes `path` and then answers, spelled out because
+/// `MockAdapter::fs_write_scenario` scripts exactly one turn and a replay needs a
+/// trajectory on both sides of the fork.
+fn write_turn(path: &str, content: &str) -> Vec<harness_llm::ChatChunk> {
+    use harness_core::ids::ToolCallId;
+    use harness_llm::ChatChunk;
+
+    let tc = ToolCallId::new();
+    let args = json!({ "path": path, "content": content });
+    vec![
+        ChatChunk::TextDelta("我来写入文件。".into()),
+        ChatChunk::ToolCallStart {
+            tool_call_id: tc,
+            name: "fs.write".into(),
+        },
+        ChatChunk::ToolCallArgsDelta {
+            tool_call_id: tc,
+            delta: args.to_string(),
+        },
+        ChatChunk::ToolCallEnd { tool_call_id: tc },
+        ChatChunk::Done,
+    ]
+}
+
+fn say_turn(text: &str) -> Vec<harness_llm::ChatChunk> {
+    vec![
+        harness_llm::ChatChunk::TextDelta(text.into()),
+        harness_llm::ChatChunk::Done,
+    ]
+}
+
+/// Decode a `session/export` reply into its event rows: §17.1's framed envelope, not bare
+/// JSONL, so it goes through the same reader a consumer of the archive uses (and the seal frame
+/// counts as a row, which is the point of asserting on it).
+fn exported_rows(reply: &Json) -> Vec<Json> {
+    let b64 = reply["result"]["base64"]
+        .as_str()
+        .expect("export carries base64");
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("export is valid base64");
+    let (events, dropped) = harness_persist::decode_repair(&raw).unwrap();
+    assert_eq!(dropped, 0, "the archive decoded intact");
+    events
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect()
+}
+
+/// §19's 分支重放对照 contract, over the wire: a what-if forked at a trunk event runs on its
+/// own branch, the two trajectories diff identically every time they are read, the branch is
+/// invisible to the trunk and refuses writes with 1010, and `replay/promote` — an append, not
+/// an `UPDATE` — is what changes both answers.
+///
+/// The continuation is deliberately the server's **default** runner: the branch is served by
+/// the same [`AgentLoop`](harness_core::loop_engine::AgentLoop) that ran the trunk's turns, so
+/// the divergence this test sees is the instruction's and nothing else (§34's 双轨迹对照 has no
+/// meaning otherwise). Five scripted turns: two for the trunk's first turn, one for its second
+/// (the trunk keeps talking after the fork, which is what a diff compares against), two for the
+/// branch's.
+#[tokio::test]
+async fn branch_replay_diff_contract() {
+    use harness_core::ids::ReplayId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let mut cfg = auto_allow_config();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.session.backend = harness_core::config::StorageBackend::Sqlite;
+    cfg.session.db_path = db.path().join("replay.db");
+    let sqlite = Arc::new(SqlitePersistence::open(&cfg.session.db_path).await.unwrap());
+    let audit = sqlite.audit_log();
+    let store: Arc<dyn harness_core::persist::SessionPersistence> = sqlite;
+    let state = ServerBuilder::new(cfg)
+        .store(store)
+        .adapter(Arc::new(MockAdapter::new(vec![
+            write_turn("alpha.txt", "alpha\n"),
+            say_turn("已写入 alpha.txt。"),
+            say_turn("主干的第二轮只回了一句话。"),
+            write_turn("replayed.txt", "beta\n"),
+            say_turn("换一条路：写的是 replayed.txt。"),
+        ])))
+        .token(Some("rpl".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "rpl").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+
+    // Fork point: the end of the trunk's first turn.
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "写 alpha"}),
+        &mut pending,
+    )
+    .await;
+    let first_end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    let fork_event = first_end["params"]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The turn's slot is released when the spawned future returns, a moment after its last
+    // event reaches the bus; without the pause a contract test would be measuring that window.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The trunk keeps going past the fork, so `replay/diff` has two trajectories to line up.
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "再说一遍"}),
+        &mut pending,
+    )
+    .await;
+    wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let reply = c
+        .request(
+            "replay/start",
+            json!({
+                "session_id": &sid,
+                "from_event_id": &fork_event,
+                "new_instruction": "改成写 replayed.txt",
+            }),
+            &mut pending,
+        )
+        .await;
+    let record = reply["result"]["record"].clone();
+    let branch = record["branch"].as_str().unwrap().to_string();
+    let rid = record["replay_id"].as_str().unwrap().to_string();
+    assert_eq!(branch, "branch_1", "§34 allocates branch_N: {reply}");
+    assert_eq!(record["status"], "completed", "{reply}");
+    assert_eq!(record["from_event_id"], json!(fork_event.as_str()));
+    assert_eq!(record["new_instruction"], "改成写 replayed.txt");
+    assert!(record["model"].is_null(), "no model override was asked for");
+    assert_eq!(
+        record["readonly"],
+        json!(true),
+        "`[replay].readonly_by_default` is on: {record}"
+    );
+    assert!(
+        record["from_seq"].as_u64().unwrap() > 0,
+        "the anchor resolves to a real seq: {record}"
+    );
+    let from_seq = record["from_seq"].as_u64().unwrap();
+    assert!(
+        record["events"].as_array().unwrap().len() >= 3,
+        "the continuation appended its own turn to the branch: {record}"
+    );
+    assert!(
+        record["snapshots"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(from_seq)),
+        "§15.3: the fork point is filed as the branch's first snapshot: {record}"
+    );
+    // The branch really ran: the file it wrote exists, the trunk's later turn never made one.
+    assert!(dir.path().join("replayed.txt").exists());
+
+    let diff = reply["result"]["diff"].clone();
+    assert_eq!(diff["branch"], json!(branch.as_str()));
+    assert_eq!(diff["promoted"], json!(false));
+    assert_eq!(diff["from_seq"], json!(from_seq));
+    let trunk_steps = diff["trunk"].as_array().unwrap();
+    let replay_steps = diff["replay"].as_array().unwrap();
+    assert!(!trunk_steps.is_empty(), "the trunk spoke after the fork");
+    assert!(!replay_steps.is_empty(), "the branch spoke its own way");
+    assert!(
+        !diff["diverged_at"].as_array().unwrap().is_empty(),
+        "两条轨迹必须不同: {diff}"
+    );
+    let kinds_of = |steps: &[Json]| {
+        steps
+            .iter()
+            .map(|s| s["kind"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let replay_kinds = kinds_of(replay_steps);
+    assert!(
+        replay_kinds.contains(&"user/message@1".to_string()),
+        "the instruction is the branch's first step: {replay_kinds:?}"
+    );
+    assert!(
+        replay_kinds.contains(&"file/change@1".to_string()),
+        "the branch's write is attributed to the branch (§32's column): {replay_kinds:?}"
+    );
+    assert!(
+        !kinds_of(trunk_steps).contains(&"file/change@1".to_string()),
+        "the trunk's second turn answered in text only: {diff}"
+    );
+
+    // §19's determinism clause, on the wire: the same two trajectories diff to the same answer,
+    // whether the caller names the replay or the branch.
+    let again = c
+        .request(
+            "replay/diff",
+            json!({"session_id": &sid, "replay_id": &rid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(again["result"]["diff"], diff, "replay/diff is stable");
+    let by_name = c
+        .request(
+            "replay/diff",
+            json!({"session_id": &sid, "branch": &branch}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(by_name["result"]["diff"], diff, "{by_name}");
+    let bogus = c
+        .request(
+            "replay/diff",
+            json!({"session_id": &sid, "branch": "branch_9"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        bogus["error"]["code"].as_i64(),
+        Some(jsonrpc_codes::INVALID_PARAMS),
+        "a branch nobody started is the caller's mistake, not 1010: {bogus}"
+    );
+
+    // Before promotion the branch is private: nothing on it is in the trunk's derived history.
+    let before = c
+        .request("session/export", json!({"session_id": &sid}), &mut pending)
+        .await;
+    let before_rows = exported_rows(&before);
+    assert!(
+        before_rows.iter().all(|r| r["branch"] == "main"),
+        "§34: an un-promoted branch does not reach the trunk's log: {:?}",
+        before_rows
+            .iter()
+            .map(|r| r["branch"].clone())
+            .collect::<Vec<_>>()
+    );
+
+    // 1010, on the request rather than inside a spawned turn: §24.2 lists it beside 1009 as an
+    // adjudication, and the wording is core's (`Session::ensure_writable`), not the handler's.
+    let refused = c
+        .request(
+            "session/send",
+            json!({"session_id": &sid, "text": "继续改", "branch": &branch}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["code"],
+        codes::REPLAY_READONLY,
+        "a read-only branch refuses a write: {refused}"
+    );
+    let reason = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        reason.contains("read-only until it is promoted") && reason.contains("(§34)"),
+        "{reason}"
+    );
+    let st = c
+        .request(
+            "replay/status",
+            json!({"session_id": &sid, "replay_id": &rid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(st["result"]["writable"], json!(false), "{st}");
+    assert_eq!(st["result"]["trunk_sees_branch"], json!(false), "{st}");
+    assert_eq!(
+        st["result"]["readonly_reason"].as_str().unwrap(),
+        reason,
+        "status quotes the sentence a refused send gives, so a greyed input explains itself"
+    );
+
+    // Promote: an append on the trunk (§34 「新提交」), which is the only thing that changes
+    // either answer. The branch's own rows keep their `branch` value.
+    let promoted = c
+        .request(
+            "replay/promote",
+            json!({"session_id": &sid, "replay_id": &rid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(promoted["result"]["status"], "promoted", "{promoted}");
+    assert_eq!(promoted["result"]["writable"], json!(true));
+    assert_eq!(promoted["result"]["branch"], json!(branch.as_str()));
+    let joined = wait_event(&mut c, &mut pending, of_kind("session/branch_promoted@1")).await;
+    assert_eq!(joined["params"]["data"]["branch"], json!(branch.as_str()));
+    assert_eq!(joined["params"]["data"]["replay_id"], json!(rid.as_str()));
+    assert_eq!(
+        joined["params"]["data"]["from_event_id"],
+        json!(fork_event.as_str())
+    );
+    assert_eq!(joined["params"]["data"]["fork_seq"], json!(from_seq));
+    assert!(
+        joined["params"]["data"]["through_seq"].as_u64().unwrap() >= from_seq,
+        "{joined}"
+    );
+    assert!(
+        joined["params"]["data"]["superseded"].is_null(),
+        "one branch joined alone, so nothing is archived: {joined}"
+    );
+
+    // After promotion both answers flip, and they flip because of that one event.
+    let st2 = c
+        .request(
+            "replay/status",
+            json!({"session_id": &sid, "replay_id": &rid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(st2["result"]["trunk_sees_branch"], json!(true), "{st2}");
+    assert_eq!(st2["result"]["writable"], json!(true), "{st2}");
+    assert_eq!(st2["result"]["readonly_reason"], Json::Null, "{st2}");
+    let after = c
+        .request("session/export", json!({"session_id": &sid}), &mut pending)
+        .await;
+    let after_rows = exported_rows(&after);
+    assert!(
+        after_rows
+            .iter()
+            .any(|r| r["branch"] == json!(branch.as_str())),
+        "the promoted branch's events are trunk history now"
+    );
+    assert!(after_rows
+        .iter()
+        .any(|r| { r["kind"] == "session/branch_promoted@1" && r["branch"] == "main" }));
+    assert!(
+        after_rows.len() > before_rows.len(),
+        "and the count went up by the joined window"
+    );
+    let accepted = c
+        .request(
+            "session/send",
+            json!({"session_id": &sid, "text": "接着改", "branch": &branch}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        accepted["result"]["streaming"],
+        json!(true),
+        "a promoted branch takes writes (§34): {accepted}"
+    );
+    assert_eq!(accepted["result"]["branch"], json!(branch.as_str()));
+    // The trunk itself is still addressable by name, and still the default.
+    let trunk_send = c
+        .request(
+            "session/send",
+            json!({"session_id": &sid, "text": "主干继续", "branch": "main"}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        trunk_send["result"]["branch"],
+        json!("main"),
+        "{trunk_send}"
+    );
+    let promote_again = c
+        .request(
+            "replay/promote",
+            json!({"session_id": &sid, "replay_id": &rid}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        promote_again["error"]["code"].as_i64(),
+        Some(jsonrpc_codes::INVALID_PARAMS),
+        "a promotion is not a button to press twice: {promote_again}"
+    );
+    assert!(
+        !rid.parse::<ReplayId>().unwrap().to_string().is_empty(),
+        "the wire id parses back to §34's typed id"
+    );
+
+    // §18: a what-if that ran and a branch that joined are both actions, and the chain still
+    // verifies with them in it.
+    let local = ScopeId::default_local();
+    let starts = audit
+        .list(Some(&local), Some("replay/start"), 50)
+        .await
+        .unwrap();
+    let promotes = audit
+        .list(Some(&local), Some("replay/promote"), 50)
+        .await
+        .unwrap();
+    assert_eq!(starts.len(), 1, "one replay started: {starts:?}");
+    assert_eq!(promotes.len(), 1, "one branch promoted: {promotes:?}");
+    assert!(starts.iter().all(|r| r.target == sid));
+    let start_payload: Json = serde_json::from_str(&starts[0].payload_json).unwrap();
+    assert_eq!(
+        start_payload["replay_id"],
+        json!(rid.as_str()),
+        "{start_payload}"
+    );
+    assert_eq!(
+        start_payload["branch"],
+        json!(branch.as_str()),
+        "the chain row names the branch whose events appeared: {start_payload}"
+    );
+    let promote_payload: Json = serde_json::from_str(&promotes[0].payload_json).unwrap();
+    assert_eq!(promote_payload["status"], "promoted", "{promote_payload}");
+    let chain = audit.verify_chain(&local).await.unwrap();
+    assert!(chain.ok, "replay rows broke the chain: {:?}", chain.reason);
+}
+
+/// §15.3 / §15.2 step 2, over the wire: the snapshot a replay leaves behind folds to exactly
+/// what the log folds to at the same seq — same messages, same token count, same context hash —
+/// and it is readable from a *second* connection to the database, which is the only reason the
+/// `replay_snapshots` and `replays` tables exist (§34's branch survives a restart).
+#[tokio::test]
+async fn snapshot_consistency_contract() {
+    use harness_core::persist::SessionPersistence;
+    let dir = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("snapshots.db");
+    let mut cfg = auto_allow_config();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.session.backend = harness_core::config::StorageBackend::Sqlite;
+    cfg.session.db_path = path.clone();
+    let sqlite = Arc::new(SqlitePersistence::open(&path).await.unwrap());
+    let store: Arc<dyn harness_core::persist::SessionPersistence> = sqlite;
+    let state = ServerBuilder::new(cfg)
+        .store(store)
+        .adapter(Arc::new(MockAdapter::new(vec![
+            write_turn("alpha.txt", "alpha\nbeta\n"),
+            say_turn("已写入 alpha.txt。"),
+            write_turn("branch-only.txt", "gamma\n"),
+            say_turn("分支写的是 branch-only.txt。"),
+        ])))
+        .token(Some("snap".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "snap").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "写两行"}),
+        &mut pending,
+    )
+    .await;
+    let end = wait_event(&mut c, &mut pending, of_kind("turn/end@1")).await;
+    let anchor = end["params"]["event_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let reply = c
+        .request(
+            "replay/start",
+            json!({
+                "session_id": &sid,
+                "from_event_id": &anchor,
+                "new_instruction": "改成写 branch-only.txt",
+            }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(reply["result"]["record"]["status"], "completed", "{reply}");
+    let record = reply["result"]["record"].clone();
+    let branch = record["branch"].as_str().unwrap().to_string();
+    let from_seq = record["from_seq"].as_u64().unwrap();
+    let seqs = record["snapshots"].as_array().unwrap();
+    assert!(!seqs.is_empty(), "§15.3 wrote snapshots: {record}");
+    let newest = seqs.last().unwrap();
+
+    // A fresh pool over the same file: nothing in the server's process is consulted, so what
+    // comes back is what was stored.
+    let peer = Arc::new(SqlitePersistence::open(&path).await.unwrap());
+    let snapshots = peer
+        .snapshot_store()
+        .expect("sqlite keeps replay_snapshots");
+    let session_id: ParsedSessionId = sid.parse().unwrap();
+    let branch_id = harness_core::ids::BranchId::new(branch.clone());
+    let at_fork = snapshots
+        .load_at(session_id, &branch_id, from_seq)
+        .await
+        .unwrap()
+        .expect("the fork point is snapshotted under the branch name");
+    assert!(
+        at_fork.is_consistent(),
+        "§15.3: the row verifies its own checksum and context hash"
+    );
+    let peer_manager = harness_core::session::manager::SessionManager::new(
+        peer.clone() as Arc<dyn harness_core::persist::SessionPersistence>
+    );
+    let trunk = peer_manager
+        .open_in(session_id, &ScopeId::default_local())
+        .await
+        .unwrap();
+    let cold = trunk.snapshot_state_at(from_seq).await.unwrap();
+    assert_eq!(at_fork.seq, from_seq);
+    assert_eq!(
+        at_fork.state.messages, cold.messages,
+        "§15.2 step 2: the cache may not disagree with the log"
+    );
+    assert_eq!(at_fork.state.token_count, cold.token_count);
+    assert_eq!(at_fork.state.context_hash, cold.context_hash);
+    assert!(at_fork.state.verifies());
+
+    // The newest snapshot of the finished branch is the branch's own last seq, it verifies, and
+    // a cold fold of the same branch through the same `Session::for_branch` rule gives the
+    // byte-identical state — §15.2 step 2 on the branch's side of the fork, not just the trunk's.
+    let newest_seq = newest.as_u64().unwrap();
+    let at_newest = snapshots
+        .load_at(session_id, &branch_id, newest_seq)
+        .await
+        .unwrap()
+        .expect("the branch's newest snapshot is addressable");
+    assert!(at_newest.is_consistent(), "{:?}", at_newest);
+    let branch_cold = trunk
+        .for_branch(branch_id.clone(), from_seq, false)
+        .snapshot_state_at(newest_seq)
+        .await
+        .unwrap();
+    assert_eq!(at_newest.state, branch_cold);
+    assert!(
+        at_newest.state.messages.len() > cold.messages.len(),
+        "the branch appended steps between the fork and its newest snapshot"
+    );
+
+    // §34's registry outlives the process that minted it: `replay/status` would be answering
+    // from this table after a restart.
+    let records = peer
+        .replay_store()
+        .expect("sqlite keeps the replays registry");
+    let durable = records
+        .get(
+            session_id,
+            record["replay_id"].as_str().unwrap().parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("the record survives the connection that made it");
+    assert_eq!(durable.branch.to_string(), branch);
+    assert_eq!(
+        serde_json::to_value(durable.from_event_id).unwrap(),
+        json!(anchor.as_str()),
+        "the registry row points at the same trunk event the request named (§17.1's id)"
+    );
+    assert_eq!(
+        durable.status.as_str(),
+        "completed",
+        "a restart does not resume a finished what-if"
+    );
+    let listed = c
+        .request(
+            "replay/status",
+            json!({"session_id": &sid, "replay_id": record["replay_id"].as_str().unwrap()}),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        listed["result"]["branch"],
+        json!(branch.as_str()),
+        "{listed}"
+    );
+    assert_eq!(listed["result"]["writable"], json!(false), "{listed}");
+}
+
+/// §24.1: the replay group is routed — the table has grown from the 20 methods PR-E left to
+/// **24** — and it is tenant-gated like everything else, because `replay/start` spends a
+/// tenant's tokens and `replay/promote` rewrites what every later reader of their session sees.
+#[tokio::test]
+async fn replay_group_is_routed_and_refuses_foreign_tenants() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("rrt".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "rrt").await;
+    let mut pending = Vec::new();
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for method in [
+        "replay/start",
+        "replay/status",
+        "replay/diff",
+        "replay/promote",
+    ] {
+        let reply = c.request(method, json!({}), &mut pending).await;
+        assert_ne!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::METHOD_NOT_FOUND),
+            "{method} is registered (§24.1)"
+        );
+        assert_eq!(
+            reply["error"]["code"].as_i64(),
+            Some(jsonrpc_codes::INVALID_PARAMS),
+            "{method}: {reply}"
+        );
+    }
+    // §24.1's four are the whole group: listing is not a fifth verb hiding behind a
+    // `-32601`, it is reached through `replay/status` by id.
+    let list = c.request("replay/list", json!({}), &mut pending).await;
+    assert_eq!(
+        list["error"]["code"].as_i64(),
+        Some(jsonrpc_codes::METHOD_NOT_FOUND),
+        "{list}"
+    );
+
+    let mut other = Client::connect(addr).await;
+    let mut op = Vec::new();
+    let handshake = other
+        .request(
+            "auth",
+            json!({"token": "rrt", "scope": "org/other"}),
+            &mut op,
+        )
+        .await;
+    assert_eq!(handshake["result"]["auth"], "ok", "{handshake}");
+    for (method, params) in [
+        (
+            "replay/start",
+            json!({"session_id": &sid, "from_event_id": uuid_like(), "new_instruction": "x"}),
+        ),
+        (
+            "replay/status",
+            json!({"session_id": &sid, "replay_id": uuid_like()}),
+        ),
+        (
+            "replay/diff",
+            json!({"session_id": &sid, "branch": "branch_1"}),
+        ),
+        (
+            "replay/promote",
+            json!({"session_id": &sid, "replay_id": uuid_like()}),
+        ),
+    ] {
+        let denied = other.request(method, params, &mut op).await;
+        assert_eq!(
+            denied["error"]["code"],
+            codes::SCOPE_DENIED,
+            "one tenant cannot drive another's branches: {denied}"
+        );
+    }
+}

@@ -144,6 +144,19 @@ pub enum CoreError {
     /// cannot run one), and not an RPC code of its own.
     #[error("gate error: {0}")]
     Gate(String),
+    /// A replay could not be expressed: an empty instruction, an unknown `replay_id`, a
+    /// branch that is not finished, a branch over its event budget (§34). Not an RPC code
+    /// of its own — the server reports those as invalid-params, because the request asked
+    /// for something this session cannot do.
+    #[error("replay error: {0}")]
+    Replay(String),
+    /// A write was attempted through a branch handle that has not been promoted (§34
+    /// 「分支默认只读，提升后才可写」). Maps to `REPLAY_READONLY` (1010, §24.2), and is
+    /// spelled by exactly one function — [`Session::ensure_writable`](crate::Session::ensure_writable)
+    /// — so a refused `session/send`, `tools/call` and turn claim all quote the same
+    /// sentence. Like 1009 it is an adjudication, not a failure of the harness.
+    #[error("replay branch is read-only: {0}")]
+    ReplayReadonly(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

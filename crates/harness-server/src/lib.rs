@@ -55,6 +55,10 @@ pub struct ServerBuilder {
     /// `ShellGateRunner` on the pipeline's own sandbox; a test injects a stub so the
     /// contract asserts on the adjudication rather than on this machine's toolchain.
     gate_runner: Option<Arc<dyn harness_core::gate::GateRunner>>,
+    /// §34: override what continues a replay branch. Left unset, the build wraps the server's
+    /// own [`AgentLoop`] (`handlers::replay::LoopReplayRunner`) so both sides of a fork come
+    /// from one runtime; a test injects a scripted runner to fix the branch's steps.
+    replay_runner: Option<Arc<dyn harness_core::replay::ReplayRunner>>,
     token: Option<String>,
 }
 
@@ -66,6 +70,7 @@ impl ServerBuilder {
             store: None,
             checkpoint_store: None,
             gate_runner: None,
+            replay_runner: None,
             token: None,
         }
     }
@@ -95,6 +100,12 @@ impl ServerBuilder {
     /// §33: bind the gate runner (see [`ServerBuilder::gate_runner`]).
     pub fn gate_runner(mut self, runner: Arc<dyn harness_core::gate::GateRunner>) -> Self {
         self.gate_runner = Some(runner);
+        self
+    }
+
+    /// §34: bind the replay runner (see [`ServerBuilder::replay_runner`]).
+    pub fn replay_runner(mut self, runner: Arc<dyn harness_core::replay::ReplayRunner>) -> Self {
+        self.replay_runner = Some(runner);
         self
     }
 
@@ -217,11 +228,20 @@ impl ServerBuilder {
                 .with_usage_sink(std::sync::Arc::new(obs.metrics.clone())),
         );
 
+        // §34: by default a branch continues through the very loop that serves trunk turns,
+        // so a diff shows the instruction's effect and nothing else. A host that needs a
+        // reproducible branch (a test, an offline replay) substitutes its own runner.
+        let replays: Arc<dyn harness_core::replay::ReplayRunner> = match self.replay_runner {
+            Some(r) => r,
+            None => Arc::new(handlers::replay::LoopReplayRunner::new(engine.clone())),
+        };
+
         Ok(warm_pending_checkpoints(Arc::new(ServerState {
             config: cfg,
             manager,
             bus,
             engine,
+            replays,
             registry,
             invoker,
             gates,

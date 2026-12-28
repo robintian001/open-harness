@@ -38,6 +38,13 @@ pub mod kinds {
     /// action that runs a program the model chose to ask for, so it belongs beside
     /// `tools/call` in the chain regardless of whether the verdict was green.
     pub const GATE_RUN: &str = "gate/run";
+    /// §34: a what-if was run, so the session gained a branch's events. Like `gate/run`
+    /// it is an action whatever its outcome — a failed replay still appended steps and
+    /// still cost tokens.
+    pub const REPLAY_START: &str = "replay/start";
+    /// §34: a branch joined the trunk's history. This is the one replay call that changes
+    /// what every later reader sees, so it is in the chain even though it moves no rows.
+    pub const REPLAY_PROMOTE: &str = "replay/promote";
     /// A request refused because its token's scope does not own the target
     /// (§16). Recorded even though nothing else about the call happened — an
     /// attempted cross-tenant read is the reason the channel exists.

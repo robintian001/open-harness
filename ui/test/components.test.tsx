@@ -7,9 +7,10 @@ import {
   EventStreamPanel,
   GatePanel,
   LoginPanel,
+  ReplayPanel,
   ToolsPanel,
 } from "../src/components";
-import type { SessionEvent } from "@open-harness/sdk";
+import type { BranchDiff, ReplayRecord, SessionEvent } from "@open-harness/sdk";
 
 describe("LoginPanel", () => {
   it("sends the typed subject and url when fetching a token", () => {
@@ -518,5 +519,156 @@ describe("GatePanel: the §33 task strip (M6 PR-E)", () => {
     expect(screen.getByText("gate/result@1")).toBeInTheDocument();
     expect(screen.getByText("l1 failed").className).toContain("gate-badge");
     expect(screen.getByTestId("event-11")).toHaveTextContent(`verification ${TASK.slice(0, 8)} in 4210ms, 1 failure`);
+  });
+});
+
+describe("ReplayPanel: the §34 branch comparison (M6 PR-F)", () => {
+  const RPL = "b7e1c3d4-0000-4000-8000-0000000000b7";
+
+  function record(over: Partial<ReplayRecord> = {}): ReplayRecord {
+    return {
+      replay_id: RPL,
+      session_id: "s1",
+      scope: "local/default",
+      branch: "branch_1",
+      from_event_id: "evt-7",
+      from_seq: 7,
+      new_instruction: "换个写法",
+      status: "completed",
+      events: ["evt-8", "evt-9"],
+      snapshots: [7, 9],
+      created_at: 1,
+      readonly: true,
+      ...over,
+    };
+  }
+
+  const diff = {
+    branch: "branch_1",
+    from_seq: 7,
+    trunk: [
+      { seq: 8, kind: "assistant/message@1", summary: "sha:aaaaaaaabbbb", tokens: 12 },
+      { seq: 9, kind: "turn/end@1", summary: "sha:ccccccccdddd", tokens: 3 },
+    ],
+    replay: [{ seq: 8, kind: "tool/call@1", summary: "sha:eeeeeeeeffff", tokens: 30 }],
+    diverged_at: [0],
+    trunk_tokens: 15,
+    replay_tokens: 30,
+    promoted: false,
+  };
+
+  const props = (
+    over: Partial<Parameters<typeof ReplayPanel>[0]> = {},
+  ): Parameters<typeof ReplayPanel>[0] => ({
+    record: record(),
+    diff: diff as BranchDiff,
+    promotions: [],
+    readonly: true,
+    readonlyReason: null,
+    onReplay: vi.fn(),
+    onDiff: vi.fn(),
+    onPromote: vi.fn(),
+    onContinue: vi.fn(),
+    onClear: vi.fn(),
+    ...over,
+  });
+
+  it("shows both trajectories, the divergence and the token delta", () => {
+    render(<ReplayPanel {...props()} />);
+    expect(screen.getByTestId("replay-target")).toHaveTextContent("branch_1 from seq 7");
+    expect(screen.getByTestId("replay-target")).toHaveTextContent("2 snapshots");
+    expect(screen.getByTestId("replay-summary")).toHaveTextContent("1 step differs, first at #1");
+    // The step that parts is the one the reader is asked to look at.
+    expect(screen.getByTestId("replay-row-0").dataset.diverged).toBe("true");
+    expect(screen.getByTestId("replay-row-1").dataset.diverged).toBeUndefined();
+    // The replay column ran out of steps first, and that is a shorter branch, not a hole.
+    expect(screen.getByTestId("replay-row-1")).toHaveTextContent("—");
+    expect(screen.getByTestId("replay-cost")).toHaveTextContent("15 → 30 tokens (+15)");
+  });
+
+  it("says nothing differs instead of inventing a divergence", () => {
+    render(
+      <ReplayPanel
+        {...props({
+          diff: { ...diff, diverged_at: [], trunk: diff.replay, replay_tokens: 30, trunk_tokens: 30 },
+        })}
+      />,
+    );
+    expect(screen.getByTestId("replay-summary")).toHaveTextContent("no step differs yet");
+    expect(screen.getByTestId("replay-cost")).toHaveTextContent("30 → 30 tokens (+0)");
+  });
+
+  it("quotes the 1010 sentence the server sent rather than writing its own", () => {
+    render(<ReplayPanel {...props({ readonlyReason: "replay branch is read-only: branch_1" })} />);
+    expect(screen.getByTestId("replay-readonly")).toHaveTextContent(
+      "replay branch is read-only: branch_1",
+    );
+  });
+
+  it("only offers promotion for a completed branch, and continues on the named branch", () => {
+    const onPromote = vi.fn();
+    const onContinue = vi.fn();
+    render(
+      <ReplayPanel {...props({ record: record({ status: "running" }), onPromote, onContinue })} />,
+    );
+    expect(screen.getByRole("button", { name: /promote/i })).toBeDisabled();
+    // A running branch has nothing to promote yet (§34), so the button says so by being inert.
+    fireEvent.click(screen.getByRole("button", { name: /re-diff/i }));
+    expect(onPromote).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText(/continue on branch_1/i), { target: { value: "再试" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    expect(onContinue).toHaveBeenCalledWith("再试");
+  });
+
+  it("takes a fork point and an instruction, and asks for exactly that pair", () => {
+    const onReplay = vi.fn();
+    render(<ReplayPanel {...props({ record: null, diff: null, seed: "evt-7", onReplay })} />);
+    // A chosen trace row is enough to open the panel: this is where a what-if starts.
+    expect(screen.getByLabelText(/fork from event/i)).toHaveValue("evt-7");
+    expect(screen.getByRole("button", { name: /replay/i })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/^instead$/i), { target: { value: "换个写法" } });
+    fireEvent.click(screen.getByRole("button", { name: /replay/i }));
+    expect(onReplay).toHaveBeenCalledWith("evt-7", "换个写法");
+  });
+
+  it("lists the branches this client watched get promoted", () => {
+    render(
+      <ReplayPanel
+        {...props({
+          promotions: [
+            { replayId: RPL, branch: "branch_1", forkSeq: 7, throughSeq: 9, branchEvents: 2, seq: 21 },
+          ],
+        })}
+      />,
+    );
+    // The row is the whole point: which branch, how many of its events the trunk now derives.
+    expect(screen.getByTestId("replay-promotion-21")).toHaveTextContent("branch_1");
+    expect(screen.getByTestId("replay-promotion-21")).toHaveTextContent("promoted 2 events · seq 7–9");
+  });
+
+  it("stays out of the layout until a branch exists or one is asked for", () => {
+    const { container } = render(<ReplayPanel {...props({ record: null, diff: null })} />);
+    expect(container.querySelector('[aria-label="replay"]')).toBeNull();
+  });
+
+  it("offers the fork entry on a trace row that has an event id", () => {
+    const onReplayFrom = vi.fn();
+    render(
+      <EventStreamPanel
+        events={[
+          { seq: 7, ts: 0, session_id: "s1", scope: "local/default", branch: "main", kind: "user/message@1", event_id: "evt-7" },
+          { seq: 8, ts: 0, session_id: "s1", scope: "local/default", branch: "main", kind: "turn/end@1" },
+        ] as unknown as SessionEvent[]}
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend
+        onReplayFrom={onReplayFrom}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("replay-from-7"));
+    expect(onReplayFrom).toHaveBeenCalledWith("evt-7");
+    // A row with no id on the wire cannot be a fork point, so it gets no button.
+    expect(screen.queryByTestId("replay-from-8")).toBeNull();
   });
 });

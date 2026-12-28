@@ -3,10 +3,13 @@
  * {@link AppState}, so they render under tests with no socket. Naming stays
  * product-neutral (execution / trace / approval) rather than product-branded.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
+  BranchDiff,
+  BranchStep,
   GateLevel,
   ReleaseNext,
+  ReplayRecord,
   SessionEvent,
   SessionMeta,
   ToolDescriptor,
@@ -18,6 +21,7 @@ import {
   checkpointFromEvent,
   gateResultFromEvent,
   type AttributionAnswer,
+  type BranchPromotedRecord,
   type CheckpointHitRecord,
   type ConnectionStatus,
   type FileChangeRecord,
@@ -101,6 +105,8 @@ export function EventStreamPanel(props: {
   focusSeq?: number | null;
   /** Ask the server who owns the first line this change wrote (§32). */
   onAsk?: (file: string, line: number) => void;
+  /** §34: fork a what-if from this event. */
+  onReplayFrom?: (eventId: string) => void;
 }) {
   return (
     <section className="panel events" aria-label="event-stream">
@@ -135,6 +141,15 @@ export function EventStreamPanel(props: {
                   onClick={() => props.onAsk!(change.file, change.newRange.start)}
                 >
                   who changed {change.file}:{change.newRange.start}
+                </button>
+              )}
+              {props.onReplayFrom && typeof e.event_id === "string" && (
+                <button
+                  className="link"
+                  data-testid={`replay-from-${e.seq}`}
+                  onClick={() => props.onReplayFrom!(e.event_id as string)}
+                >
+                  replay from here
                 </button>
               )}
             </li>
@@ -225,7 +240,7 @@ function describeEvent(e: SessionEvent): string {
 
 function shortId(id: string | undefined): string {
   if (!id) return "—";
-  const bare = id.replace(/^(ckpt|ses|chg|tsk|ver)_/, "");
+  const bare = id.replace(/^(ckpt|ses|chg|tsk|ver|rpl)_/, "");
   return bare.length > 8 ? bare.slice(0, 8) : bare;
 }
 
@@ -509,6 +524,208 @@ export function GatePanel(props: {
           Check
         </button>
       </div>
+    </section>
+  );
+}
+
+/** One row of the §34 comparison; `null` is a trajectory that ended earlier, not a gap. */
+function StepRow(props: { position: number; diverged: boolean; trunk?: BranchStep; replay?: BranchStep }) {
+  const cell = (step: BranchStep | undefined) =>
+    step ? (
+      <>
+        <code>{step.kind}</code>{" "}
+        <span className="muted">
+          seq {step.seq} · {shortId(step.summary)}
+          {step.tokens ? ` · ${step.tokens}tok` : ""}
+        </span>
+      </>
+    ) : (
+      <span className="muted">—</span>
+    );
+  return (
+    <li
+      className={props.diverged ? "replay-diverged" : undefined}
+      data-testid={`replay-row-${props.position}`}
+      data-diverged={props.diverged ? "true" : undefined}
+    >
+      <span className="replay-pos">{props.position + 1}</span>
+      <span className="replay-cell">{cell(props.trunk)}</span>
+      <span className="replay-cell">{cell(props.replay)}</span>
+    </li>
+  );
+}
+
+/**
+ * The §34 branch comparison: the trunk's steps and the replay's, side by side from the fork,
+ * with the positions that part highlighted and the token delta that makes "was the detour
+ * worth it" a readable number rather than a guess.
+ *
+ * Nothing is re-derived here. `diverged_at` and both trajectories come from `replay/diff`, so
+ * the view and the server cannot disagree about which step changed — the same rule the gate
+ * strip follows when it quotes `blocked.reason` instead of writing its own sentence (§19).
+ */
+export function ReplayPanel(props: {
+  record: ReplayRecord | null;
+  diff: BranchDiff | null;
+  /** Branches this client watched get promoted, newest first (§34). */
+  promotions: BranchPromotedRecord[];
+  /** Whether writes to the open branch are refused, per the server's own reading. */
+  readonly: boolean;
+  /** The 1010 sentence, quoted rather than rewritten. */
+  readonlyReason?: string | null;
+  /** A trace row the user picked as the fork point. */
+  seed?: string | null;
+  onReplay: (fromEventId: string, instruction: string) => void;
+  onDiff: () => void;
+  onPromote: () => void;
+  onContinue: (text: string) => void;
+  onClear: () => void;
+}) {
+  const { record, diff } = props;
+  const [from, setFrom] = useState(props.seed ?? "");
+  const [instruction, setInstruction] = useState("");
+  const [followUp, setFollowUp] = useState("");
+  useEffect(() => {
+    if (props.seed) setFrom(props.seed);
+  }, [props.seed]);
+  // Like the other slices, the panel earns its layout space: a chosen fork point or a branch
+  // that already exists is what makes a comparison worth showing.
+  if (!record && !props.seed) return null;
+  const rows = Math.max(diff?.trunk.length ?? 0, diff?.replay.length ?? 0);
+  const diverged = new Set(diff?.diverged_at ?? []);
+  const delta = (diff?.replay_tokens ?? 0) - (diff?.trunk_tokens ?? 0);
+  const promotable = record?.status === "completed";
+  const forkable = from.trim().length > 0 && instruction.trim().length > 0;
+  return (
+    <section className="panel replay" aria-label="replay">
+      <h2>What-if branch</h2>
+      {record && (
+        <p className="muted" data-testid="replay-target">
+          {record.branch} from seq {record.from_seq} · {record.status}
+          {record.readonly ? " · read-only" : " · writable"} · {record.snapshots.length} snapshot
+          {record.snapshots.length === 1 ? "" : "s"}
+        </p>
+      )}
+      {record && record.error && (
+        <p className="replay-error" data-testid="replay-error">
+          <code>{record.error}</code>
+        </p>
+      )}
+      {diff && (
+        <>
+          <p className="muted" data-testid="replay-summary">
+            {diverged.size === 0
+              ? "no step differs yet"
+              : `${diverged.size} step${diverged.size === 1 ? "" : "s"} ${diverged.size === 1 ? "differs" : "differ"}, first at #${Math.min(...diverged) + 1}`}
+            {` · fork after seq ${diff.from_seq}`}
+          </p>
+          <ol className="replay-cols" data-testid="replay-cols">
+            <li className="replay-head">
+              <span className="replay-pos">#</span>
+              <span className="replay-cell">trunk</span>
+              <span className="replay-cell">{diff.branch}</span>
+            </li>
+            {Array.from({ length: rows }, (_, i) => (
+              <StepRow
+                key={i}
+                position={i}
+                diverged={diverged.has(i)}
+                trunk={diff.trunk[i]}
+                replay={diff.replay[i]}
+              />
+            ))}
+          </ol>
+          <p
+            className={delta > 0 ? "replay-cost replay-cost-up" : "replay-cost"}
+            data-testid="replay-cost"
+          >
+            {diff.trunk_tokens} → {diff.replay_tokens} tokens ({delta >= 0 ? `+${delta}` : delta})
+          </p>
+        </>
+      )}
+      {props.readonly && (
+        <p className="replay-readonly" data-testid="replay-readonly">
+          <code>{props.readonlyReason ?? "replay branch is read-only until it is promoted (1010)"}</code>
+        </p>
+      )}
+      {props.promotions.length > 0 && (
+        <ul className="replay-promotions">
+          {props.promotions.slice(0, 5).map((p) => (
+            <li key={`${p.seq}-${p.replayId}`} data-testid={`replay-promotion-${p.seq}`}>
+              <code>{p.branch}</code>{" "}
+              <span className="muted">
+                promoted {p.branchEvents} event{p.branchEvents === 1 ? "" : "s"} · seq {p.forkSeq}–
+                {p.throughSeq}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="row">
+        <label htmlFor="replay-from">Fork from event</label>
+        <input
+          id="replay-from"
+          value={from}
+          onChange={(e) => setFrom(e.target.value)}
+          placeholder="event id from the trace"
+        />
+      </div>
+      <div className="row">
+        <label htmlFor="replay-instruction">Instead</label>
+        <input
+          id="replay-instruction"
+          value={instruction}
+          onChange={(e) => setInstruction(e.target.value)}
+          placeholder="a different instruction"
+        />
+        <button
+          disabled={!forkable}
+          onClick={() => {
+            const text = instruction.trim();
+            const anchor = from.trim();
+            if (!anchor || !text) return;
+            props.onReplay(anchor, text);
+            setInstruction("");
+          }}
+        >
+          Replay
+        </button>
+      </div>
+      {record && (
+        <div className="row">
+          <button disabled={!promotable} onClick={props.onPromote}>
+            Promote
+          </button>
+          <button className="ghost" onClick={props.onDiff}>
+            Re-diff
+          </button>
+          <button className="ghost" onClick={props.onClear}>
+            Dismiss
+          </button>
+        </div>
+      )}
+      {record && (
+        <div className="row">
+          <label htmlFor="replay-continue">Continue on {record.branch}</label>
+          <input
+            id="replay-continue"
+            value={followUp}
+            onChange={(e) => setFollowUp(e.target.value)}
+            placeholder="only a promoted branch takes a turn"
+          />
+          <button
+            disabled={followUp.trim().length === 0}
+            onClick={() => {
+              const text = followUp.trim();
+              if (!text) return;
+              props.onContinue(text);
+              setFollowUp("");
+            }}
+          >
+            Send
+          </button>
+        </div>
+      )}
     </section>
   );
 }

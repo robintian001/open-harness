@@ -607,6 +607,60 @@ pub struct HarnessConfig {
     /// of inventing a green light, and L3 (human acceptance) is not auto-planned at all.
     #[serde(default)]
     pub gate: GateConfig,
+    /// §34 / §29: the replay engine's snapshot and branch budgets. Absent in a pre-§34
+    /// TOML, which is the documented default: snapshots on (20 kept per branch, one every
+    /// 200 events) and a fresh branch read-only until promoted.
+    #[serde(default)]
+    pub replay: ReplayConfig,
+}
+
+/// §34 / §29: the branch replay engine's own settings.
+///
+/// Four fields, and none of them selects a model: §34's determinism comes from the
+/// [`LlmAdapter`](crate::llm::LlmAdapter) the caller injects into the
+/// [`ReplayRunner`](crate::replay::ReplayRunner), and a config that quietly substituted a
+/// second model would make a replay's divergence unexplainable — is it the instruction or
+/// the model? The request's optional `model` field is where that choice is stated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct ReplayConfig {
+    /// §15.3's LRU bound: how many snapshots one branch keeps. `0` turns the snapshot path
+    /// off altogether, which is §15.2 step 2's fallback state — every replay materializes
+    /// from the log. Deliberately not a separate `enabled` flag: "keep nothing" and "do not
+    /// snapshot" are the same promise, and two fields would let a config mean only one.
+    pub snapshot_keep_per_branch: u32,
+    /// §15.1: a snapshot every N events appended, beside the one at each `turn/end`.
+    pub snapshot_every_n_events: u32,
+    /// §34: how many events one branch may append before the replay is reported failed.
+    /// A runaway what-if is a storage leak, and a truncated branch that answers
+    /// `replay/diff` as if it were complete is worse than a refused one.
+    pub max_branch_events: u64,
+    /// §34: a branch is read-only until promoted (writes answer 1010). Off, a branch is
+    /// writable straight away — which is what §31 R6's "merge the replay's commits"
+    /// workflow asks for, at the cost of §34's protection against writing to a what-if.
+    pub readonly_by_default: bool,
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        Self {
+            // §15.3's stated bound.
+            snapshot_keep_per_branch: 20,
+            // §15.1's stated cadence.
+            snapshot_every_n_events: 200,
+            // The same 1,000-event window §20 budgets a replay against: a branch longer
+            // than that is outside the measured cost of `replay/start`.
+            max_branch_events: 1_000,
+            readonly_by_default: true,
+        }
+    }
+}
+
+impl ReplayConfig {
+    /// Whether snapshots may be used at all (§15.3).
+    pub fn snapshots_enabled(&self) -> bool {
+        self.snapshot_keep_per_branch > 0
+    }
 }
 
 /// §33 / §29: one verification command at one level.
@@ -847,6 +901,7 @@ impl Default for HarnessConfig {
             telemetry: TelemetryConfig::default(),
             attribution: AttributionConfig::default(),
             gate: GateConfig::default(),
+            replay: ReplayConfig::default(),
         }
     }
 }

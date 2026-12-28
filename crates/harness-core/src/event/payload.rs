@@ -13,9 +13,9 @@ use crate::attribution::{ChangeFile, LineRange};
 use crate::error::ErrorInfo;
 use crate::gate::{GateKind, GateLevel, TestFailure};
 use crate::ids::{
-    ActorId, AgentId, ApprovalId, ChangeId, CheckpointId, CompactionId, ContentRef, EventId,
-    GoalId, IntentId, IntentVersion, MessageId, ModelId, StepId, TaskId, ToolCallId, TurnId,
-    VerificationId, WorkflowId,
+    ActorId, AgentId, ApprovalId, BranchId, ChangeId, CheckpointId, CompactionId, ContentRef,
+    EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, ReplayId, StepId, TaskId,
+    ToolCallId, TurnId, VerificationId, WorkflowId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -645,6 +645,33 @@ pub struct GateResultPayload {
     pub duration_ms: u32,
 }
 
+/// `session/branch_promoted@1` (§17.3, §34): the decision to absorb a replay branch into
+/// the trunk.
+///
+/// §34's promote is 「新提交」, not an `UPDATE`: the branch's rows keep their `branch` value
+/// and stay replayable on their own, while this event — written on the trunk — is what makes
+/// them part of the trunk's derived history. That is the only place promotion is recorded,
+/// which is why there is no `promoted` column to fall out of sync with the log.
+/// `superseded` names the branches this promotion archives (§31 R6's 引用标记), so a reader
+/// can tell "an older what-if was replaced" from "this branch joined alone".
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct BranchPromotedPayload {
+    pub replay_id: ReplayId,
+    pub branch: BranchId,
+    /// The trunk event the branch forked from, so the joined range is addressable without
+    /// re-reading `replays`.
+    pub from_event_id: EventId,
+    pub fork_seq: u64,
+    /// The branch's last seq, making the absorbed window `[fork_seq, through_seq]` explicit.
+    pub through_seq: u64,
+    /// How many events joined. A count, not a list: `branch_events` would duplicate what
+    /// the log already says and double the payload of the one event that is pure metadata.
+    pub branch_events: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<BranchId>,
+}
+
 /// Discriminated union of every event payload, tagged on-wire by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", content = "data")]
@@ -701,6 +728,8 @@ pub enum EventPayload {
     FileChange(FileChangePayload),
     #[serde(rename = "gate/result@1")]
     GateResult(GateResultPayload),
+    #[serde(rename = "session/branch_promoted@1")]
+    BranchPromoted(BranchPromotedPayload),
 }
 
 /// Convenience for `(IntentId, IntentVersion)` stored in envelope when set.
@@ -741,6 +770,7 @@ impl EventPayload {
         "goal/state@1",
         "file/change@1",
         "gate/result@1",
+        "session/branch_promoted@1",
     ];
 
     /// The stable wire `kind` tag for this payload (§17.2), e.g.
@@ -774,6 +804,7 @@ impl EventPayload {
             EventPayload::GoalState(_) => "goal/state@1",
             EventPayload::FileChange(_) => "file/change@1",
             EventPayload::GateResult(_) => "gate/result@1",
+            EventPayload::BranchPromoted(_) => "session/branch_promoted@1",
         }
     }
 }
@@ -958,6 +989,40 @@ mod tests {
             }),
             "session/end-seed@1",
         );
+    }
+
+    /// §34: the promotion event is the only record that a branch joined the trunk, so its
+    /// seq window and its archive list have to survive the wire — a reader that lost
+    /// `superseded` would report an archived branch as still live.
+    #[test]
+    fn branch_promoted_roundtrips() {
+        roundtrip_kind(
+            EventPayload::BranchPromoted(BranchPromotedPayload {
+                replay_id: ReplayId::new(),
+                branch: BranchId::replay(2),
+                from_event_id: EventId::new(),
+                fork_seq: 7,
+                through_seq: 19,
+                branch_events: 12,
+                superseded: vec![BranchId::replay(1)],
+            }),
+            "session/branch_promoted@1",
+        );
+        let bare = EventPayload::BranchPromoted(BranchPromotedPayload {
+            replay_id: ReplayId::new(),
+            branch: BranchId::replay(1),
+            from_event_id: EventId::new(),
+            fork_seq: 1,
+            through_seq: 3,
+            branch_events: 2,
+            superseded: vec![],
+        });
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(
+            v["data"].get("superseded").is_none(),
+            "an unarchived promotion says nothing about siblings: {v}"
+        );
+        roundtrip_kind(bare, "session/branch_promoted@1");
     }
 
     /// `EventPayload::KINDS` is the input to §17.4's migration table, so it has to be

@@ -13,6 +13,7 @@
 //!   * `jsonl` — export / import with torn-tail repair
 //!   * `audit` — §18 append-only, hash-chained audit channel
 //!   * `gate` — §33 `verification_runs`, the durable projection of `gate/result@1`
+//!   * `replay` — §15.3 `replay_snapshots` and §34 `replays`
 
 /// §32 change-block table: the durable projection of `file/change@1`.
 pub mod attribution;
@@ -21,6 +22,8 @@ pub mod audit;
 pub mod gate;
 pub mod jsonl;
 pub mod memory;
+/// §15.3 / §34: the snapshot cache and the replay registry, both over the log's database.
+pub mod replay;
 pub mod schema;
 pub mod sqlite;
 
@@ -34,6 +37,7 @@ pub use jsonl::{
     ImportReport,
 };
 pub use memory::InMemoryPersistence;
+pub use replay::{SqliteReplayStore, SqliteSnapshotStore};
 pub use schema::{migrate, MIGRATIONS, SCHEMA_VERSION};
 pub use sqlite::{SqliteCheckpointStore, SqliteOptions, SqlitePersistence};
 

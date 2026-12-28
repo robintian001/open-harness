@@ -15,12 +15,15 @@ export type {
 export { fetchToken } from "./auth.js";
 export type { FetchLike, FetchTokenOptions } from "./auth.js";
 
-export { Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty, runIsOpen } from "./types.js";
+export { Codes, EVENT_KINDS, branchIsReadonly, rangeCovers, rangeIsEmpty, runIsOpen } from "./types.js";
 export type {
   ApiErrorCode,
   AttributionChange,
   AttributionHistoryResult,
   AttributionLookupResult,
+  BranchDiff,
+  BranchPromotedData,
+  BranchStep,
   CheckpointClearResult,
   CheckpointReleaseResult,
   CheckpointSetResult,
@@ -43,6 +46,12 @@ export type {
   LineRange,
   ReleaseNext,
   ReleaseNextEcho,
+  ReplayDiffResult,
+  ReplayPromoteResult,
+  ReplayRecord,
+  ReplayStartResult,
+  ReplayStatus,
+  ReplayStatusResult,
   RpcError,
   SessionEvent,
   SessionMeta,

@@ -8,6 +8,7 @@
  */
 import type {
   AttributionChange,
+  BranchDiff,
   CheckpointTransition,
   GateBar,
   GateKind,
@@ -15,6 +16,8 @@ import type {
   GateVerdict,
   LineRange,
   ReleaseNextEcho,
+  ReplayRecord,
+  ReplayStatusResult,
   SessionEvent,
   SessionMeta,
   ToolDescriptor,
@@ -113,6 +116,40 @@ export interface GateState {
   taskId?: string;
 }
 
+/**
+ * One `session/branch_promoted@1` read off the stream (§34).
+ *
+ * Promotion is the only event that changes what the trunk can see, so the panel learns it
+ * from the trace rather than from its own `replay/promote` call: another client may have
+ * promoted the branch, and a view that kept greying the composer out would be lying about
+ * a session state the server has already moved on from.
+ */
+export interface BranchPromotedRecord {
+  replayId: string;
+  branch: string;
+  forkSeq: number;
+  throughSeq: number;
+  branchEvents: number;
+  seq: number;
+}
+
+/**
+ * The §34 what-if slice: the branch this client started, the two trajectories side by side,
+ * and whether the trunk has absorbed the branch yet.
+ *
+ * `readonlyReason` is the 1010 sentence quoted verbatim from a refused `session/send`, and
+ * `trunkSeesBranch` comes only from `session/branch_promoted@1` or from a `replay/status`
+ * reading — the record's own `status` cannot prove the trunk derives the branch's steps.
+ */
+export interface ReplayState {
+  record: ReplayRecord | null;
+  diff: BranchDiff | null;
+  trunkSeesBranch: boolean;
+  readonlyReason?: string | null;
+  /** Branches this client watched get promoted, oldest first. */
+  promotions: BranchPromotedRecord[];
+}
+
 /** The answer to one `attribution/lookup`, kept so it outlives the click (§19). */
 export interface AttributionAnswer {
   file: string;
@@ -150,12 +187,15 @@ export interface AppState {
   attribution: AttributionState;
   /** §33 gate slice: watched verdicts plus the last server reading of a task's bars. */
   gate: GateState;
+  /** §34 replay slice: the open what-if branch, its diff and its promotion state. */
+  replay: ReplayState;
 }
 
 export const MAX_EVENTS = 500;
 export const MAX_CHECKPOINT_HITS = 50;
 export const MAX_CHANGES = 200;
 export const MAX_GATE_RESULTS = 200;
+export const MAX_PROMOTIONS = 50;
 
 export const initialState: AppState = {
   status: "idle",
@@ -170,6 +210,7 @@ export const initialState: AppState = {
   checkpoint: { waiting: null, history: [] },
   attribution: { changes: [], answer: null, focusSeq: null },
   gate: { results: [], snapshot: null },
+  replay: { record: null, diff: null, trunkSeesBranch: false, readonlyReason: null, promotions: [] },
 };
 
 export type Action =
@@ -192,6 +233,12 @@ export type Action =
   | { type: "attribution/clear" }
   | { type: "gate/snapshot"; snapshot: GateSnapshot }
   | { type: "gate/clear" }
+  | { type: "replay/start"; record: ReplayRecord; diff: BranchDiff | null }
+  | { type: "replay/status"; status: ReplayStatusResult }
+  | { type: "replay/diff"; diff: BranchDiff }
+  | { type: "replay/promoted"; record: ReplayRecord }
+  | { type: "replay/readonly"; reason: string }
+  | { type: "replay/clear" }
   | { type: "error"; message: string }
   | { type: "logout" };
 
@@ -328,6 +375,47 @@ function isGateVerdict(v: unknown): v is GateVerdict {
   return v === "passed" || v === "failed" || v === "skipped";
 }
 
+/**
+ * Turn a `session/branch_promoted@1` event into a promotion record, if it is one (§34).
+ *
+ * `replay_id` and `branch` are the whole correlation: the ids on the wire are the bare
+ * `Serialize` spelling on both the event and the `replay/*` replies, so a promotion can be
+ * matched against the open record without the prefix normalisation a checkpoint id needs.
+ * A row missing either is dropped rather than guessed at, since attributing a promotion to
+ * the wrong branch would unlock a composer the server still refuses.
+ */
+export function branchPromotedFromEvent(event: SessionEvent): BranchPromotedRecord | null {
+  if (event.kind !== "session/branch_promoted@1") return null;
+  const data = (event.data ?? {}) as Record<string, unknown>;
+  const replayId = data["replay_id"] ?? event["replay_id"];
+  // `branch` is read from the payload only: the promotion is written *by the trunk*, so the
+  // envelope's own `branch` is `main` and using it as a fallback would relabel the branch.
+  const branch = data["branch"];
+  if (typeof replayId !== "string" || typeof branch !== "string") return null;
+  const num = (key: string): number => {
+    const v = data[key] ?? event[key];
+    return typeof v === "number" ? v : 0;
+  };
+  return {
+    replayId,
+    branch,
+    forkSeq: num("fork_seq"),
+    throughSeq: num("through_seq"),
+    branchEvents: num("branch_events"),
+    seq: event.seq,
+  };
+}
+
+/**
+ * Does the open branch still refuse writes? §34 makes promotion the only release, and the
+ * server's `replay/status` answer is quoted through `trunkSeesBranch` when it has one.
+ */
+export function replayIsReadonly(state: AppState): boolean {
+  const { record, trunkSeesBranch } = state.replay;
+  if (!record) return false;
+  return record.status !== "promoted" && !trunkSeesBranch;
+}
+
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case "login/set":
@@ -398,7 +486,26 @@ export function reducer(state: AppState, action: Action): AppState {
         const results = [...state.gate.results, result].slice(-MAX_GATE_RESULTS);
         gate = { ...state.gate, results, taskId: state.gate.taskId ?? result.taskId };
       }
-      return { ...state, events: trimmed, approvals, checkpoint, attribution, gate };
+      // §34: promotion is the one stream event that changes what the branch may do, so it is
+      // read here rather than trusted to the client that asked for it. An unrelated promotion
+      // only joins the timeline; it cannot unlock this branch.
+      const promoted = branchPromotedFromEvent(action.event);
+      let replay = state.replay;
+      if (promoted) {
+        const promotions = [...state.replay.promotions, promoted].slice(-MAX_PROMOTIONS);
+        const mine =
+          state.replay.record !== null &&
+          (state.replay.record.replay_id === promoted.replayId ||
+            state.replay.record.branch === promoted.branch);
+        replay = {
+          ...state.replay,
+          promotions,
+          trunkSeesBranch: state.replay.trunkSeesBranch || mine,
+          record: mine && state.replay.record ? { ...state.replay.record, status: "promoted" } : state.replay.record,
+          readonlyReason: mine ? null : state.replay.readonlyReason,
+        };
+      }
+      return { ...state, events: trimmed, approvals, checkpoint, attribution, gate, replay };
     }
     case "delta/append":
       return {
@@ -464,6 +571,53 @@ export function reducer(state: AppState, action: Action): AppState {
       };
     case "gate/clear":
       return { ...state, gate: { ...state.gate, snapshot: null } };
+    case "replay/start":
+      return {
+        ...state,
+        // Like 1011 and 1012, a 1010 on the way here is an answer about the session, not a
+        // transport failure, so the banner is cleared and the panel says it instead.
+        error: undefined,
+        replay: {
+          ...state.replay,
+          record: action.record,
+          diff: action.diff,
+          trunkSeesBranch: action.record.status === "promoted",
+          readonlyReason: null,
+        },
+      };
+    case "replay/status":
+      return {
+        ...state,
+        replay: {
+          ...state.replay,
+          record: action.status,
+          trunkSeesBranch: action.status.trunk_sees_branch,
+          readonlyReason: action.status.readonly_reason ?? null,
+        },
+      };
+    case "replay/diff":
+      return { ...state, replay: { ...state.replay, diff: action.diff } };
+    case "replay/promoted":
+      return {
+        ...state,
+        replay: {
+          ...state.replay,
+          record: action.record,
+          trunkSeesBranch: true,
+          readonlyReason: null,
+        },
+      };
+    case "replay/readonly":
+      return {
+        ...state,
+        error: undefined,
+        replay: { ...state.replay, readonlyReason: action.reason },
+      };
+    case "replay/clear":
+      return {
+        ...state,
+        replay: { ...initialState.replay, promotions: state.replay.promotions },
+      };
     case "error":
       return { ...state, error: action.message };
     case "logout":
@@ -542,6 +696,16 @@ export function attributionFocus(state: AppState): number | null {
 /** Selector: watched gate verdicts, newest first (for the strip and the timeline). */
 export function recentGateResults(state: AppState): GateResultRecord[] {
   return [...state.gate.results].reverse();
+}
+
+/** Selector: promotions this client has seen, newest first (for the replay timeline). */
+export function recentPromotions(state: AppState): BranchPromotedRecord[] {
+  return [...state.replay.promotions].reverse();
+}
+
+/** Selector: positions after the fork where the two trajectories part, for the highlight. */
+export function divergedPositions(state: AppState): number[] {
+  return state.replay.diff?.diverged_at ?? [];
 }
 
 /**

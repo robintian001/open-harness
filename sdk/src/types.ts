@@ -4,7 +4,7 @@
  * These mirror the Rust server exactly: the request/response envelope from
  * `harness-server/src/rpc.rs`, the method table from `handlers/mod.rs`, the two
  * notification streams (`session/event`, `session/delta`) and the §17 event
- * `kind` vocabulary (25 kinds as of M6 PR-D — new kinds are additive only, so this
+ * `kind` vocabulary (27 kinds as of M6 PR-F — new kinds are additive only, so this
  * union grows but never breaks).
  */
 
@@ -129,6 +129,9 @@ export const EVENT_KINDS = [
   // §33 (M6 PR-E): one executed verification, one per command of the level. A run that
   // never finished publishes nothing — `pending`/`running` have no verdict (§17.3).
   "gate/result@1",
+  // §34 (M6 PR-F): the only place a branch's promotion is recorded — an append on the trunk,
+  // which is what makes the branch's rows part of the trunk's derived history (§34 「新提交」).
+  "session/branch_promoted@1",
 ] as const;
 
 /** The `kind` discriminator carried by every persisted session event (§17). */
@@ -387,6 +390,109 @@ export interface GateListResult {
 /** §33: is the run still open (so a verdict has not been published for it)? */
 export function runIsOpen(run: VerificationRun): boolean {
   return run.status === "pending" || run.status === "running";
+}
+
+/** §34 `ReplayStatus` — where one what-if is. */
+export type ReplayStatus = "running" | "completed" | "failed" | "promoted";
+
+/**
+ * §34 `ReplayRecord`, the `replays` row as `replay/*` serialises it. The ids are the bare
+ * §17.3 spelling (`Serialize`), not `Display`'s `rpl_…` form.
+ */
+export interface ReplayRecord {
+  replay_id: string;
+  session_id: string;
+  scope: string;
+  /** `branch_N`, allocated by the engine rather than by the caller (§34). */
+  branch: string;
+  from_event_id: string;
+  from_seq: number;
+  new_instruction: string;
+  /** Present only when the request overrode the model; nothing else about the loop changes. */
+  model?: string;
+  status: ReplayStatus;
+  /** The events the continuation appended, in seq order. */
+  events: string[];
+  /** §15.3: the snapshot seqs written for this branch, newest last. */
+  snapshots: number[];
+  error?: string | null;
+  created_at: number;
+  finished_at?: number | null;
+  /** `[replay].readonly_by_default` as applied to this branch at the time of the reply. */
+  readonly: boolean;
+}
+
+/** §34 `BranchStep`: one step of one trajectory, with a digest a reader compares on. */
+export interface BranchStep {
+  seq: number;
+  event_id?: string | null;
+  kind: string;
+  /** A bounded, deterministic digest of the payload — the thing that says "this step changed". */
+  summary: string;
+  tokens: number;
+}
+
+/** §34 `BranchDiff`: the two trajectories side by side plus where and what they cost. */
+export interface BranchDiff {
+  branch: string;
+  from_seq: number;
+  trunk: BranchStep[];
+  replay: BranchStep[];
+  /** 0-based positions after the fork where the two differ (same kind, different digest counts). */
+  diverged_at: number[];
+  trunk_tokens: number;
+  replay_tokens: number;
+  promoted: boolean;
+}
+
+/** `replay/start(session_id, from_event_id, new_instruction[, model])` response (§24.1). */
+export interface ReplayStartResult {
+  session_id: string;
+  replay_id: string;
+  branch: string;
+  record: ReplayRecord;
+  diff: BranchDiff;
+}
+
+/**
+ * `replay/status(session_id, replay_id)` response: the record plus the two answers a panel
+ * cannot derive from it — whether the trunk has absorbed the branch (only
+ * `session/branch_promoted@1` says so) and whether the branch takes a write now.
+ */
+export interface ReplayStatusResult extends ReplayRecord {
+  trunk_sees_branch: boolean;
+  writable: boolean;
+  /** The sentence 1010 will carry, present exactly while `writable` is false. */
+  readonly_reason?: string | null;
+}
+
+/** `replay/diff(session_id, branch | replay_id)` response. */
+export interface ReplayDiffResult {
+  session_id: string;
+  diff: BranchDiff;
+}
+
+/** `replay/promote(session_id, replay_id)` response. */
+export interface ReplayPromoteResult extends ReplayRecord {
+  writable: boolean;
+  /** The trunk's own event count after the promotion, i.e. what a reader derives now. */
+  trunk_events: number;
+}
+
+/** §17.3: the `session/branch_promoted@1` body (`BranchPromotedPayload`). */
+export interface BranchPromotedData {
+  replay_id: string;
+  branch: string;
+  from_event_id: string;
+  fork_seq: number;
+  through_seq: number;
+  branch_events: number;
+  superseded?: string[];
+}
+
+/** §34: does this record still refuse writes on its branch? Promotion is the only release. */
+export function branchIsReadonly(record: ReplayRecord): boolean {
+  return record.status !== "promoted";
 }
 
 export interface RpcError {

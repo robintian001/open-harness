@@ -16,6 +16,10 @@ const checkpointRelease = vi.fn();
 const checkpointClear = vi.fn();
 const gateRun = vi.fn();
 const gateList = vi.fn();
+const replayStart = vi.fn();
+const replayStatus = vi.fn();
+const replayDiff = vi.fn();
+const replayPromote = vi.fn();
 
 vi.mock("@open-harness/sdk", async () => {
   const actual = await vi.importActual<typeof import("@open-harness/sdk")>("@open-harness/sdk");
@@ -34,6 +38,10 @@ vi.mock("@open-harness/sdk", async () => {
     checkpointClear = checkpointClear;
     gateRun = gateRun;
     gateList = gateList;
+    replayStart = replayStart;
+    replayStatus = replayStatus;
+    replayDiff = replayDiff;
+    replayPromote = replayPromote;
   }
   return { ...actual, HarnessClient: FakeClient };
 });
@@ -47,6 +55,10 @@ beforeEach(() => {
   checkpointClear.mockReset();
   gateRun.mockReset();
   gateList.mockReset();
+  replayStart.mockReset();
+  replayStatus.mockReset();
+  replayDiff.mockReset();
+  replayPromote.mockReset();
   sessionStart.mockResolvedValue({ session_id: "s1" });
 });
 
@@ -209,5 +221,183 @@ describe("useHarness gate strip (§33, M6 PR-E)", () => {
       result.current.clearGate();
     });
     expect(result.current.state.gate.snapshot).toBeNull();
+  });
+});
+
+describe("useHarness replay branch (§34, M6 PR-F)", () => {
+  const RPL = "b7e1c3d4-0000-4000-8000-0000000000b7";
+
+  function record(over: Record<string, unknown> = {}) {
+    return {
+      replay_id: RPL,
+      session_id: "s1",
+      scope: "local/default",
+      branch: "branch_1",
+      from_event_id: "evt-7",
+      from_seq: 7,
+      new_instruction: "换个写法",
+      status: "completed",
+      events: ["evt-8"],
+      snapshots: [7],
+      created_at: 1,
+      readonly: true,
+      ...over,
+    };
+  }
+
+  const diff = {
+    branch: "branch_1",
+    from_seq: 7,
+    trunk: [{ seq: 8, kind: "assistant/message@1", summary: "sha:aaa", tokens: 12 }],
+    replay: [{ seq: 8, kind: "tool/call@1", summary: "sha:bbb", tokens: 30 }],
+    diverged_at: [0],
+    trunk_tokens: 12,
+    replay_tokens: 30,
+    promoted: false,
+  };
+
+  it("startReplay keeps the branch and the diff the reply carried", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    replayStart.mockResolvedValueOnce({
+      session_id: "s1",
+      replay_id: RPL,
+      branch: "branch_1",
+      record: record(),
+      diff,
+    });
+
+    await act(async () => {
+      await result.current.startReplay("evt-7", "换个写法");
+    });
+
+    // The branch label is the engine's, so the call names only the fork point (§34).
+    expect(replayStart).toHaveBeenCalledWith("s1", "evt-7", "换个写法");
+    expect(result.current.state.replay.record).toMatchObject({ replay_id: RPL, branch: "branch_1" });
+    expect(result.current.state.replay.diff).toMatchObject({ diverged_at: [0] });
+  });
+
+  it("a 1010 on a branch send lands on the panel, not the error banner", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    replayStart.mockResolvedValueOnce({
+      session_id: "s1",
+      replay_id: RPL,
+      branch: "branch_1",
+      record: record(),
+      diff,
+    });
+    await act(async () => {
+      await result.current.startReplay("evt-7", "换个写法");
+    });
+    sessionSend.mockRejectedValueOnce({ code: 1010, message: "replay branch is read-only: branch_1" });
+
+    await act(async () => {
+      await result.current.sendText("more", "branch_1");
+    });
+
+    // Only promotion changes this, so the panel quotes the sentence instead of failing.
+    expect(sessionSend).toHaveBeenCalledWith("s1", "more", { branch: "branch_1" });
+    expect(result.current.state.error).toBeUndefined();
+    expect(result.current.state.replay.readonlyReason).toBe("replay branch is read-only: branch_1");
+
+    // A trunk send is untouched by that rule: no branch, no options on the wire.
+    sessionSend.mockResolvedValueOnce({ session_id: "s1", branch: "main", streaming: true });
+    await act(async () => {
+      await result.current.sendText("hello");
+    });
+    expect(sessionSend).toHaveBeenLastCalledWith("s1", "hello", undefined);
+  });
+
+  it("checkReplay quotes the server's writable reading", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    replayStatus.mockResolvedValueOnce({
+      ...record(),
+      trunk_sees_branch: false,
+      writable: false,
+      readonly_reason: "replay branch is read-only: branch_1",
+    });
+
+    await act(async () => {
+      await result.current.checkReplay(RPL);
+    });
+
+    expect(replayStatus).toHaveBeenCalledWith("s1", RPL);
+    expect(result.current.state.replay.readonlyReason).toContain("read-only");
+    expect(result.current.state.replay.trunkSeesBranch).toBe(false);
+
+    replayStatus.mockResolvedValueOnce({
+      ...record({ status: "promoted", readonly: false }),
+      trunk_sees_branch: true,
+      writable: true,
+      readonly_reason: null,
+    });
+    await act(async () => {
+      await result.current.checkReplay();
+    });
+    // Omitted id falls back to the branch already open, which is what the panel shows.
+    expect(replayStatus).toHaveBeenLastCalledWith("s1", RPL);
+    expect(result.current.state.replay.trunkSeesBranch).toBe(true);
+    expect(result.current.state.replay.readonlyReason).toBeNull();
+  });
+
+  it("promoteReplay unlocks the branch and re-reads the pair", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    replayStart.mockResolvedValueOnce({
+      session_id: "s1",
+      replay_id: RPL,
+      branch: "branch_1",
+      record: record(),
+      diff,
+    });
+    await act(async () => {
+      await result.current.startReplay("evt-7", "换个写法");
+    });
+    replayPromote.mockResolvedValueOnce({
+      ...record({ status: "promoted", readonly: false }),
+      writable: true,
+      trunk_events: 12,
+    });
+    replayDiff.mockResolvedValueOnce({ session_id: "s1", diff: { ...diff, promoted: true } });
+
+    await act(async () => {
+      await result.current.promoteReplay();
+    });
+
+    expect(replayPromote).toHaveBeenCalledWith("s1", RPL);
+    expect(result.current.state.replay.trunkSeesBranch).toBe(true);
+    // Promotion moves the trunk's derived history, so the comparison has to be re-read (§15.2).
+    expect(replayDiff).toHaveBeenCalledWith("s1", { replayId: RPL });
+    expect(result.current.state.replay.diff).toMatchObject({ promoted: true });
+    expect(result.current.state.replay.readonlyReason).toBeNull();
+  });
+
+  it("reports a rejected replay call as an error and clears only the open branch", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    replayStart.mockRejectedValueOnce({ code: -32602, message: "no such event" });
+    await act(async () => {
+      await result.current.startReplay("evt-missing", "whatever");
+    });
+    expect(result.current.state.error).toContain("no such event");
+    expect(result.current.state.replay.record).toBeNull();
+
+    replayStart.mockResolvedValueOnce({
+      session_id: "s1",
+      replay_id: RPL,
+      branch: "branch_1",
+      record: record(),
+      diff,
+    });
+    await act(async () => {
+      await result.current.startReplay("evt-7", "换个写法");
+    });
+    await act(async () => {
+      result.current.clearReplay();
+    });
+    expect(result.current.state.replay.record).toBeNull();
+    expect(result.current.state.replay.diff).toBeNull();
   });
 });

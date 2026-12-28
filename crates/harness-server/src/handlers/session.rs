@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use harness_core::error::{codes, CoreError};
 use harness_core::event::payload::EventPayload;
-use harness_core::ids::{ScopeId, SessionId};
+use harness_core::ids::{BranchId, ScopeId, SessionId};
 use harness_core::loop_engine::{TurnOptions, TurnUpdate};
 use harness_core::persist::SessionMeta;
 use serde_json::{json, Value as Json};
@@ -90,6 +90,25 @@ pub async fn send(
         .map_err(core_err)?
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
 
+    // §34: a send may name a branch instead of the trunk. The refusal must happen here rather
+    // than inside the spawned turn, because 1010 is an answer about the caller's request — a
+    // client that gets `{"streaming": true}` and then never a delta has nothing to retry.
+    let branch = params
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .map(|raw| raw.parse::<BranchId>())
+        .transpose()
+        .map_err(|e| ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, format!("bad branch: {e}")))?;
+    let session = match &branch {
+        Some(branch) => {
+            let handle = crate::handlers::replay::branch_handle(state, &session, branch).await?;
+            handle.ensure_writable().map_err(core_err)?;
+            handle
+        }
+        None => session,
+    };
+    let branch_label = session.branch().to_string();
+
     // §22.1: a turn parked on an armed checkpoint still holds the session slot, but
     // the caller's next move is `checkpoint/release` rather than a retry — so the
     // watch is asked before anything that could answer 1007, which is what makes
@@ -146,7 +165,7 @@ pub async fn send(
         }
         let _ = handle.join().await;
     });
-    Ok(json!({ "session_id": id.to_string(), "streaming": true }))
+    Ok(json!({ "session_id": id.to_string(), "branch": branch_label, "streaming": true }))
 }
 
 pub async fn cancel(
@@ -257,6 +276,12 @@ pub(crate) fn core_err(e: CoreError) -> ErrorObject {
         // a caller/config mistake rather than a verdict about a task, so it keeps the
         // standard -32602 instead of borrowing 1009 (§33).
         CoreError::Gate(s) => ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, s),
+        // §34 / §24.2: 1010 is an adjudication like 1009 — the session is reachable and the
+        // branch exists, it just does not take writes before promotion. A *failed* replay is
+        // the opposite: nothing the caller can act on beyond the message, so it joins
+        // `CoreError::Gate` at -32602 rather than borrowing a code §24.2 does not list.
+        CoreError::ReplayReadonly(s) => ErrorObject::new(codes::REPLAY_READONLY, s),
+        CoreError::Replay(s) => ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, s),
         CoreError::EventNotFound(s) => {
             ErrorObject::new(jsonrpc_codes::INVALID_PARAMS, format!("no such event: {s}"))
         }

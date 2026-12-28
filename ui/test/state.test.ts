@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   activeEvents,
   attributionFocus,
+  branchPromotedFromEvent,
   changeFromEvent,
   checkpointFromEvent,
+  divergedPositions,
   gateResultFromEvent,
   gateStrip,
   initialState,
@@ -13,12 +15,14 @@ import {
   openApprovals,
   recentChanges,
   recentGateResults,
+  recentPromotions,
   reducer,
+  replayIsReadonly,
   toWsUrl,
   waitingCheckpoint,
   type AppState,
 } from "../src/state";
-import type { SessionEvent } from "@open-harness/sdk";
+import type { ReplayRecord, SessionEvent } from "@open-harness/sdk";
 
 function ev(partial: Partial<SessionEvent>): SessionEvent {
   return {
@@ -401,5 +405,175 @@ describe("gate slice (§33, M6 PR-E)", () => {
     });
     s = reducer(s, { type: "logout" });
     expect(s.gate).toEqual({ results: [], snapshot: null });
+  });
+});
+
+describe("replay slice (§34, M6 PR-F)", () => {
+  const RPL = "b7e1c3d4-0000-4000-8000-0000000000b7";
+
+  function record(over: Partial<ReplayRecord> = {}): ReplayRecord {
+    return {
+      replay_id: RPL,
+      session_id: "s1",
+      scope: "local/default",
+      branch: "branch_1",
+      from_event_id: "evt-7",
+      from_seq: 7,
+      new_instruction: "换个写法",
+      status: "completed",
+      events: ["evt-8", "evt-9"],
+      snapshots: [7, 9],
+      created_at: 1,
+      readonly: true,
+      ...over,
+    } as ReplayRecord;
+  }
+
+  const diff = {
+    branch: "branch_1",
+    from_seq: 7,
+    trunk: [{ seq: 8, kind: "assistant/message@1", summary: "sha:aaa", tokens: 12 }],
+    replay: [{ seq: 8, kind: "tool/call@1", summary: "sha:bbb", tokens: 30 }],
+    diverged_at: [0],
+    trunk_tokens: 12,
+    replay_tokens: 30,
+    promoted: false,
+  };
+
+  function promotedEvent(over: Record<string, unknown> = {}) {
+    return ev({
+      kind: "session/branch_promoted@1",
+      seq: 21,
+      event_id: "evt-21",
+      data: {
+        replay_id: RPL,
+        branch: "branch_1",
+        from_event_id: "evt-7",
+        fork_seq: 7,
+        through_seq: 9,
+        branch_events: 2,
+        ...over,
+      },
+    });
+  }
+
+  it("reads a session/branch_promoted@1 payload and drops a row that names no branch", () => {
+    const got = branchPromotedFromEvent(promotedEvent());
+    expect(got).toMatchObject({
+      replayId: RPL,
+      branch: "branch_1",
+      forkSeq: 7,
+      throughSeq: 9,
+      branchEvents: 2,
+      seq: 21,
+    });
+    // Either id missing and the row cannot be attributed, so it is not a promotion record.
+    expect(branchPromotedFromEvent(promotedEvent({ replay_id: undefined }))).toBeNull();
+    expect(branchPromotedFromEvent(promotedEvent({ branch: undefined }))).toBeNull();
+    expect(branchPromotedFromEvent(ev({ kind: "turn/end@1" }))).toBeNull();
+  });
+
+  it("replay/start puts the branch up read-only and the diff says where it parts", () => {
+    let s = reducer(initialState, { type: "error", message: "boom" });
+    s = reducer(s, { type: "replay/start", record: record(), diff });
+    // A branch is an answer about the session, not a failure, so the banner goes (§24.2).
+    expect(s.error).toBeUndefined();
+    expect(s.replay.record?.branch).toBe("branch_1");
+    expect(replayIsReadonly(s)).toBe(true);
+    expect(divergedPositions(s)).toEqual([0]);
+    expect(s.replay.trunkSeesBranch).toBe(false);
+    // A promoted record on arrival is already in the trunk's visible set.
+    s = reducer(s, { type: "replay/start", record: record({ status: "promoted" }), diff });
+    expect(replayIsReadonly(s)).toBe(false);
+    expect(s.replay.trunkSeesBranch).toBe(true);
+  });
+
+  it("a promotion event on the stream unlocks the branch it names", () => {
+    let s = reducer(initialState, { type: "replay/start", record: record(), diff });
+    s = reducer(s, { type: "event/append", event: promotedEvent() });
+    expect(s.replay.trunkSeesBranch).toBe(true);
+    expect(replayIsReadonly(s)).toBe(false);
+    expect(s.replay.record?.status).toBe("promoted");
+    expect(recentPromotions(s)[0]).toMatchObject({ branch: "branch_1", branchEvents: 2 });
+  });
+
+  it("an unrelated promotion cannot unlock this branch", () => {
+    let s = reducer(initialState, { type: "replay/start", record: record(), diff });
+    s = reducer(s, {
+      type: "event/append",
+      event: promotedEvent({ replay_id: "other", branch: "branch_9" }),
+    });
+    expect(s.replay.promotions).toHaveLength(1);
+    expect(replayIsReadonly(s)).toBe(true);
+    expect(s.replay.record?.status).toBe("completed");
+  });
+
+  it("replay/status quotes the server's writable reading", () => {
+    let s = reducer(initialState, {
+      type: "replay/status",
+      status: {
+        ...record({ status: "running", readonly: true }),
+        trunk_sees_branch: false,
+        writable: false,
+        readonly_reason: "replay branch is read-only: branch_1",
+      },
+    });
+    expect(s.replay.readonlyReason).toContain("read-only");
+    expect(replayIsReadonly(s)).toBe(true);
+    s = reducer(s, {
+      type: "replay/status",
+      status: {
+        ...record({ status: "promoted", readonly: false }),
+        trunk_sees_branch: true,
+        writable: true,
+        readonly_reason: null,
+      },
+    });
+    expect(s.replay.readonlyReason).toBeNull();
+    expect(replayIsReadonly(s)).toBe(false);
+  });
+
+  it("replay/readonly keeps a 1010 out of the error banner", () => {
+    let s = reducer(initialState, { type: "replay/start", record: record(), diff });
+    s = reducer(s, { type: "error", message: "boom" });
+    s = reducer(s, { type: "replay/readonly", reason: "replay branch is read-only: branch_1" });
+    // Same rule as 1011 and 1012: an adjudication is the panel's business (§19).
+    expect(s.error).toBeUndefined();
+    expect(s.replay.readonlyReason).toContain("branch_1");
+    s = reducer(s, { type: "replay/promoted", record: record({ status: "promoted", readonly: false }) });
+    expect(s.replay.readonlyReason).toBeNull();
+    expect(replayIsReadonly(s)).toBe(false);
+  });
+
+  it("replay/clear drops the open branch but keeps the promotion history", () => {
+    let s = reducer(initialState, { type: "replay/start", record: record(), diff });
+    s = reducer(s, { type: "event/append", event: promotedEvent() });
+    s = reducer(s, { type: "replay/clear" });
+    expect(s.replay.record).toBeNull();
+    expect(s.replay.diff).toBeNull();
+    expect(s.replay.trunkSeesBranch).toBe(false);
+    expect(s.replay.promotions).toHaveLength(1);
+  });
+
+  it("caps the promotion timeline like the other ones", () => {
+    let s: AppState = initialState;
+    for (let i = 0; i < 60; i += 1) {
+      s = reducer(s, { type: "event/append", event: promotedEvent({ replay_id: `rpl-${i}` }) });
+    }
+    expect(s.replay.promotions.length).toBeLessThanOrEqual(50);
+    expect(recentPromotions(s)[0]?.replayId).toBe("rpl-59");
+  });
+
+  it("logout resets the replay slice with the rest", () => {
+    let s = reducer(initialState, { type: "replay/start", record: record(), diff });
+    s = reducer(s, { type: "replay/readonly", reason: "nope" });
+    s = reducer(s, { type: "logout" });
+    expect(s.replay).toEqual({
+      record: null,
+      diff: null,
+      trunkSeesBranch: false,
+      readonlyReason: null,
+      promotions: [],
+    });
   });
 });

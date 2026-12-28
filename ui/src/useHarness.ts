@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { Codes, HarnessClient, fetchToken } from "@open-harness/sdk";
-import type { GateLevel, ReleaseNext, RpcError } from "@open-harness/sdk";
+import type { GateLevel, ReleaseNext, ReplayDiffResult, RpcError } from "@open-harness/sdk";
 
 import {
   activeEvents,
@@ -28,7 +28,7 @@ export interface HarnessApi {
   refresh: () => Promise<void>;
   startSession: () => Promise<void>;
   selectSession: (id?: string) => void;
-  sendText: (text: string) => Promise<void>;
+  sendText: (text: string, branch?: string) => Promise<void>;
   respondApproval: (approvalId: string, verdict: "allow" | "deny") => Promise<void>;
   releaseCheckpoint: (checkpointId: string, next: ReleaseNext, text?: string) => Promise<void>;
   clearCheckpoint: (checkpointId: string) => Promise<void>;
@@ -41,6 +41,15 @@ export interface HarnessApi {
   /** §33: run one level for one task (`gate/run`); a 1009 lands as the bar, not an error. */
   runGate: (taskId: string, level: GateLevel) => Promise<void>;
   clearGate: () => void;
+  /** §34: fork a what-if from one event and re-run the rest of the turn on a branch. */
+  startReplay: (fromEventId: string, instruction: string) => Promise<void>;
+  /** §34: re-read the open branch, or a named one (`replay/status`). */
+  checkReplay: (replayId?: string) => Promise<void>;
+  /** §34: re-read the two trajectories (`replay/diff`). */
+  diffReplay: (target?: { branch?: string; replayId?: string }) => Promise<void>;
+  /** §34: make the branch part of the trunk's visible set (`replay/promote`). */
+  promoteReplay: (replayId?: string) => Promise<void>;
+  clearReplay: () => void;
 }
 
 /**
@@ -140,13 +149,21 @@ export function useHarness(): HarnessApi {
     if (client && id) void client.eventSubscribe(id);
   }, []);
 
-  const sendText = useCallback(async (text: string) => {
+  const sendText = useCallback(async (text: string, branch?: string) => {
     const client = clientRef.current;
     const id = activeRef.current;
     if (!client || !id) return;
     try {
-      await client.sessionSend(id, text);
+      await client.sessionSend(id, text, branch ? { branch } : undefined);
     } catch (e) {
+      // §34: a 1010 is the branch answering "you may not write here yet", and only
+      // promotion changes it, so it belongs to the replay panel rather than the banner —
+      // exactly as 1011 belongs to the checkpoint panel.
+      if (rpcCodeOf(e) === Codes.ReplayReadonly) {
+        const reason = String((e as RpcError | undefined)?.message ?? "replay branch is read-only");
+        dispatch({ type: "replay/readonly", reason });
+        return;
+      }
       // 1011 is a question, not a failure: the turn is parked on a checkpoint, so the
       // right move is the release panel — retrying `session/send` would never help
       // (§19 checkpoint contract). The server puts the checkpoint id in the message.
@@ -311,6 +328,96 @@ export function useHarness(): HarnessApi {
     dispatch({ type: "attribution/clear" });
   }, []);
 
+  /**
+   * §34: fork from `fromEventId` and continue with a different instruction. The reply
+   * already carries the diff, so the panel can draw both trajectories without a second
+   * round trip; the branch it wrote is the record's own `branch`, not a caller guess.
+   */
+  const startReplay = useCallback(async (fromEventId: string, instruction: string) => {
+    const client = clientRef.current;
+    const id = activeRef.current;
+    if (!client || !id) return;
+    try {
+      const got = await client.replayStart(id, fromEventId, instruction);
+      dispatch({ type: "replay/start", record: got.record, diff: got.diff ?? null });
+    } catch (e) {
+      dispatch({ type: "error", message: `replay start failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  /** The open branch, read through a ref so the replay callbacks do not re-bind per event. */
+  const replayRef = useRef(state.replay);
+  replayRef.current = state.replay;
+  const openReplayId = useCallback(
+    (replayId?: string) => replayId ?? replayRef.current.record?.replay_id,
+    [],
+  );
+
+  /**
+   * §34: re-read one branch. The server answers `writable`/`readonly_reason` alongside the
+   * record precisely because the record alone cannot say whether the trunk has absorbed the
+   * branch, so the panel quotes them instead of deriving its own verdict.
+   */
+  const checkReplay = useCallback(async (replayId?: string) => {
+    const client = clientRef.current;
+    const id = activeRef.current;
+    const target = openReplayId(replayId);
+    if (!client || !id || !target) return;
+    try {
+      const got = await client.replayStatus(id, target);
+      dispatch({ type: "replay/status", status: got });
+    } catch (e) {
+      dispatch({ type: "error", message: `replay status failed: ${rpcMessageOf(e)}` });
+    }
+  }, [openReplayId]);
+
+  const diffReplay = useCallback(
+    async (target?: { branch?: string; replayId?: string }) => {
+      const client = clientRef.current;
+      const id = activeRef.current;
+      if (!client || !id) return;
+      const record = replayRef.current.record;
+      // Either spelling names the same branch (§34); a promoted one is addressed by replay id,
+      // since its `branch_…` label is then just history.
+      const named =
+        target ?? (record ? { replayId: record.replay_id } : undefined);
+      if (!named) return;
+      try {
+        const got: ReplayDiffResult = await client.replayDiff(id, named);
+        dispatch({ type: "replay/diff", diff: got.diff });
+      } catch (e) {
+        dispatch({ type: "error", message: `replay diff failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [],
+  );
+
+  /**
+   * §34 / §15.2: promotion is the only way a branch enters the trunk's visible set, so this
+   * is the one replay action after which the derived reads change. The reply's record is
+   * `promoted`, which is what unlocks the branch composer as well as the archive.
+   */
+  const promoteReplay = useCallback(
+    async (replayId?: string) => {
+      const client = clientRef.current;
+      const id = activeRef.current;
+      const target = openReplayId(replayId);
+      if (!client || !id || !target) return;
+      try {
+        const got = await client.replayPromote(id, target);
+        dispatch({ type: "replay/promoted", record: got });
+        await diffReplay({ replayId: target });
+      } catch (e) {
+        dispatch({ type: "error", message: `replay promote failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [diffReplay, openReplayId],
+  );
+
+  const clearReplay = useCallback(() => {
+    dispatch({ type: "replay/clear" });
+  }, []);
+
   const disconnect = useCallback(() => {
     clientRef.current?.close();
     clientRef.current = null;
@@ -339,6 +446,11 @@ export function useHarness(): HarnessApi {
       checkGate,
       runGate,
       clearGate,
+      startReplay,
+      checkReplay,
+      diffReplay,
+      promoteReplay,
+      clearReplay,
     }),
     [
       state,
@@ -358,6 +470,11 @@ export function useHarness(): HarnessApi {
       checkGate,
       runGate,
       clearGate,
+      startReplay,
+      checkReplay,
+      diffReplay,
+      promoteReplay,
+      clearReplay,
     ],
   );
 }

@@ -23,6 +23,10 @@ import type {
   GateStatusResult,
   InboundFrame,
   ReleaseNext,
+  ReplayDiffResult,
+  ReplayPromoteResult,
+  ReplayStartResult,
+  ReplayStatusResult,
   RpcError,
   SessionEvent,
   SessionMeta,
@@ -261,8 +265,22 @@ export class HarnessClient {
   sessionList(): Promise<{ sessions: SessionMeta[] }> {
     return this.request("session/list", {});
   }
-  sessionSend(sessionId: string, text: string): Promise<{ session_id: string; streaming: boolean }> {
-    return this.request("session/send", { session_id: sessionId, text });
+  /**
+   * `session/send(session_id, text[, branch])`. `branch` is §34's way of continuing a
+   * what-if: the server resolves it to that branch's handle, and an un-promoted branch
+   * refuses with 1010 (`Codes.ReplayReadonly`) on this reply rather than in the stream.
+   */
+  sessionSend(
+    sessionId: string,
+    text: string,
+    opts?: { branch?: string },
+  ): Promise<{ session_id: string; branch: string; streaming: boolean }> {
+    const { branch } = opts ?? {};
+    return this.request("session/send", {
+      session_id: sessionId,
+      text,
+      ...(branch ? { branch } : {}),
+    });
   }
   sessionCancel(sessionId: string): Promise<{ cancelled: boolean }> {
     return this.request("session/cancel", { session_id: sessionId });
@@ -427,6 +445,63 @@ export class HarnessClient {
       ...(level ? { level } : {}),
       ...(limit !== undefined ? { limit } : {}),
     });
+  }
+
+  /**
+   * §34 `replay/start(session_id, from_event_id, new_instruction[, model])` — fork the
+   * session's history at one of its events and continue it differently on a fresh
+   * `branch_N`. The call runs the continuation to completion and answers with the record
+   * plus the 双轨迹对照; the branch stays invisible to the trunk until {@link replayPromote}.
+   *
+   * `model` is the only knob: the continuation runs through the same loop and tool pipeline
+   * that serves the trunk, so the diff measures the instruction rather than a second runtime.
+   */
+  replayStart(
+    sessionId: string,
+    fromEventId: string,
+    newInstruction: string,
+    opts?: { model?: string },
+  ): Promise<ReplayStartResult> {
+    const { model } = opts ?? {};
+    return this.request("replay/start", {
+      session_id: sessionId,
+      from_event_id: fromEventId,
+      new_instruction: newInstruction,
+      ...(model ? { model } : {}),
+    });
+  }
+  /**
+   * §34 `replay/status(session_id, replay_id)` — the record plus `writable` and
+   * `trunk_sees_branch`, so a panel can grey an input out and say why before a send is
+   * refused. An unknown id rejects with -32602 (it is a bad address, not an adjudication).
+   */
+  replayStatus(sessionId: string, replayId: string): Promise<ReplayStatusResult> {
+    return this.request("replay/status", { session_id: sessionId, replay_id: replayId });
+  }
+  /**
+   * §34 `replay/diff(session_id, branch | replay_id)` — the two trajectories after the fork,
+   * positional from the fork point, with the differing indexes and the token delta. Stable:
+   * the same session answers the same diff however the branch is named (§19 重放确定性).
+   */
+  replayDiff(
+    sessionId: string,
+    target: { branch?: string; replayId?: string },
+  ): Promise<ReplayDiffResult> {
+    const { branch, replayId } = target;
+    return this.request("replay/diff", {
+      session_id: sessionId,
+      ...(branch ? { branch } : {}),
+      ...(replayId ? { replay_id: replayId } : {}),
+    });
+  }
+  /**
+   * §34 `replay(promote)` — append `session/branch_promoted@1` on the trunk, which is the
+   * only thing that makes the branch part of the trunk's derived history and the only thing
+   * that lifts 1010. The branch's own rows are never rewritten (§34 「新提交」), so it stays
+   * addressable and diffable afterwards; promoting twice is -32602.
+   */
+  replayPromote(sessionId: string, replayId: string): Promise<ReplayPromoteResult> {
+    return this.request("replay/promote", { session_id: sessionId, replay_id: replayId });
   }
 
   /** Typed helper: subscribe to the `session/event` stream. */

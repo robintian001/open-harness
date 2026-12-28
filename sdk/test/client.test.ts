@@ -4,7 +4,7 @@
  * routing, the auth handshake, JSON-RPC error mapping and `fetchToken`.
  */
 import { describe, expect, it, vi } from "vitest";
-import { HarnessClient, fetchToken, Codes, EVENT_KINDS, rangeCovers, rangeIsEmpty, runIsOpen } from "../src/index.js";
+import { HarnessClient, fetchToken, Codes, EVENT_KINDS, branchIsReadonly, rangeCovers, rangeIsEmpty, runIsOpen } from "../src/index.js";
 import type { SocketLike } from "../src/index.js";
 
 /** A controllable fake socket that records outbound frames. */
@@ -257,9 +257,11 @@ describe("event kind surface (§17.2/§17.3, M6 PR-C + PR-D + PR-E)", () => {
     expect(EVENT_KINDS).toContain("file/change@1");
     // §33: one verification run closing — the single kind for all three verdicts.
     expect(EVENT_KINDS).toContain("gate/result@1");
+    // §34 (M6 PR-F): the promotion is an event, so the log is the only place it is recorded.
+    expect(EVENT_KINDS).toContain("session/branch_promoted@1");
     // The list mirrors `EventPayload::KINDS` in harness-core — §36.4 diffs the two
     // files, and the count is the early warning for a kind added on one side only.
-    expect(EVENT_KINDS).toHaveLength(26);
+    expect(EVENT_KINDS).toHaveLength(27);
     expect(new Set(EVENT_KINDS).size).toBe(EVENT_KINDS.length);
   });
 });
@@ -538,6 +540,175 @@ describe("gate surface (§33, M6 PR-E)", () => {
     const err2 = await unadvertised.then(() => null).catch((e) => e as { code: number });
     expect(err2?.code).toBe(-32602);
     expect(err2?.code).not.toBe(Codes.TaskGateUnmet);
+  });
+});
+
+describe("replay (§34)", () => {
+  function recordOf(over: Record<string, unknown> = {}) {
+    return {
+      replay_id: "rpl-1",
+      session_id: "s1",
+      scope: "local/default",
+      branch: "branch_1",
+      from_event_id: "evt-7",
+      from_seq: 7,
+      new_instruction: "换个写法",
+      status: "completed",
+      events: ["evt-8", "evt-9"],
+      snapshots: [7, 9],
+      created_at: 1,
+      readonly: true,
+      ...over,
+    };
+  }
+  const diffOf = {
+    branch: "branch_1",
+    from_seq: 7,
+    trunk: [{ seq: 8, kind: "assistant/message@1", summary: "sha:aaa", tokens: 12 }],
+    replay: [{ seq: 8, kind: "tool/call@1", summary: "sha:bbb", tokens: 30 }],
+    diverged_at: [0],
+    trunk_tokens: 12,
+    replay_tokens: 30,
+    promoted: false,
+  };
+
+  it("replayStart omits an unset model and reports the branch it wrote", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.replayStart("s1", "evt-7", "换个写法");
+    const req = sock.lastRequest();
+    expect(req.method).toBe("replay/start");
+    // No `model` key: an absent override means "the trunk's own model", and sending `null`
+    // would make the record's `model` field ambiguous.
+    expect(req.params).toEqual({
+      session_id: "s1",
+      from_event_id: "evt-7",
+      new_instruction: "换个写法",
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        session_id: "s1",
+        replay_id: "rpl-1",
+        branch: "branch_1",
+        record: recordOf(),
+        diff: diffOf,
+      },
+    });
+    const got = await p;
+    expect(got.record.status).toBe("completed");
+    expect(got.branch).toBe("branch_1");
+    expect(got.diff.diverged_at).toEqual([0]);
+    expect(branchIsReadonly(got.record)).toBe(true);
+
+    const q = client.replayStart("s1", "evt-7", "换个模型", { model: "gpt-4o-mini" });
+    expect(sock.lastRequest().params).toEqual({
+      session_id: "s1",
+      from_event_id: "evt-7",
+      new_instruction: "换个模型",
+      model: "gpt-4o-mini",
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { record: recordOf({ model: "gpt-4o-mini" }), diff: diffOf },
+    });
+    await expect(q).resolves.toMatchObject({ record: { model: "gpt-4o-mini" } });
+  });
+
+  it("replayStatus answers writability, and a promotion releases it", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.replayStatus("s1", "rpl-1");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", replay_id: "rpl-1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: {
+        ...recordOf(),
+        trunk_sees_branch: false,
+        writable: false,
+        readonly_reason: "session s1 is on branch branch_1 and a replay branch is read-only",
+      },
+    });
+    const st = await p;
+    expect(st.writable).toBe(false);
+    expect(st.trunk_sees_branch).toBe(false);
+    expect(st.readonly_reason).toContain("read-only");
+
+    const q = client.replayPromote("s1", "rpl-1");
+    expect(sock.lastRequest().method).toBe("replay/promote");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", replay_id: "rpl-1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { ...recordOf({ status: "promoted", readonly: false }), writable: true, trunk_events: 12 },
+    });
+    const promoted = await q;
+    expect(promoted.writable).toBe(true);
+    expect(branchIsReadonly(promoted)).toBe(false);
+  });
+
+  it("replayDiff names a branch either way, never both", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const byBranch = client.replayDiff("s1", { branch: "branch_1" });
+    expect(sock.lastRequest().method).toBe("replay/diff");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", branch: "branch_1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { session_id: "s1", diff: diffOf },
+    });
+    await expect(byBranch).resolves.toMatchObject({ diff: { promoted: false } });
+
+    const byId = client.replayDiff("s1", { replayId: "rpl-1" });
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", replay_id: "rpl-1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { session_id: "s1", diff: diffOf },
+    });
+    await expect(byId).resolves.toMatchObject({ diff: { replay_tokens: 30, trunk_tokens: 12 } });
+  });
+
+  it("keeps 1010 apart from 1007, and sends a branch only when one is named (§24.2)", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    expect(Codes.ReplayReadonly).toBe(1010);
+    const plain = client.sessionSend("s1", "hi");
+    expect(sock.lastRequest().params).toEqual({ session_id: "s1", text: "hi" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { session_id: "s1", branch: "main", streaming: true },
+    });
+    await expect(plain).resolves.toMatchObject({ branch: "main" });
+
+    const onBranch = client.sessionSend("s1", "继续改", { branch: "branch_1" });
+    expect(sock.lastRequest().params).toEqual({
+      session_id: "s1",
+      text: "继续改",
+      branch: "branch_1",
+    });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      error: { code: Codes.ReplayReadonly, message: "replay branch is read-only" },
+    });
+    const err = await onBranch.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.ReplayReadonly);
+    // A busy session is somebody else's turn; a read-only branch is this caller's address.
+    expect(err?.code).not.toBe(Codes.Busy);
   });
 });
 

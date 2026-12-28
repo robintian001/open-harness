@@ -259,6 +259,20 @@ pub trait SessionPersistence: Send + Sync {
         None
     }
 
+    /// §34 / §15.3: the replay-snapshot table sharing this backend. `None` = this store
+    /// keeps no `replay_snapshots` rows, and the caller materializes every replay start
+    /// point from the log — the §15.2 step 2 fallback, which is correct and merely slower.
+    fn snapshot_store(&self) -> Option<Arc<dyn crate::replay::SnapshotStore>> {
+        None
+    }
+
+    /// §34: the `replays` registry sharing this backend, so `replay/status` and
+    /// `replay/promote` can find a branch created by an earlier request — possibly from an
+    /// earlier process. `None` = records live only in this process.
+    fn replay_store(&self) -> Option<Arc<dyn crate::replay::ReplayStore>> {
+        None
+    }
+
     /// Events with `seq > after_seq` in ascending order, capped at `limit`.
     async fn read(
         &self,
@@ -326,6 +340,9 @@ pub struct InMemoryPersistence {
     /// with the same lifetime as its log, so an embedder on memory keeps the §33
     /// behaviour instead of losing the durable half of it.
     gates: Arc<crate::gate::InMemoryGateStore>,
+    /// §34 / §15.3: the snapshot and replay registries, on the same lifetime rule.
+    snapshots: Arc<crate::replay::InMemorySnapshotStore>,
+    replays: Arc<crate::replay::InMemoryReplayStore>,
 }
 
 #[derive(Debug, Default)]
@@ -348,6 +365,16 @@ impl InMemoryPersistence {
     /// The §33 verification-run table behind this store, for test assertions.
     pub fn gate_rows(&self) -> Arc<crate::gate::InMemoryGateStore> {
         self.gates.clone()
+    }
+
+    /// The §15.3 snapshot table behind this store, for test assertions.
+    pub fn snapshot_rows(&self) -> Arc<crate::replay::InMemorySnapshotStore> {
+        self.snapshots.clone()
+    }
+
+    /// The §34 replay registry behind this store, for test assertions.
+    pub fn replay_rows(&self) -> Arc<crate::replay::InMemoryReplayStore> {
+        self.replays.clone()
     }
 
     /// Total events persisted across all sessions (test assertion helper).
@@ -526,6 +553,14 @@ impl SessionPersistence for InMemoryPersistence {
 
     fn gate_store(&self) -> Option<Arc<dyn crate::gate::GateStore>> {
         Some(self.gates.clone())
+    }
+
+    fn snapshot_store(&self) -> Option<Arc<dyn crate::replay::SnapshotStore>> {
+        Some(self.snapshots.clone())
+    }
+
+    fn replay_store(&self) -> Option<Arc<dyn crate::replay::ReplayStore>> {
+        Some(self.replays.clone())
     }
 }
 

@@ -624,6 +624,19 @@ impl SessionPersistence for SqlitePersistence {
     fn gate_store(&self) -> Option<Arc<dyn harness_core::gate::GateStore>> {
         Some(Arc::new(self.gate_index()))
     }
+
+    /// §15.3: the snapshot cache lives next to the log it is a fold of, so §15.2 step 2 can
+    /// discard a row that no longer verifies and rebuild it from the same connection.
+    fn snapshot_store(&self) -> Option<Arc<dyn harness_core::replay::SnapshotStore>> {
+        Some(Arc::new(self.snapshot_cache()))
+    }
+
+    /// §34: a replay record is the addressing of a branch, and a branch is a set of `events`
+    /// rows — splitting the two across databases would make `replay/promote` a distributed
+    /// transaction for no benefit.
+    fn replay_store(&self) -> Option<Arc<dyn harness_core::replay::ReplayStore>> {
+        Some(Arc::new(self.replay_registry()))
+    }
 }
 
 /// §14.3 / §22.1: armed checkpoints live in the same database as the log they
@@ -735,6 +748,16 @@ impl SqlitePersistence {
     /// §33: the verification-run table over the same database.
     pub fn gate_index(&self) -> crate::gate::SqliteGateStore {
         crate::gate::SqliteGateStore::from_pool(self.pool.clone())
+    }
+
+    /// §15.3: the `replay_snapshots` table over the same database.
+    pub fn snapshot_cache(&self) -> crate::replay::SqliteSnapshotStore {
+        crate::replay::SqliteSnapshotStore::from_pool(self.pool.clone())
+    }
+
+    /// §34: the `replays` registry over the same database.
+    pub fn replay_registry(&self) -> crate::replay::SqliteReplayStore {
+        crate::replay::SqliteReplayStore::from_pool(self.pool.clone())
     }
 }
 

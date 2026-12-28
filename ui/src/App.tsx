@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useHarness } from "./useHarness";
-import { activeEvents, attributionFocus, openApprovals, recentChanges, recentGateResults, waitingCheckpoint } from "./state";
+import { activeEvents, attributionFocus, openApprovals, recentChanges, recentGateResults, recentPromotions, replayIsReadonly, waitingCheckpoint } from "./state";
 import {
   ApprovalPanel,
   AttributionPanel,
@@ -8,6 +8,7 @@ import {
   EventStreamPanel,
   GatePanel,
   LoginPanel,
+  ReplayPanel,
   SessionListPanel,
   ToolsPanel,
 } from "./components";
@@ -30,8 +31,16 @@ export default function App() {
     checkGate,
     runGate,
     clearGate,
+    startReplay,
+    checkReplay,
+    diffReplay,
+    promoteReplay,
+    clearReplay,
   } = useHarness();
   const [draft, setDraft] = useState("");
+  // The trace row a replay was asked for, kept here so the two panels can share it without
+  // either one owning the selection (§34).
+  const [replaySeed, setReplaySeed] = useState<string | null>(null);
 
   const onSend = async () => {
     const text = draft.trim();
@@ -84,6 +93,7 @@ export default function App() {
           canSend={canSend}
           focusSeq={attributionFocus(state)}
           onAsk={(file, line) => void askWhoChanged(file, line)}
+          onReplayFrom={(eventId) => setReplaySeed(eventId)}
         />
         <ToolsPanel tools={state.tools} />
         <ApprovalPanel approvals={openApprovals(state)} onRespond={(id, v) => void respondApproval(id, v)} />
@@ -105,6 +115,33 @@ export default function App() {
           onCheck={(taskId) => void checkGate(taskId)}
           onRun={(taskId, level) => void runGate(taskId, level)}
           onClear={() => clearGate()}
+        />
+        <ReplayPanel
+          record={state.replay.record}
+          diff={state.replay.diff}
+          promotions={recentPromotions(state)}
+          readonly={replayIsReadonly(state)}
+          readonlyReason={state.replay.readonlyReason}
+          seed={replaySeed}
+          onReplay={(fromEventId, instruction) => {
+            void startReplay(fromEventId, instruction);
+            setReplaySeed(null);
+          }}
+          onDiff={() => {
+            // A running branch is still growing, so a re-diff re-reads the status too
+            // rather than showing a stale trajectory pair (§34).
+            void diffReplay();
+            void checkReplay();
+          }}
+          onPromote={() => void promoteReplay()}
+          onContinue={(text) => {
+            const branch = state.replay.record?.branch;
+            if (branch) void sendText(text, branch);
+          }}
+          onClear={() => {
+            clearReplay();
+            setReplaySeed(null);
+          }}
         />
       </div>
     </main>

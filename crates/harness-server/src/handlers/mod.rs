@@ -11,6 +11,7 @@ pub mod attribution;
 pub mod checkpoint;
 pub mod event;
 pub mod gate;
+pub mod replay;
 pub mod session;
 pub mod tool;
 
@@ -143,6 +144,13 @@ async fn route(
         "gate/run" => gate::run(state, scope, params).await,
         "gate/status" => gate::status(state, scope, params).await,
         "gate/list" => gate::list(state, scope, params).await,
+        // §24.1 replay group: fork a session's history and continue it differently (§34).
+        // `start` writes a branch's worth of events and `promote` changes what every later
+        // reader sees, so both are actions; `status` and `diff` are reads.
+        "replay/start" => replay::start(state, scope, params).await,
+        "replay/status" => replay::status(state, scope, params).await,
+        "replay/diff" => replay::diff(state, scope, params).await,
+        "replay/promote" => replay::promote(state, scope, params).await,
         "health/ping" => admin::ping().await,
         "config/get" => admin::config(state).await,
         _ => Err(ErrorObject::new(
@@ -187,6 +195,10 @@ fn audit_kind(method: &str) -> Option<&'static str> {
         // §33: running a CI command against the workspace is an action, whatever its
         // verdict — a red gate is still a command that ran.
         "gate/run" => kinds::GATE_RUN,
+        // §34: a what-if costs tokens and appends a branch's events even when the turn
+        // fails, and promoting one rewrites what every later reader derives.
+        "replay/start" => kinds::REPLAY_START,
+        "replay/promote" => kinds::REPLAY_PROMOTE,
         _ => return None,
     })
 }
@@ -245,6 +257,10 @@ fn audit_payload(method: &str, target: &str, result: Option<&Json>) -> Json {
             "verification_id",
             "task_id",
             "level",
+            // §34: which branch, and which what-if asked for it — without the pair a chain
+            // row says "a replay happened" and nothing about which one joined the trunk.
+            "replay_id",
+            "branch",
         ] {
             if let Some(v) = r.get(key) {
                 p.insert(key.into(), v.clone());
@@ -267,6 +283,7 @@ pub fn request_target(params: &Json) -> String {
         "checkpoint_id",
         "approval_id",
         "verification_id",
+        "replay_id",
     ]
     .iter()
     .find_map(|k| string_field(params, k))

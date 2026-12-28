@@ -226,6 +226,22 @@ fn summarize(payload: &EventPayload) -> String {
             p.duration_ms,
             p.verification_id,
         ),
+        // §34: a branch joining the trunk. The seq window is the line a reader needs — the
+        // branch's own events stay on their `branch` value, so the promotion is the only frame
+        // that says which range became trunk history.
+        EventPayload::BranchPromoted(p) => format!(
+            "session/branch_promoted@1 branch={} seq {}..{} ({} events){} run={}",
+            p.branch.as_str(),
+            p.fork_seq,
+            p.through_seq,
+            p.branch_events,
+            if p.superseded.is_empty() {
+                String::new()
+            } else {
+                format!(" supersedes={}", p.superseded.len())
+            },
+            p.replay_id,
+        ),
         EventPayload::SessionEndSeed(p) => format!(
             "session/end-seed@1  {} last_seq={}{}",
             p.seed_ref.reason.as_str(),
@@ -277,10 +293,13 @@ fn truncate(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
     use harness_core::event::payload::{
-        CheckpointHitPayload, CheckpointNext, CheckpointTransition, GateResultPayload, GateVerdict,
+        BranchPromotedPayload, CheckpointHitPayload, CheckpointNext, CheckpointTransition,
+        GateResultPayload, GateVerdict,
     };
     use harness_core::gate::{GateKind, GateLevel, TestFailure};
-    use harness_core::ids::{ActorId, CheckpointId, EventId, TaskId, VerificationId};
+    use harness_core::ids::{
+        ActorId, BranchId, CheckpointId, EventId, ReplayId, TaskId, VerificationId,
+    };
 
     fn hit(transition: CheckpointTransition, next: Option<CheckpointNext>) -> String {
         summarize(&EventPayload::CheckpointHit(CheckpointHitPayload {
@@ -355,5 +374,42 @@ mod tests {
             "a skipped run must not claim a failure count: {skipped}"
         );
         assert!(gate(GateVerdict::Passed, vec![]).contains("passed in 12ms"));
+    }
+
+    /// §34: a promotion line has to state the window it absorbed and whether anything was
+    /// archived, because those are the two facts a reader cannot recover from the branch's own
+    /// rows — those keep their `branch` value after the merge.
+    #[test]
+    fn a_promotion_line_states_what_joined_the_trunk() {
+        let line = summarize(&EventPayload::BranchPromoted(BranchPromotedPayload {
+            replay_id: ReplayId::new(),
+            branch: BranchId::replay(2),
+            from_event_id: EventId::new(),
+            fork_seq: 7,
+            through_seq: 19,
+            branch_events: 12,
+            superseded: vec![BranchId::replay(1)],
+        }));
+        assert!(
+            line.starts_with("session/branch_promoted@1 branch=branch_2 seq 7..19"),
+            "{line}"
+        );
+        assert!(line.contains("(12 events)"), "{line}");
+        assert!(line.contains("supersedes=1"), "{line}");
+        assert!(line.contains(" run=rpl"), "{line}");
+
+        let alone = summarize(&EventPayload::BranchPromoted(BranchPromotedPayload {
+            replay_id: ReplayId::new(),
+            branch: BranchId::replay(1),
+            from_event_id: EventId::new(),
+            fork_seq: 3,
+            through_seq: 5,
+            branch_events: 2,
+            superseded: vec![],
+        }));
+        assert!(
+            !alone.contains("supersedes="),
+            "a branch that joined alone must not report an archive: {alone}"
+        );
     }
 }

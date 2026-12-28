@@ -14,6 +14,7 @@ use harness_core::event_bus::EventBus;
 use harness_core::gate::GateRunner;
 use harness_core::ids::{ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
+use harness_core::replay::ReplayRunner;
 use harness_core::session::manager::SessionManager;
 use harness_security::ApprovalEngine;
 use harness_telemetry::metrics::Metrics;
@@ -26,6 +27,11 @@ pub struct ServerState {
     /// clone a receiver without walking back through the manager.
     pub bus: Arc<EventBus>,
     pub engine: Arc<AgentLoop>,
+    /// §34: what continues a forked branch. The builder binds it to [`Self::engine`], so the
+    /// trunk and its replay branches are produced by one runtime with one tool pipeline —
+    /// which is the only reason a `replay/diff` is a comparison rather than two unrelated
+    /// traces. A host injects a scripted runner to make the branch deterministic.
+    pub replays: Arc<dyn ReplayRunner>,
     pub registry: Arc<ToolRegistry>,
     /// The tool pipeline owner, so `tools/call` can drive it directly without
     /// going through the agent loop's step logic (§24 `tools/call`).

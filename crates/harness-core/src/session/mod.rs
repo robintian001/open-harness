@@ -55,10 +55,10 @@ pub struct Session {
     compaction: Option<Arc<dyn CompactionResolver>>,
     /// Held for the duration of one turn; a failed `try_lock` is the BUSY
     /// signal (§24.2 1007) rather than a queue.
-    turn_lock: tokio::sync::Mutex<()>,
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
     /// Token of the turn that currently holds the slot, so another task — or
     /// the CLI's `session cancel` — can ask it to stop (§22 cancel edge).
-    active_cancel: std::sync::Mutex<Option<CancellationToken>>,
+    active_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
     /// Live fan-out channel, decoupled from the durable log (§5.1). Shared
     /// across sessions by the [`SessionManager`](manager::SessionManager) so a
     /// server has a single broadcast point; a standalone session owns one.
@@ -76,6 +76,17 @@ pub struct Session {
     /// so a task cannot enter `running` while an upstream level is red (§33's
     /// precondition reading) and a `gate/run` has one place to land its verdicts.
     gates: GateRecorder,
+    /// §34: the branch this handle writes to and reads as. `main` for an ordinary session;
+    /// a replay handle names its `branch_N`, and that value is what lands in the §17.1
+    /// envelope's `branch` column for everything the handle appends.
+    branch: BranchId,
+    /// §34: the seq the branch forked at. `u64::MAX` for the trunk, which sees every
+    /// unpromoted-but-promoted branch it absorbed and nothing else.
+    fork_seq: u64,
+    /// §34: a replay branch is read-only until it is promoted, so a write through such a
+    /// handle is refused with [`CoreError::ReplayReadonly`] (RPC 1010) rather than silently
+    /// joining the trunk.
+    readonly: bool,
 }
 
 impl Session {
@@ -93,12 +104,15 @@ impl Session {
             scope,
             store,
             compaction: None,
-            turn_lock: tokio::sync::Mutex::new(()),
-            active_cancel: std::sync::Mutex::new(None),
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_cancel: Arc::new(std::sync::Mutex::new(None)),
             bus: Arc::new(EventBus::with_default_capacity()),
             attribution: std::sync::Mutex::new(None),
             changes,
             gates,
+            branch: BranchId::main(),
+            fork_seq: u64::MAX,
+            readonly: false,
         })
     }
 
@@ -118,12 +132,15 @@ impl Session {
             scope,
             store,
             compaction: None,
-            turn_lock: tokio::sync::Mutex::new(()),
-            active_cancel: std::sync::Mutex::new(None),
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_cancel: Arc::new(std::sync::Mutex::new(None)),
             bus,
             attribution: std::sync::Mutex::new(None),
             changes,
             gates,
+            branch: BranchId::main(),
+            fork_seq: u64::MAX,
+            readonly: false,
         })
     }
 
@@ -212,7 +229,14 @@ impl Session {
         payload: EventPayload,
         draft: &EventDraft,
     ) -> Result<SessionEvent> {
-        let effective = draft.or(&self.attribution_draft());
+        // §34: a read-only branch cannot be written through, no matter which entry point
+        // the caller came from — one check here is what keeps `tools/call`, `session/send`
+        // and a stray `append` from each inventing their own answer to 1010.
+        self.ensure_writable()?;
+        let mut effective = draft.or(&self.attribution_draft());
+        if effective.branch.is_none() && self.branch != BranchId::main() {
+            effective.branch = Some(self.branch.clone());
+        }
         let ev = self
             .store
             .append(self.id, &self.scope, payload, &effective)
@@ -569,9 +593,135 @@ impl Session {
         Ok(loaded + self.gates.hydrate_from_log(&events))
     }
 
-    /// Every persisted event, oldest first.
+    /// Every persisted event, oldest first — the raw log, branches included.
     pub async fn read_all(&self) -> Result<Vec<SessionEvent>> {
         self.store.read(self.id, 0, None).await
+    }
+
+    /// §34: the branch this handle speaks for (`main` unless it is a replay handle).
+    pub fn branch(&self) -> BranchId {
+        self.branch.clone()
+    }
+
+    /// §34: whether this handle is the trunk.
+    pub fn is_main(&self) -> bool {
+        self.branch == BranchId::main()
+    }
+
+    /// §34: the seq this branch forked at (`u64::MAX` on the trunk).
+    pub fn fork_seq(&self) -> u64 {
+        self.fork_seq
+    }
+
+    /// §34: a branch handle that has not been promoted refuses writes (RPC 1010).
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// The single sentence behind 1010 (§24.2), so no caller paraphrases it.
+    pub fn ensure_writable(&self) -> Result<()> {
+        if self.readonly {
+            return Err(CoreError::ReplayReadonly(format!(
+                "session {} is on branch {} and a replay branch is read-only until it is \
+                 promoted (§34)",
+                self.id, self.branch
+            )));
+        }
+        Ok(())
+    }
+
+    /// §34: a second handle over the same session bound to `branch`.
+    ///
+    /// Deliberately shares the store, the bus and — the part that matters — the turn slot,
+    /// so a replay running on a branch still occupies the session's single turn (§7-2) and
+    /// cannot interleave with a live turn on the trunk. The attribution / gate recorders are
+    /// re-bound to the same tables rather than cloned, because both read the branch off the
+    /// rows they were given (§32/§33's `branch` column).
+    pub fn for_branch(&self, branch: BranchId, fork_seq: u64, readonly: bool) -> Session {
+        Session {
+            id: self.id,
+            scope: self.scope.clone(),
+            store: Arc::clone(&self.store),
+            compaction: self.compaction.clone(),
+            turn_lock: Arc::clone(&self.turn_lock),
+            active_cancel: Arc::clone(&self.active_cancel),
+            bus: Arc::clone(&self.bus),
+            attribution: std::sync::Mutex::new(
+                *self.attribution.lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            changes: Self::bind_attribution(self.id, &self.scope, &self.store),
+            gates: Self::bind_gates(self.id, &self.scope, &self.store),
+            branch,
+            fork_seq,
+            readonly,
+        }
+    }
+
+    /// §34: the branches the trunk has already absorbed, straight off the log — a promotion
+    /// is an event, so there is no second place for the answer to disagree with.
+    pub async fn promoted_branches(&self) -> Result<Vec<BranchId>> {
+        Ok(crate::replay::promoted_branches(
+            &self.store.read(self.id, 0, None).await?,
+        ))
+    }
+
+    /// §34: this handle's view of the log — its own events plus the fork prefix (a branch)
+    /// or the trunk plus everything promoted into it. Every derived reading of a session
+    /// goes through here, which is what keeps a replay's steps out of the trunk's history.
+    pub async fn visible_events(&self) -> Result<Vec<SessionEvent>> {
+        let all = self.store.read(self.id, 0, None).await?;
+        let promoted = if self.is_main() {
+            crate::replay::promoted_branches(&all)
+        } else {
+            Vec::new()
+        };
+        Ok(all
+            .into_iter()
+            .filter(|ev| crate::replay::visible_to(&self.branch, self.fork_seq, &promoted, ev))
+            .collect())
+    }
+
+    /// §34: only what this handle itself wrote, which is what a branch's step list is.
+    pub async fn branch_events(&self) -> Result<Vec<SessionEvent>> {
+        Ok(self
+            .store
+            .read(self.id, 0, None)
+            .await?
+            .into_iter()
+            .filter(|ev| ev.branch == self.branch)
+            .collect())
+    }
+
+    /// §15.3: the snapshot body for this handle's view up to `seq` — the same fold a cold
+    /// reader performs, which is the equality §19's snapshot consistency test asserts.
+    pub async fn snapshot_state_at(&self, up_to: u64) -> Result<crate::replay::SnapshotState> {
+        let rows: Vec<SessionEvent> = self
+            .visible_events()
+            .await?
+            .into_iter()
+            .filter(|ev| ev.seq <= up_to)
+            .collect();
+        let history = events_to_history_with(&rows, self.compaction.as_deref());
+        Ok(crate::replay::SnapshotState::new(
+            history.clone(),
+            u64::from(estimate_history_tokens(&history)),
+        ))
+    }
+
+    /// §34: append the promotion decision on the trunk. Kept separate from `append_draft`
+    /// because the promotion of a branch is written *by the trunk*, and a branch handle —
+    /// writable or not — must not be able to announce its own promotion.
+    pub async fn append_branch_promoted(
+        &self,
+        payload: crate::event::payload::BranchPromotedPayload,
+    ) -> Result<SessionEvent> {
+        if !self.is_main() {
+            return Err(CoreError::Replay(format!(
+                "a promotion is written by the trunk, not by branch {}",
+                self.branch
+            )));
+        }
+        self.append(EventPayload::BranchPromoted(payload)).await
     }
 
     /// Events with `seq > after_seq`.
@@ -668,6 +818,12 @@ impl Session {
 
     /// Claim the right to run a turn, or `None` if one is already running.
     pub fn try_begin_turn(&self) -> Option<TurnGuard<'_>> {
+        // §34: a read-only branch does not get a turn at all — reporting `None` keeps the
+        // shape this function already has ("somebody else is talking"), and the RPC path
+        // uses [`Session::begin_turn`] where the caller needs the 1010 sentence.
+        if self.readonly {
+            return None;
+        }
         self.turn_lock.try_lock().ok().map(|guard| TurnGuard {
             _guard: guard,
             session: self,
@@ -677,6 +833,7 @@ impl Session {
     /// Same as [`Session::try_begin_turn`] but reports
     /// [`CoreError::Busy`] instead of `None`.
     pub async fn begin_turn(&self) -> Result<TurnGuard<'_>> {
+        self.ensure_writable()?;
         self.turn_lock
             .try_lock()
             .map(|guard| TurnGuard {
@@ -744,7 +901,11 @@ impl Session {
     /// ([`events_to_history`]). A reader can therefore check completeness and
     /// reproduce the conversation without a database (§19 snapshot consistency).
     pub async fn export_jsonl_sealed(&self, reason: EndSeedReason) -> Result<Vec<u8>> {
-        let events = self.read_all().await?;
+        // §34: an archive is a derived reading of the session, so it goes through the same
+        // visible-set rule as the history — a trunk export carries the trunk's story plus the
+        // branches that were promoted into it, and never somebody's private what-if. The seal
+        // below therefore hashes exactly what the frames in this file fold to.
+        let events = self.visible_events().await?;
         let mut bytes = Vec::new();
         for ev in &events {
             bytes.extend(frame::encode_line(ev).map_err(CoreError::Frame)?);
@@ -773,6 +934,12 @@ impl Session {
     /// watermark is usable; otherwise replays from seq 0 and refreshes the
     /// cache.
     pub async fn derive_history(&self) -> Result<Vec<ChatMessage>> {
+        if !self.is_main() {
+            // §34: a branch's history is its fork prefix plus its own steps, and the cached
+            // projection belongs to the trunk (`session_projection` is keyed by session, not
+            // by branch). So a branch is always a cold fold, and never writes the cache.
+            return Ok(self.replay(&self.visible_events().await?));
+        }
         let latest = self.store.latest_seq(self.id).await?;
         let cached = self.store.projection(self.id).await?;
         let watermark = cached.as_ref().map(|p| p.up_to_seq).unwrap_or(0);
@@ -785,7 +952,16 @@ impl Session {
             return self.rebuild_projection().await;
         }
 
-        let tail = self.store.read(self.id, watermark, None).await?;
+        let raw_tail = self.store.read(self.id, watermark, None).await?;
+        // §34: anything in the tail that is not the trunk's own — a replay branch's step, or
+        // a promotion that just moved a branch into the trunk's view — changes which rows the
+        // cache folded, so an incremental fold would be folding a different stream. Cold path.
+        if raw_tail.iter().any(|ev| {
+            ev.branch != BranchId::main() || matches!(ev.payload, EventPayload::BranchPromoted(_))
+        }) {
+            return self.rebuild_projection().await;
+        }
+        let tail = raw_tail;
         // A compaction sitting past the watermark has not been folded in yet,
         // and applying it needs per-message provenance an incremental fold
         // cannot carry — so it takes the full-replay path. An end seed does too:
@@ -820,7 +996,7 @@ impl Session {
     /// on message positions, so the loop needs this mapping to write the event.
     /// Always a cold replay — provenance is not something a cached fold keeps.
     pub async fn derive_history_provenance(&self) -> Result<(Vec<ChatMessage>, Vec<u64>)> {
-        let events = self.store.read(self.id, 0, None).await?;
+        let events = self.visible_events().await?;
         let (history, seqs) = events_to_history_provenance(&events, self.compaction.as_deref());
         let latest = events.last().map(|e| e.seq).unwrap_or(0);
         // A closed log caches the boundary, not the end: keeping the watermark at the
@@ -833,7 +1009,9 @@ impl Session {
             .map(|ev| ev.seq)
             .unwrap_or(latest);
         let projection = Projection::of(watermark, history.clone());
-        self.store.save_projection(self.id, &projection).await?;
+        if self.is_main() {
+            self.store.save_projection(self.id, &projection).await?;
+        }
         Ok((history, seqs))
     }
 

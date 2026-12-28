@@ -10,9 +10,10 @@ use sqlx::Row;
 
 use harness_core::error::{CoreError, Result};
 
-/// Version 1: the four M2 tables (§5.4). `replay_snapshots` is created now but
-/// only written from M7/M8 (§15.1) — having the table exist keeps the schema
-/// stable across those milestones.
+/// Version 1: the four M2 tables (§5.4). `replay_snapshots` is created here and written
+/// from M6 PR-F (§15.1 / §15.3) — having the table exist keeps the schema stable across
+/// those milestones; `crate::replay::SqliteSnapshotStore` is the writer that waited for the
+/// engine to have a fork point to snapshot.
 const V1_EVENTS: &str = r#"
 CREATE TABLE IF NOT EXISTS events(
   session_id TEXT NOT NULL,
@@ -207,6 +208,38 @@ CREATE INDEX IF NOT EXISTS idx_verification_task ON verification_runs(session_id
 CREATE INDEX IF NOT EXISTS idx_verification_trace ON verification_runs(session_id, trace_event_id);
 "#;
 
+/// §34 `replays`: one row per branch replay, the durable record of a what-if.
+///
+/// The events themselves need no new table — a branch is a value of §17.1's `branch` column,
+/// which is what keeps the log append-only (§17) and lets a promoted trajectory still be
+/// replayed on its own branch. What has to outlive the process is the *addressing*: a client
+/// holding a `replay_id` from before a restart must still be able to ask `replay/status`,
+/// `replay/diff` and `replay/promote`, and `replay/promote` in particular must not be able to
+/// promote a branch this session never registered. `events_json` / `snapshots_json` are the
+/// record's own lists (§34's `ReplayResult::events`, §15.3's per-branch seqs); both are
+/// re-derivable from the log, so they are convenience rather than truth.
+const V12_REPLAYS: &str = r#"
+CREATE TABLE IF NOT EXISTS replays(
+  replay_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  from_event_id TEXT NOT NULL,
+  from_seq INTEGER NOT NULL,
+  new_instruction TEXT NOT NULL,
+  model TEXT,
+  status TEXT NOT NULL,
+  events_json TEXT NOT NULL DEFAULT '[]',
+  snapshots_json TEXT NOT NULL DEFAULT '[]',
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  readonly INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_replays_session ON replays(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_replays_branch ON replays(session_id, branch);
+"#;
+
 /// Every migration, newest last. Adding a statement here is the whole cost of
 /// a schema change; `migrate` applies only what a database has not seen.
 pub const MIGRATIONS: &[&str] = &[
@@ -221,6 +254,7 @@ pub const MIGRATIONS: &[&str] = &[
     V9_ATTRIBUTION,
     V10_ATTRIBUTION_CHECKPOINT,
     V11_VERIFICATION_RUNS,
+    V12_REPLAYS,
 ];
 
 /// The step that adds `events.event_id`, i.e. the one [`PostMigration`] backfills

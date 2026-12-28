@@ -116,6 +116,10 @@ jobs:
       # Both names go after `--`: libtest takes multiple positional filters, while
       # `cargo test` only accepts a single TESTNAME before it.
       - run: cargo test --release -p harness-persist --test gate -- gate_l0_under_100ms gate_l1_startup_under_5s --nocapture
+      # §20 / §34 · §15.3 (M6 PR-F): a branch replay reaches its first event under 2 s, a
+      # 双轨迹 diff over 10⁴+10⁴ steps under 500 ms, and one snapshot save under 200 ms.
+      # Release build only — the budget is meaningless in debug (`budget()` relaxes it there).
+      - run: cargo test --release -p harness-persist --test replay -- snapshot_save_under_200ms replay_start_under_2s replay_diff_under_500ms --nocapture
 
   deny:
     name: cargo-deny
