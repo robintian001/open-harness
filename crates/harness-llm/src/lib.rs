@@ -55,3 +55,11 @@ pub fn mock_with_script(script: Vec<Vec<ChatChunk>>) -> Arc<dyn LlmAdapter> {
 pub fn mock_fs_read(path: impl Into<String>, content: impl Into<String>) -> Arc<dyn LlmAdapter> {
     Arc::new(MockAdapter::fs_read_scenario(path, content))
 }
+
+/// Helper: the canned §32 attribution scenario. The first turn writes `path`
+/// through `fs.write` (so the pipeline's post-process stage has a diff to
+/// attribute) and the second answers. Used by `harness-server` when
+/// `llm.mock_write` is enabled so the attribution path is demoable.
+pub fn mock_fs_write(path: impl Into<String>, content: impl Into<String>) -> Arc<dyn LlmAdapter> {
+    Arc::new(MockAdapter::fs_write_scenario(path, content))
+}

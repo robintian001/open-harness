@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { Codes, HarnessClient, fetchToken } from "@open-harness/sdk";
-import type { GateLevel, ReleaseNext, ReplayDiffResult, RpcError } from "@open-harness/sdk";
+import type { GateLevel, IntentSource, ReleaseNext, ReplayDiffResult, RpcError, TaskStatus } from "@open-harness/sdk";
 
 import {
   activeEvents,
@@ -50,6 +50,23 @@ export interface HarnessApi {
   /** §34: make the branch part of the trunk's visible set (`replay/promote`). */
   promoteReplay: (replayId?: string) => Promise<void>;
   clearReplay: () => void;
+  /** §14.1: agree a new intent (v1) in the active session (`intent/create`). */
+  createIntent: (statement: string, source?: IntentSource) => Promise<void>;
+  /** §14.1: read the session's intent chains (`intent/list`). */
+  listIntents: () => Promise<void>;
+  /** §14.1: open one intent's full revision chain (`intent/get`). */
+  selectIntent: (intentId: string) => Promise<void>;
+  /** §14.1: supersede with a new version; a stale base surfaces as a 1008, not a banner. */
+  updateIntent: (
+    intentId: string,
+    statement: string,
+    baseVersion: number,
+    source?: IntentSource,
+  ) => Promise<void>;
+  /** §14.2: read the session's tasks (`task/list`). */
+  listTasks: () => Promise<void>;
+  /** §14.2: move a task; a 1009 gate refusal leaves it pending and re-reads the list. */
+  setTaskState: (taskId: string, to: TaskStatus, reason?: string) => Promise<void>;
 }
 
 /**
@@ -418,6 +435,123 @@ export function useHarness(): HarnessApi {
     dispatch({ type: "replay/clear" });
   }, []);
 
+  /**
+   * §14.1: read every intent chain the active session has agreed to.
+   */
+  const listIntents = useCallback(async () => {
+    const client = clientRef.current;
+    const id = activeRef.current;
+    if (!client || !id) return;
+    try {
+      const got = await client.intentList(id);
+      dispatch({ type: "intent/set-list", intents: got.intents ?? [] });
+    } catch (e) {
+      dispatch({ type: "error", message: `intent list failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  const selectIntent = useCallback(async (intentId: string) => {
+    const client = clientRef.current;
+    const id = activeRef.current;
+    if (!client || !id) return;
+    try {
+      const view = await client.intentGet(id, intentId);
+      dispatch({ type: "intent/set-active", view });
+    } catch (e) {
+      dispatch({ type: "error", message: `intent get failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  const createIntent = useCallback(
+    async (statement: string, source?: IntentSource) => {
+      const client = clientRef.current;
+      const id = activeRef.current;
+      if (!client || !id) return;
+      try {
+        const got = await client.intentCreate(id, statement, source ? { source } : undefined);
+        const view = await client.intentGet(id, got.intent_id);
+        dispatch({ type: "intent/set-active", view });
+        await listIntents();
+      } catch (e) {
+        dispatch({ type: "error", message: `intent create failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [listIntents],
+  );
+
+  /**
+   * §14.1 / §24.1: append a superseding version under optimistic concurrency. A 1008 is the
+   * chain answering "your base is behind the head", not a transport failure — it goes to the
+   * panel as a rebase hint and the chain is re-read so the user sees the real head, exactly
+   * as a 1011 goes to the checkpoint gate rather than the error banner (§19).
+   */
+  const updateIntent = useCallback(
+    async (
+      intentId: string,
+      statement: string,
+      baseVersion: number,
+      source?: IntentSource,
+    ) => {
+      const client = clientRef.current;
+      const id = activeRef.current;
+      if (!client || !id) return;
+      try {
+        await client.intentUpdate(id, intentId, statement, baseVersion, source ? { source } : undefined);
+        const view = await client.intentGet(id, intentId);
+        dispatch({ type: "intent/set-active", view });
+        await listIntents();
+      } catch (e) {
+        if (rpcCodeOf(e) === Codes.IntentVersionStale) {
+          const reason = String(
+            (e as RpcError | undefined)?.message ?? "revision base is stale (1008)",
+          );
+          // Re-read first so the chain shows the real head, then post the hint: dispatching
+          // the conflict after `set-active` keeps it visible (set-active clears it), so the
+          // user sees "your base was behind v{head}" against the head they must rebase onto.
+          await selectIntent(intentId);
+          dispatch({ type: "intent/conflict", reason });
+          return;
+        }
+        dispatch({ type: "error", message: `intent update failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [listIntents, selectIntent],
+  );
+
+  const listTasks = useCallback(async () => {
+    const client = clientRef.current;
+    const id = activeRef.current;
+    if (!client || !id) return;
+    try {
+      const got = await client.taskList(id);
+      dispatch({ type: "task/set-list", tasks: got.tasks ?? [] });
+    } catch (e) {
+      dispatch({ type: "error", message: `task list failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  /**
+   * §14.2 / §33: move a task. Moving into `running` runs the gate first, so a 1009 is the
+   * DAG's answer (the task stays pending) and belongs to the panel — the list re-read shows
+   * the unchanged status rather than flashing a failure.
+   */
+  const setTaskState = useCallback(
+    async (taskId: string, to: TaskStatus, reason?: string) => {
+      const client = clientRef.current;
+      const id = activeRef.current;
+      if (!client || !id) return;
+      try {
+        await client.taskStateSet(id, taskId, to, reason ? { reason } : undefined);
+      } catch (e) {
+        if (rpcCodeOf(e) !== Codes.TaskGateUnmet) {
+          dispatch({ type: "error", message: `task state set failed: ${rpcMessageOf(e)}` });
+        }
+      }
+      await listTasks();
+    },
+    [listTasks],
+  );
+
   const disconnect = useCallback(() => {
     clientRef.current?.close();
     clientRef.current = null;
@@ -451,6 +585,12 @@ export function useHarness(): HarnessApi {
       diffReplay,
       promoteReplay,
       clearReplay,
+      createIntent,
+      listIntents,
+      selectIntent,
+      updateIntent,
+      listTasks,
+      setTaskState,
     }),
     [
       state,
@@ -475,6 +615,12 @@ export function useHarness(): HarnessApi {
       diffReplay,
       promoteReplay,
       clearReplay,
+      createIntent,
+      listIntents,
+      selectIntent,
+      updateIntent,
+      listTasks,
+      setTaskState,
     ],
   );
 }

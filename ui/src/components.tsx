@@ -3,15 +3,18 @@
  * {@link AppState}, so they render under tests with no socket. Naming stays
  * product-neutral (execution / trace / approval) rather than product-branded.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type {
   BranchDiff,
   BranchStep,
   GateLevel,
+  IntentView,
   ReleaseNext,
   ReplayRecord,
   SessionEvent,
   SessionMeta,
+  TaskStatus,
+  TaskView,
   ToolDescriptor,
   VerificationRun,
 } from "@open-harness/sdk";
@@ -30,6 +33,625 @@ import {
   type PendingApproval,
   type WaitingCheckpoint,
 } from "./state";
+
+// ---------------------------------------------------------------------------
+// Chat-first product surface: conversation rendering, inspector tabs, the
+// §14.1/§14.2 intent-task panel, and an onboarding strip. All still pure
+// functions of props derived from AppState, so they render under tests.
+// ---------------------------------------------------------------------------
+
+/** Pull the plain text out of a wire `Content` (`{type:"text",text}`) or a bare string. */
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (content && typeof content === "object") {
+    const c = content as { text?: unknown };
+    if (typeof c.text === "string") return c.text;
+  }
+  return "";
+}
+
+/** Read one payload field, which may sit under `data` or on the envelope (§17). */
+function eventField(e: SessionEvent, key: string): unknown {
+  const data = (e.data ?? {}) as Record<string, unknown>;
+  return data[key] ?? (e as unknown as Record<string, unknown>)[key];
+}
+
+// ---------------------------------------------------------------------------
+// A tiny, dependency-free Markdown renderer for assistant bubbles. It builds
+// React elements from parsed tokens (never raw HTML / dangerouslySetInnerHTML),
+// so untrusted model output cannot inject markup; links are restricted to
+// http/https/mailto so `javascript:` URLs are dropped. Supports the subset the
+// models actually emit: fenced code, inline code, bold/italic, links, ATX
+// headings, and ordered/unordered lists.
+// ---------------------------------------------------------------------------
+
+const MD_INLINE =
+  /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|(\[([^\]]+)\]\(([^)\s]+)\))/g;
+
+/** Inline pass: code, bold, italic, links. Returns keyed nodes; plain text stays raw. */
+function parseInline(text: string, keyBase: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const re = new RegExp(MD_INLINE.source, "g");
+  let last = 0;
+  let k = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) nodes.push(text.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("`")) {
+      nodes.push(
+        <code key={`${keyBase}-c${k++}`} className="md-inline-code">
+          {tok.slice(1, -1)}
+        </code>,
+      );
+    } else if (tok.startsWith("**")) {
+      nodes.push(<strong key={`${keyBase}-b${k++}`}>{parseInline(tok.slice(2, -2), `${keyBase}-b${k}`)}</strong>);
+    } else if (tok.startsWith("[")) {
+      // Group 4 is the whole `[label](url)` token; the label and url are groups 5 and 6.
+      const label = m[5] ?? "";
+      const url = m[6] ?? "";
+      if (/^(https?:|mailto:)/i.test(url)) {
+        nodes.push(
+          <a key={`${keyBase}-l${k++}`} href={url} target="_blank" rel="noopener noreferrer">
+            {parseInline(label, `${keyBase}-l${k}`)}
+          </a>,
+        );
+      } else {
+        nodes.push(...parseInline(label, `${keyBase}-ln${k++}`));
+      }
+    } else {
+      nodes.push(<em key={`${keyBase}-i${k++}`}>{parseInline(tok.slice(1, -1), `${keyBase}-i${k}`)}</em>);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+/** Block pass: fenced code, headings, lists, paragraphs. */
+export function renderMarkdown(text: string): ReactNode[] {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: ReactNode[] = [];
+  let i = 0;
+  let key = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      const buf: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1; // consume a closing fence when present
+      out.push(
+        <pre key={`mk${key++}`} className="md-code">
+          <code>{buf.join("\n")}</code>
+        </pre>,
+      );
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const level = heading[1].length;
+      const content = parseInline(heading[2], `mh${key}`);
+      if (level <= 1) out.push(<h3 key={`mh${key++}`} className="md-heading">{content}</h3>);
+      else if (level === 2) out.push(<h4 key={`mh${key++}`} className="md-heading">{content}</h4>);
+      else out.push(<h5 key={`mh${key++}`} className="md-heading">{content}</h5>);
+      i += 1;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items: ReactNode[] = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(<li key={items.length}>{parseInline(lines[i].replace(/^\s*[-*]\s+/, ""), `mu${key}-${items.length}`)}</li>);
+        i += 1;
+      }
+      out.push(<ul key={`mu${key++}`} className="md-list">{items}</ul>);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: ReactNode[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(<li key={items.length}>{parseInline(lines[i].replace(/^\s*\d+\.\s+/, ""), `mo${key}-${items.length}`)}</li>);
+        i += 1;
+      }
+      out.push(<ol key={`mo${key++}`} className="md-list">{items}</ol>);
+      continue;
+    }
+    if (line.trim() === "") {
+      i += 1;
+      continue;
+    }
+    const para: string[] = [line];
+    i += 1;
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^\s*```/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      para.push(lines[i]);
+      i += 1;
+    }
+    out.push(<p key={`mp${key++}`} className="md-p">{parseInline(para.join("\n"), `mp${key}`)}</p>);
+  }
+  return out;
+}
+
+/** Markdown body for a single assistant message. */
+export function Markdown({ text }: { text: string }) {
+  return <>{renderMarkdown(text)}</>;
+}
+
+interface ToolView {
+  name: string;
+  args: string;
+  status?: string;
+  output?: string;
+  durationMs?: number;
+}
+
+interface ConvItem {
+  key: string;
+  seq: number;
+  role: "user" | "assistant" | "tool";
+  text?: string;
+  tool?: ToolView;
+  change?: { file: string; line: number };
+}
+
+/**
+ * Fold the raw event stream into a readable conversation: user/assistant turns as
+ * bubbles, tool calls as cards (merged with their result), and file writes as an
+ * attribution affordance. Turn/step/request noise stays in the Timeline tab.
+ */
+export function buildConversation(events: SessionEvent[]): ConvItem[] {
+  const items: ConvItem[] = [];
+  const toolIndex = new Map<string, number>();
+  for (const e of events) {
+    if (e.kind === "user/message@1") {
+      const text = contentText(eventField(e, "content"));
+      if (text) items.push({ key: `u-${e.seq}`, seq: e.seq, role: "user", text });
+    } else if (e.kind === "assistant/message@1") {
+      const text = contentText(eventField(e, "content"));
+      if (text) items.push({ key: `a-${e.seq}`, seq: e.seq, role: "assistant", text });
+    } else if (e.kind === "tool/call@1") {
+      const id = String(eventField(e, "tool_call_id") ?? e.seq);
+      const raw = eventField(e, "arguments");
+      let args = "";
+      try {
+        args = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+      } catch {
+        args = String(raw ?? "");
+      }
+      toolIndex.set(id, items.length);
+      items.push({
+        key: `t-${id}`,
+        seq: e.seq,
+        role: "tool",
+        tool: { name: String(eventField(e, "tool_name") ?? "tool"), args },
+      });
+    } else if (e.kind === "tool/result@1") {
+      const id = String(eventField(e, "tool_call_id") ?? "");
+      const idx = toolIndex.get(id);
+      if (idx !== undefined && items[idx]?.tool) {
+        const status = eventField(e, "status");
+        const output = contentText(eventField(e, "output"));
+        const duration = eventField(e, "duration_ms");
+        items[idx].tool = {
+          ...items[idx].tool!,
+          status: typeof status === "string" ? status : undefined,
+          output: output || undefined,
+          durationMs: typeof duration === "number" ? duration : undefined,
+        };
+      }
+    } else {
+      const change = changeFromEvent(e);
+      if (change) {
+        items.push({
+          key: `c-${change.seq}`,
+          seq: change.seq,
+          role: "assistant",
+          change: { file: change.file, line: change.newRange.start },
+        });
+      }
+    }
+  }
+  return items;
+}
+
+function toolTone(status?: string): "passed" | "failed" | "open" {
+  if (status === "success" || status === "ok" || status === "done") return "passed";
+  if (status === "error" || status === "failed" || status === "denied") return "failed";
+  return "open";
+}
+
+function ToolCard(props: { tool: ToolView }) {
+  const [open, setOpen] = useState(false);
+  const t = props.tool;
+  const tone = toolTone(t.status);
+  return (
+    <div className={`tool-card tool-${tone}`} data-testid="tool-card">
+      <button className="tool-head" onClick={() => setOpen((v) => !v)}>
+        <span className="muted">tool</span> <code>{t.name}</code>
+        {t.status && <span className={`tool-status tool-${tone}`}>{t.status}</span>}
+        {t.durationMs !== undefined && <span className="muted">{t.durationMs}ms</span>}
+        <span className="tool-toggle">{open ? "\u25be" : "\u25b8"}</span>
+      </button>
+      {open && (
+        <div className="tool-body">
+          {t.args && (
+            <>
+              <span className="muted">args</span>
+              <pre>{t.args}</pre>
+            </>
+          )}
+          {t.output && (
+            <>
+              <span className="muted">output</span>
+              <pre>{t.output.slice(0, 2000)}</pre>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A per-message clipboard affordance. Pure client action (no RPC); in jsdom or an
+ * insecure context `navigator.clipboard` may be absent, so it flips the label
+ * optimistically and swallows the write failure rather than throwing.
+ */
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  if (!text) return null;
+  return (
+    <button
+      className="link copy-btn"
+      data-testid="copy-msg"
+      onClick={() => {
+        try {
+          void navigator.clipboard?.writeText(text);
+        } catch {
+          /* clipboard unavailable (jsdom / insecure context) — still flip the label */
+        }
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+    >
+      {copied ? "已复制" : "复制"}
+    </button>
+  );
+}
+
+/**
+ * The center column: the conversation. Renders the user's own message text (the old
+ * trace hid it), assistant replies as Markdown, tool cards, and file writes with a
+ * "who changed" affordance that drives §32 attribution.
+ */
+export function ConversationPanel(props: {
+  items: ConvItem[];
+  liveDelta: string;
+  draft: string;
+  onDraftChange: (v: string) => void;
+  onSend: () => void;
+  canSend: boolean;
+  hasSession: boolean;
+  waitingCheckpoint: boolean;
+  onAsk: (file: string, line: number) => void;
+  /** Re-send the last user turn (pure client action, no new RPC). */
+  onRetry?: () => void;
+  canRetry?: boolean;
+}) {
+  const empty = props.items.length === 0 && !props.liveDelta;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [pinned, setPinned] = useState(true);
+  // Follow new output to the bottom unless the user scrolled up to read history (§5.4).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && pinned) el.scrollTop = el.scrollHeight;
+  }, [props.items.length, props.liveDelta, pinned]);
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    setPinned(atBottom);
+  };
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      setPinned(true);
+    }
+  };
+  return (
+    <section className="panel conversation" aria-label="conversation">
+      <h2>Conversation</h2>
+      <div className="conv-scroll" ref={scrollRef} onScroll={onScroll}>
+        {empty && (
+          <p className="muted" data-testid="conv-empty">
+            {props.hasSession
+              ? "还没有消息 — 在下方输入并发送，agent 的回复与工具调用会出现在这里。"
+              : "先在左侧 New session 建一个会话，然后在这里发消息。"}
+          </p>
+        )}
+        {props.items.map((it) => {
+          if (it.role === "tool" && it.tool) return <ToolCard key={it.key} tool={it.tool} />;
+          if (it.change) {
+            return (
+              <div key={it.key} className="conv-change" data-testid="conv-change">
+                <code>
+                  {it.change.file}:{it.change.line}
+                </code>{" "}
+                <span className="muted">改动已记录</span>{" "}
+                <button
+                  className="link"
+                  data-testid="who-changed"
+                  onClick={() => props.onAsk(it.change!.file, it.change!.line)}
+                >
+                  who changed
+                </button>
+              </div>
+            );
+          }
+          return (
+            <div key={it.key} className={`bubble ${it.role}`} data-testid={`bubble-${it.role}`}>
+              <div className="bubble-head">
+                <span className="bubble-role">{it.role === "user" ? "你" : "agent"}</span>
+                <CopyButton text={it.text ?? ""} />
+              </div>
+              <div className="bubble-text">
+                {it.role === "assistant" ? <Markdown text={it.text ?? ""} /> : it.text}
+              </div>
+            </div>
+          );
+        })}
+        {props.liveDelta && (
+          <div className="bubble assistant live" data-testid="bubble-live">
+            <span className="bubble-role">agent</span>
+            <div className="bubble-text">
+              <Markdown text={props.liveDelta} />
+              <span className="typing-caret" aria-hidden="true" />
+            </div>
+          </div>
+        )}
+      </div>
+      {props.waitingCheckpoint && (
+        <p className="conv-waiting" data-testid="conv-waiting">
+          turn 停在检查点上，发送会返回 1011 — 请在右侧 Inspector 的 Checkpoint 标签放行。
+        </p>
+      )}
+      {!pinned && (
+        <button className="jump-bottom" data-testid="jump-bottom" onClick={scrollToBottom}>
+          ↓ 回到底部
+        </button>
+      )}
+      <div className="row composer">
+        <textarea
+          value={props.draft}
+          onChange={(e) => props.onDraftChange(e.target.value)}
+          placeholder={props.hasSession ? "给 agent 发消息…（Enter 发送，Shift+Enter 换行）" : "先新建会话"}
+          aria-label="compose"
+          rows={2}
+          onKeyDown={(e) => {
+            // Enter sends; Shift+Enter makes a newline; Cmd/Ctrl+Enter also sends.
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
+              e.preventDefault();
+              if (props.canSend) props.onSend();
+            }
+          }}
+        />
+        {props.onRetry && (
+          <button onClick={props.onRetry} disabled={!props.canRetry} title="重发上一条消息">
+            重试
+          </button>
+        )}
+        <button onClick={props.onSend} disabled={!props.canSend}>
+          Send
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export interface TabDef {
+  id: string;
+  label: string;
+  badge?: number;
+  content: ReactNode;
+}
+
+/** The right column: a tab strip that keeps every panel resident (no vanishing panels). */
+export function Tabs(props: { tabs: TabDef[]; active: string; onSelect: (id: string) => void }) {
+  const current = props.tabs.find((t) => t.id === props.active) ?? props.tabs[0];
+  return (
+    <div className="inspector">
+      <div className="inspector-tabs" role="tablist">
+        {props.tabs.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={t.id === current?.id}
+            className={`inspector-tab${t.id === current?.id ? " active" : ""}`}
+            onClick={() => props.onSelect(t.id)}
+          >
+            {t.label}
+            {t.badge ? <span className="tab-badge">{t.badge}</span> : null}
+          </button>
+        ))}
+      </div>
+      <div className="inspector-body">{current?.content}</div>
+    </div>
+  );
+}
+
+/**
+ * §14.1 / §14.2 orchestration surface. Intent chains are fully editable over the
+ * wire (create/list/get/update); tasks are read + `state/set` only, since there is
+ * deliberately no `task/create` over RPC (§24.1). A 1008 stale-base refusal renders
+ * as a rebase hint, not a red banner.
+ */
+export function IntentTaskPanel(props: {
+  hasSession: boolean;
+  intents: IntentView[];
+  active: IntentView | null;
+  conflict?: string | null;
+  tasks: TaskView[];
+  onCreate: (statement: string) => void;
+  onList: () => void;
+  onSelect: (intentId: string) => void;
+  onUpdate: (intentId: string, statement: string, base: number) => void;
+  onListTasks: () => void;
+  onSetTask: (taskId: string, to: TaskStatus) => void;
+}) {
+  const [newStmt, setNewStmt] = useState("");
+  const [reviseStmt, setReviseStmt] = useState("");
+  const head = props.active?.head ?? null;
+  const canRevise = Boolean(head !== null && reviseStmt.trim());
+  if (!props.hasSession) {
+    return (
+      <section className="panel intent-task" aria-label="intent-task">
+        <h2>Intent / Task</h2>
+        <p className="muted">先选一个会话。</p>
+      </section>
+    );
+  }
+  return (
+    <section className="panel intent-task" aria-label="intent-task">
+      <h2>Intent / Task</h2>
+      <div className="row">
+        <button onClick={props.onList}>Refresh intents</button>
+        <button className="ghost" onClick={props.onListTasks}>
+          Refresh tasks
+        </button>
+      </div>
+      {props.conflict && (
+        <p className="intent-conflict" data-testid="intent-conflict">
+          <code>{props.conflict}</code>
+        </p>
+      )}
+      <ul className="intent-list">
+        {props.intents.map((iv) => (
+          <li key={iv.intent_id}>
+            <button
+              className={props.active?.intent_id === iv.intent_id ? "active" : ""}
+              onClick={() => props.onSelect(iv.intent_id)}
+            >
+              {shortId(iv.intent_id)} · head v{iv.head ?? "—"} · {iv.revisions.length} rev
+            </button>
+          </li>
+        ))}
+        {props.intents.length === 0 && <li className="muted">no intents yet</li>}
+      </ul>
+      {props.active && (
+        <ol className="intent-chain" data-testid="intent-chain">
+          {props.active.revisions.map((r) => (
+            <li key={r.version}>
+              <code>v{r.version}</code>{" "}
+              <span>{r.statement}</span>{" "}
+              <span className="muted">
+                {r.source}
+                {r.supersedes !== null ? ` \u2190 v${r.supersedes}` : ""}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+      <div className="row">
+        <input
+          value={newStmt}
+          onChange={(e) => setNewStmt(e.target.value)}
+          placeholder="新意图（intent/create）"
+          aria-label="new-intent"
+        />
+        <button
+          onClick={() => {
+            const s = newStmt.trim();
+            if (!s) return;
+            props.onCreate(s);
+            setNewStmt("");
+          }}
+        >
+          Create
+        </button>
+      </div>
+      {props.active && head !== null && (
+        <div className="row">
+          <input
+            value={reviseStmt}
+            onChange={(e) => setReviseStmt(e.target.value)}
+            placeholder={`修订 v${head} → 新版本`}
+            aria-label="revise-intent"
+          />
+          <button
+            disabled={!canRevise}
+            onClick={() => {
+              const s = reviseStmt.trim();
+              if (!s || head === null) return;
+              props.onUpdate(props.active!.intent_id, s, head);
+              setReviseStmt("");
+            }}
+          >
+            Revise
+          </button>
+          <button
+            className="ghost"
+            onClick={() => props.onUpdate(props.active!.intent_id, reviseStmt.trim() || "（旧基试验）", Math.max(1, head - 1))}
+            data-testid="stale-revise"
+            title="故意用落后基触发 1008"
+          >
+            试 1008
+          </button>
+        </div>
+      )}
+      <h3>Tasks</h3>
+      <ul className="task-list">
+        {props.tasks.map((t) => (
+          <li key={t.task_id}>
+            <code>{shortId(t.task_id)}</code> {t.title}{" "}
+            <span className={`task-status task-${t.status}`}>{t.status}</span>{" "}
+            <button onClick={() => props.onSetTask(t.task_id, "running")}>→ running</button>
+            <button className="ghost" onClick={() => props.onSetTask(t.task_id, "done")}>
+              → done
+            </button>
+          </li>
+        ))}
+        {props.tasks.length === 0 && (
+          <li className="muted">no tasks（task 由 loop/子代理产生，RPC 无 task/create）</li>
+        )}
+      </ul>
+    </section>
+  );
+}
+
+/** A one-line "what do I do first" strip, shown until the user reaches a session. */
+export function OnboardingStrip(props: {
+  hasToken: boolean;
+  connected: boolean;
+  hasSession: boolean;
+}) {
+  if (props.connected && props.hasSession) return null;
+  const steps: { label: string; done: boolean }[] = [
+    { label: "填 Server URL（默认本机，走代理）", done: true },
+    { label: "Fetch token", done: props.hasToken },
+    { label: "Connect", done: props.connected },
+    { label: "New session", done: props.hasSession },
+    { label: "发消息 / 看事件", done: false },
+  ];
+  return (
+    <div className="onboarding" role="note" data-testid="onboarding">
+      {steps.map((s, i) => (
+        <span key={i} className={`ob-step${s.done ? " done" : ""}`}>
+          <span className="ob-num">{i + 1}</span> {s.label}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 export function LoginPanel(props: {
   subject: string;
@@ -73,26 +695,87 @@ export function SessionListPanel(props: {
   activeSessionId?: string;
   onSelect: (id: string) => void;
   onStart: () => void;
+  /** Local display titles (the wire has no session rename, so these stay client-side). */
+  titles?: Record<string, string>;
+  onRename?: (id: string, title: string) => void;
+  onHide?: (id: string) => void;
 }) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editValue, setEditValue] = useState("");
+  const commit = (id: string) => {
+    props.onRename?.(id, editValue.trim());
+    setEditing(null);
+  };
   return (
     <section className="panel sessions" aria-label="sessions">
       <h2>Sessions</h2>
       <button onClick={props.onStart}>New session</button>
       <ul>
-        {props.sessions.map((s) => (
-          <li key={s.session_id}>
-            <button
-              className={s.session_id === props.activeSessionId ? "active" : ""}
-              onClick={() => props.onSelect(s.session_id)}
-            >
-              {s.session_id}
-            </button>
-          </li>
-        ))}
+        {props.sessions.map((s) => {
+          const title = props.titles?.[s.session_id];
+          const shown = title || shortSessionId(s.session_id);
+          if (editing === s.session_id) {
+            return (
+              <li key={s.session_id} className="session-edit">
+                <input
+                  autoFocus
+                  value={editValue}
+                  aria-label="rename session"
+                  onChange={(e) => setEditValue(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commit(s.session_id);
+                    if (e.key === "Escape") setEditing(null);
+                  }}
+                  onBlur={() => commit(s.session_id)}
+                />
+              </li>
+            );
+          }
+          return (
+            <li key={s.session_id} className="session-row">
+              <button
+                className={`session-pick${s.session_id === props.activeSessionId ? " active" : ""}`}
+                onClick={() => props.onSelect(s.session_id)}
+                title={s.session_id}
+                data-testid="session-pick"
+              >
+                {shown}
+              </button>
+              {props.onRename && (
+                <button
+                  className="link session-act"
+                  aria-label="rename session"
+                  onClick={() => {
+                    setEditing(s.session_id);
+                    setEditValue(title ?? "");
+                  }}
+                >
+                  ✎
+                </button>
+              )}
+              {props.onHide && (
+                <button
+                  className="link session-act"
+                  aria-label="hide session"
+                  title="本地隐藏（服务端仍保留）"
+                  onClick={() => props.onHide?.(s.session_id)}
+                >
+                  ×
+                </button>
+              )}
+            </li>
+          );
+        })}
         {props.sessions.length === 0 && <li className="muted">none</li>}
       </ul>
     </section>
   );
+}
+
+/** Trim the `ses_` prefix and show just enough of the id to tell sessions apart. */
+function shortSessionId(id: string): string {
+  const bare = id.replace(/^ses_/, "");
+  return bare.slice(0, 8) || id;
 }
 
 export function EventStreamPanel(props: {
@@ -197,25 +880,77 @@ export function ApprovalPanel(props: {
   approvals: PendingApproval[];
   onRespond: (approvalId: string, verdict: "allow" | "deny") => void;
 }) {
+  const open = props.approvals.filter((a) => !a.resolved);
+  const [now, setNow] = useState(() => Date.now());
+  // Tick once a second only while something is pending, so the deadline countdown
+  // stays honest without spinning a timer on an idle panel.
+  useEffect(() => {
+    if (open.length === 0) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [open.length]);
   return (
     <section className="panel approvals" aria-label="approvals">
       <h2>Approvals</h2>
-      <ul>
-        {props.approvals.map((a) => (
-          <li key={a.approvalId}>
-            <span>{a.tool ?? a.approvalId}</span>
-            {a.resolved ? (
-              <em> {a.resolved}</em>
-            ) : (
-              <span className="row">
-                <button onClick={() => props.onRespond(a.approvalId, "allow")}>Allow</button>
-                <button onClick={() => props.onRespond(a.approvalId, "deny")}>Deny</button>
-              </span>
-            )}
-          </li>
-        ))}
-        {props.approvals.length === 0 && <li className="muted">nothing pending</li>}
-      </ul>
+      {props.approvals.length === 0 ? (
+        <p className="muted" data-testid="approval-empty">
+          没有待审批项。当 agent 调用需要确认的工具（如 fs.write / bash）、且 server 未开{" "}
+          <code>--set security.approval=auto_allow</code> 时，会在这里弹出等待你放行。
+        </p>
+      ) : (
+        <ul className="approval-list">
+          {props.approvals.map((a) => {
+            const secs =
+              a.deadline != null && !a.resolved
+                ? Math.max(0, Math.round((a.deadline - now) / 1000))
+                : null;
+            const tone = a.resolved === "allow" ? "passed" : a.resolved === "deny" ? "failed" : "open";
+            return (
+              <li
+                key={a.approvalId}
+                className={`approval-card approval-${tone}`}
+                data-testid="approval-card"
+              >
+                <div className="approval-main">
+                  <div className="approval-top">
+                    <code className="approval-tool">{a.tool ?? a.approvalId}</code>
+                    {a.policy && <span className="approval-policy">{a.policy}</span>}
+                  </div>
+                  {a.reason && <p className="approval-reason">{a.reason}</p>}
+                  {secs !== null && (
+                    <span
+                      className={`approval-countdown${secs <= 10 ? " urgent" : ""}`}
+                      data-testid="approval-countdown"
+                    >
+                      剩 {secs}s 后自动拒绝
+                    </span>
+                  )}
+                </div>
+                {a.resolved ? (
+                  <span className={`approval-verdict approval-${tone}`} data-testid="approval-verdict">
+                    {a.resolved}
+                  </span>
+                ) : (
+                  <span className="row approval-actions">
+                    <button
+                      className="btn-allow"
+                      onClick={() => props.onRespond(a.approvalId, "allow")}
+                    >
+                      Allow
+                    </button>
+                    <button
+                      className="btn-deny"
+                      onClick={() => props.onRespond(a.approvalId, "deny")}
+                    >
+                      Deny
+                    </button>
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </section>
   );
 }

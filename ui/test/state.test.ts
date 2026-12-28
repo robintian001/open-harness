@@ -5,6 +5,7 @@ import {
   branchPromotedFromEvent,
   changeFromEvent,
   checkpointFromEvent,
+  defaultBaseUrl,
   divergedPositions,
   gateResultFromEvent,
   gateStrip,
@@ -22,7 +23,7 @@ import {
   waitingCheckpoint,
   type AppState,
 } from "../src/state";
-import type { ReplayRecord, SessionEvent } from "@open-harness/sdk";
+import type { IntentView, ReplayRecord, SessionEvent, TaskView } from "@open-harness/sdk";
 
 function ev(partial: Partial<SessionEvent>): SessionEvent {
   return {
@@ -68,12 +69,54 @@ describe("reducer", () => {
     expect(s.deltas["s2"]).toBe("x");
   });
 
+  it("spends the live delta tail once the assistant message commits (§5.4)", () => {
+    let s = reducer(initialState, { type: "delta/append", sessionId: "s1", delta: "partial" });
+    s = reducer(s, { type: "delta/append", sessionId: "s2", delta: "keep" });
+    // The committed assistant/message@1 carries the full text; the streaming tail is spent.
+    s = reducer(s, { type: "event/append", event: ev({ kind: "assistant/message@1", session_id: "s1" }) });
+    expect(s.deltas["s1"]).toBe("");
+    // An unrelated session's live buffer is untouched.
+    expect(s.deltas["s2"]).toBe("keep");
+  });
+
+  it("clears the delta bucket even when the event id carries the ses_ prefix", () => {
+    // The delta stream keys by bare uuid; the event envelope uses `ses_...` (or the
+    // reverse). normalizeSessionId must reconcile them or the tail never resets.
+    let s = reducer(initialState, { type: "delta/append", sessionId: "abc", delta: "streamed" });
+    s = reducer(s, {
+      type: "event/append",
+      event: ev({ kind: "assistant/message@1", session_id: "ses_abc" }),
+    });
+    expect(s.deltas["abc"]).toBe("");
+  });
+
   it("harvests an approval from an approval/request event", () => {
     const s = reducer(initialState, {
       type: "event/append",
       event: ev({ kind: "approval/request@1", data: { approval_id: "ap1", tool: "bash" } }),
     });
     expect(openApprovals(s)).toEqual([{ approvalId: "ap1", sessionId: "s1", tool: "bash" }]);
+  });
+
+  it("carries the reason, policy and deadline the request envelope holds", () => {
+    const s = reducer(initialState, {
+      type: "event/append",
+      event: ev({
+        kind: "approval/request@1",
+        data: {
+          approval_id: "ap2",
+          reason: "tool 'fs.write' requires confirmation",
+          policy: "require_confirm",
+          deadline: 12345,
+        },
+      }),
+    });
+    expect(openApprovals(s)[0]).toMatchObject({
+      approvalId: "ap2",
+      reason: "tool 'fs.write' requires confirmation",
+      policy: "require_confirm",
+      deadline: 12345,
+    });
   });
 
   it("marks an approval resolved and drops it from the open list", () => {
@@ -575,5 +618,78 @@ describe("replay slice (§34, M6 PR-F)", () => {
       readonlyReason: null,
       promotions: [],
     });
+  });
+});
+
+describe("§14.1 intent / §14.2 task slice", () => {
+  const intent: IntentView = {
+    intent_id: "int_1",
+    head: 2,
+    revisions: [
+      { version: 1, statement: "first", supersedes: null, source: "user_edit" },
+      { version: 2, statement: "second", supersedes: 1, source: "user_edit" },
+    ],
+  };
+  const task: TaskView = {
+    task_id: "tsk_1",
+    title: "do it",
+    status: "pending",
+    assignee: null,
+    session_id: "s1",
+    intent_id: "int_1",
+  };
+
+  it("stores the intent list on intent/set-list", () => {
+    const s = reducer(initialState, { type: "intent/set-list", intents: [intent] });
+    expect(s.intent.list).toEqual([intent]);
+    expect(s.intent.active).toBeNull();
+  });
+
+  it("sets the active chain and clears a prior conflict on intent/set-active", () => {
+    const conflicted = reducer(initialState, {
+      type: "intent/conflict",
+      reason: "base is stale",
+    });
+    expect(conflicted.intent.conflict).toBe("base is stale");
+    const s = reducer(conflicted, { type: "intent/set-active", view: intent });
+    expect(s.intent.active).toEqual(intent);
+    expect(s.intent.conflict).toBeNull();
+  });
+
+  it("treats a 1008 conflict as an answer, not a banner error", () => {
+    const withError = reducer(initialState, { type: "error", message: "earlier failure" });
+    expect(withError.error).toBe("earlier failure");
+    const s = reducer(withError, { type: "intent/conflict", reason: "revision base is stale (1008)" });
+    expect(s.error).toBeUndefined();
+    expect(s.intent.conflict).toBe("revision base is stale (1008)");
+  });
+
+  it("stores the task list on task/set-list", () => {
+    const s = reducer(initialState, { type: "task/set-list", tasks: [task] });
+    expect(s.task.list).toEqual([task]);
+  });
+
+  it("resets intent and task slices on logout", () => {
+    const populated = reducer(
+      reducer(initialState, { type: "intent/set-list", intents: [intent] }),
+      { type: "task/set-list", tasks: [task] },
+    );
+    const s = reducer(populated, { type: "logout" });
+    expect(s.intent).toEqual({ list: [], active: null, conflict: null });
+    expect(s.task).toEqual({ list: [] });
+  });
+});
+
+describe("defaultBaseUrl", () => {
+  it("resolves to the page origin in a browser (so /auth and /ws stay same-origin)", () => {
+    // jsdom exposes a window; the point is the login default must not be the raw
+    // backend port, which has no CORS layer and would fail fetchToken.
+    expect(defaultBaseUrl()).toBe(window.location.origin);
+    expect(defaultBaseUrl()).not.toBe("http://127.0.0.1:8765");
+  });
+
+  it("seeds initialState.baseUrl and its derived ws url from the same origin", () => {
+    expect(initialState.baseUrl).toBe(defaultBaseUrl());
+    expect(initialState.wsUrl).toBe(toWsUrl(defaultBaseUrl()));
   });
 });

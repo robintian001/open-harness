@@ -14,12 +14,14 @@ import type {
   GateKind,
   GateLevel,
   GateVerdict,
+  IntentView,
   LineRange,
   ReleaseNextEcho,
   ReplayRecord,
   ReplayStatusResult,
   SessionEvent,
   SessionMeta,
+  TaskView,
   ToolDescriptor,
   VerificationRun,
 } from "@open-harness/sdk";
@@ -30,6 +32,10 @@ export interface PendingApproval {
   approvalId: string;
   sessionId: string;
   tool?: string;
+  reason?: string;
+  policy?: string;
+  /** Unix ms after which the pending confirmation resolves to a denial (§13). */
+  deadline?: number;
   resolved?: "allow" | "deny";
 }
 
@@ -167,6 +173,24 @@ export interface AttributionState {
   focusSeq: number | null;
 }
 
+/**
+ * The §14.1 intent slice, read back over `intent/*` RPC (§24.1).
+ *
+ * `conflict` quotes the server's 1008 sentence verbatim: a stale-base revision is an
+ * optimistic-concurrency answer about the chain, not a transport failure, so it belongs to
+ * the panel the way a 1011 belongs to the checkpoint gate rather than to the error banner.
+ */
+export interface IntentState {
+  list: IntentView[];
+  active: IntentView | null;
+  conflict?: string | null;
+}
+
+/** The §14.2 task slice, read back over `task/*` RPC. There is no task/create over the wire. */
+export interface TaskState {
+  list: TaskView[];
+}
+
 export interface AppState {
   status: ConnectionStatus;
   error?: string;
@@ -189,6 +213,10 @@ export interface AppState {
   gate: GateState;
   /** §34 replay slice: the open what-if branch, its diff and its promotion state. */
   replay: ReplayState;
+  /** §14.1 intent chain (create/update/list/get) surfaced in the UI. */
+  intent: IntentState;
+  /** §14.2 task read projection (list/get/state-set). */
+  task: TaskState;
 }
 
 export const MAX_EVENTS = 500;
@@ -197,11 +225,29 @@ export const MAX_CHANGES = 200;
 export const MAX_GATE_RESULTS = 200;
 export const MAX_PROMOTIONS = 50;
 
+/**
+ * The server base the login screen defaults to.
+ *
+ * In a browser this is the page's own origin, so `/auth` and `/ws` reach the backend
+ * through the Vite dev proxy (same-origin, no CORS). The axum server deliberately ships no
+ * CORS layer, so pointing the browser straight at `http://127.0.0.1:8765` would make
+ * `fetchToken` fail with a bare "Failed to fetch" while the WebSocket still connected —
+ * the exact inconsistency that made the panel feel broken. Falls back to the direct
+ * backend for non-browser (SSR/test) contexts where there is no proxy in front.
+ */
+export function defaultBaseUrl(): string {
+  if (typeof window !== "undefined" && window.location) {
+    const origin = window.location.origin;
+    if (origin && origin !== "null") return origin;
+  }
+  return "http://127.0.0.1:8765";
+}
+
 export const initialState: AppState = {
   status: "idle",
   subject: "web-user",
-  baseUrl: "http://127.0.0.1:8765",
-  wsUrl: "ws://127.0.0.1:8765/ws",
+  baseUrl: defaultBaseUrl(),
+  wsUrl: toWsUrl(defaultBaseUrl()),
   sessions: [],
   events: [],
   deltas: {},
@@ -211,6 +257,8 @@ export const initialState: AppState = {
   attribution: { changes: [], answer: null, focusSeq: null },
   gate: { results: [], snapshot: null },
   replay: { record: null, diff: null, trunkSeesBranch: false, readonlyReason: null, promotions: [] },
+  intent: { list: [], active: null, conflict: null },
+  task: { list: [] },
 };
 
 export type Action =
@@ -239,6 +287,11 @@ export type Action =
   | { type: "replay/promoted"; record: ReplayRecord }
   | { type: "replay/readonly"; reason: string }
   | { type: "replay/clear" }
+  | { type: "intent/set-list"; intents: IntentView[] }
+  | { type: "intent/set-active"; view: IntentView | null }
+  | { type: "intent/conflict"; reason: string }
+  | { type: "intent/clear" }
+  | { type: "task/set-list"; tasks: TaskView[] }
   | { type: "error"; message: string }
   | { type: "logout" };
 
@@ -246,12 +299,19 @@ export type Action =
 function approvalFromEvent(event: SessionEvent): PendingApproval | null {
   if (event.kind !== "approval/request@1") return null;
   const data = (event.data ?? {}) as Record<string, unknown>;
-  const approvalId = String(data["approval_id"] ?? event["approval_id"] ?? event.seq);
-  const tool = data["tool"] ?? data["name"];
+  const pick = (key: string): unknown => data[key] ?? event[key];
+  const approvalId = String(pick("approval_id") ?? event.seq);
+  const tool = pick("tool") ?? pick("name");
+  const reason = pick("reason");
+  const policy = pick("policy");
+  const deadline = pick("deadline");
   return {
     approvalId,
     sessionId: event.session_id,
     tool: typeof tool === "string" ? tool : undefined,
+    reason: typeof reason === "string" ? reason : undefined,
+    policy: typeof policy === "string" ? policy : undefined,
+    deadline: typeof deadline === "number" ? deadline : undefined,
   };
 }
 
@@ -505,7 +565,23 @@ export function reducer(state: AppState, action: Action): AppState {
           readonlyReason: mine ? null : state.replay.readonlyReason,
         };
       }
-      return { ...state, events: trimmed, approvals, checkpoint, attribution, gate, replay };
+      // The committed `assistant/message@1` carries the full text the deltas streamed
+      // out, so once it lands the live tail for that session is spent: clear it so the
+      // next turn streams into a fresh bubble instead of re-rendering committed text.
+      // Match by normalized id: a delta bucket may be keyed with or without the `ses_`
+      // prefix relative to the event envelope, and the two must still line up.
+      let deltas = state.deltas;
+      if (action.event.kind === "assistant/message@1") {
+        const target = normalizeSessionId(action.event.session_id);
+        if (target != null) {
+          for (const key of Object.keys(deltas)) {
+            if (normalizeSessionId(key) === target && deltas[key]) {
+              deltas = { ...deltas, [key]: "" };
+            }
+          }
+        }
+      }
+      return { ...state, events: trimmed, approvals, checkpoint, attribution, gate, replay, deltas };
     }
     case "delta/append":
       return {
@@ -618,6 +694,17 @@ export function reducer(state: AppState, action: Action): AppState {
         ...state,
         replay: { ...initialState.replay, promotions: state.replay.promotions },
       };
+    case "intent/set-list":
+      return { ...state, intent: { ...state.intent, list: action.intents } };
+    case "intent/set-active":
+      return { ...state, intent: { ...state.intent, active: action.view, conflict: null } };
+    case "intent/conflict":
+      // Like 1011/1012/1010, a 1008 is an answer about the chain, not a failure to banner.
+      return { ...state, error: undefined, intent: { ...state.intent, conflict: action.reason } };
+    case "intent/clear":
+      return { ...state, intent: { ...state.intent, active: null, conflict: null } };
+    case "task/set-list":
+      return { ...state, task: { ...state.task, list: action.tasks } };
     case "error":
       return { ...state, error: action.message };
     case "logout":

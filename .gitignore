@@ -13,7 +13,8 @@
 *.swp
 .DS_Store
 .qoder
-
+.demo-real
+*.log
 # M5 frontend toolchain outputs (sdk / ui / desktop)
 node_modules/
 /sdk/dist/

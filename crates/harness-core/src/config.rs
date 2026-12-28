@@ -31,6 +31,11 @@ pub struct LlmConfig {
     pub api_key_env: String,
     pub model: ModelId,
     pub max_tokens: u32,
+    /// Demo/test-only knob: when the provider is `Mock`, drive the scripted
+    /// turn through `fs.write` instead of `fs.read` so the §32 attribution
+    /// path produces a real `file/change@1`. Defaults to `false`, which keeps
+    /// the historical read-only mock and changes nothing in normal operation.
+    pub mock_write: bool,
 }
 
 impl Default for LlmConfig {
@@ -41,6 +46,7 @@ impl Default for LlmConfig {
             api_key_env: "OPENAI_API_KEY".into(),
             model: ModelId::new("gpt-4o-mini"),
             max_tokens: 4096,
+            mock_write: false,
         }
     }
 }
@@ -1324,6 +1330,20 @@ mod tests {
         assert_eq!(cfg.llm.model, ModelId::new("from-cli"));
         // A numeric CLI string is coerced to the field's number type.
         assert_eq!(cfg.llm.max_tokens, 8192);
+    }
+
+    #[test]
+    fn llm_mock_write_defaults_off_and_is_cli_overridable() {
+        // The demo knob must default to `false` so the shipped read-only mock is
+        // unchanged, and a `--set llm.mock_write=true` must flip it (§32 demo).
+        assert!(!HarnessConfig::default().llm.mock_write);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HarnessConfig::load_from(
+            dir.path(),
+            None,
+            &[("llm.mock_write".to_string(), "true".to_string())],
+        );
+        assert!(cfg.llm.mock_write);
     }
 
     #[test]

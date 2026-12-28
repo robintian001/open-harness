@@ -137,7 +137,7 @@ impl ServerBuilder {
         let adapter: Arc<dyn LlmAdapter> = match self.adapter {
             Some(a) => a,
             None => match cfg.llm.provider {
-                LlmProviderKind::Mock => harness_llm::mock_fs_read("README.md", "(mock reply)"),
+                LlmProviderKind::Mock => pick_mock_adapter(cfg.llm.mock_write),
                 LlmProviderKind::OpenAi => harness_llm::build_adapter(&cfg.llm)
                     .map_err(|e| CoreError::Config(e.to_string()))?,
             },
@@ -452,9 +452,72 @@ pub async fn bind(
     Ok((local, handle))
 }
 
+/// §32 demo switch: assemble the mock adapter for `llm.provider = mock`. With
+/// `mock_write` on, a turn goes through `fs.write` so the pipeline emits a real
+/// `file/change@1` the UI can attribute; off (the default) keeps the read-only
+/// mock that never touches the workspace, so the shipped behaviour is unchanged.
+fn pick_mock_adapter(mock_write: bool) -> Arc<dyn LlmAdapter> {
+    if mock_write {
+        // A root-level path so the write needs no pre-existing parent dir: the
+        // mock must actually land bytes for the pipeline to diff and emit
+        // `file/change@1` (`fs.write` refuses a missing parent unless `mkdirp`).
+        harness_llm::mock_fs_write(
+            "attributed.md",
+            "written by the harness mock\nsecond line\n",
+        )
+    } else {
+        harness_llm::mock_fs_read("README.md", "(mock reply)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
+    use harness_core::chat::ChatMessage;
+    use harness_core::ids::ModelId;
+    use harness_llm::{ChatChunk, ChatRequest};
+
+    /// Drive the first turn of a freshly assembled mock adapter and return its chunks.
+    async fn first_turn(adapter: &Arc<dyn LlmAdapter>) -> Vec<ChatChunk> {
+        let req = ChatRequest::new(
+            ModelId::new("mock"),
+            vec![ChatMessage::user("hi")],
+            Vec::new(),
+        );
+        adapter
+            .chat_stream(req)
+            .await
+            .unwrap()
+            .take(5)
+            .map(|c| c.unwrap())
+            .collect::<Vec<_>>()
+            .await
+    }
+
+    /// §32: with `mock_write` on the assembled adapter's turn goes through `fs.write`.
+    #[tokio::test]
+    async fn mock_write_picks_the_write_scenario_adapter() {
+        let chunks = first_turn(&pick_mock_adapter(true)).await;
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, ChatChunk::ToolCallStart { name, .. } if name == "fs.write")),
+            "mock_write=true must assemble an adapter whose turn calls fs.write"
+        );
+    }
+
+    /// The default (off) keeps the read-only scenario, so the shipped mock is unchanged.
+    #[tokio::test]
+    async fn mock_write_off_keeps_the_read_scenario_adapter() {
+        let chunks = first_turn(&pick_mock_adapter(false)).await;
+        assert!(
+            chunks
+                .iter()
+                .any(|c| matches!(c, ChatChunk::ToolCallStart { name, .. } if name == "fs.read")),
+            "the default mock must still assemble the read-only scenario"
+        );
+    }
 
     #[tokio::test]
     async fn builder_assembles_a_usable_state_with_in_memory_store() {

@@ -1172,6 +1172,13 @@ pub struct HarnessConfig {
     pub security: SecurityConfig,
     pub tools: Vec<ToolConfig>,        // 启用哪些工具 + 各自能力覆盖
     pub llm: LlmConfig,                // 适配器选择 + 默认模型
+    //   LlmConfig.mock_write: bool（默认 false）——仅当 provider=mock 生效，
+    //   把脚本 turn 从 fs.read 换成 fs.write（写到 workspace 根下的 attributed.md，
+    //   避开 fs.write 缺父目录会报 1005），让 §32 归因路径产出真实
+    //   `file/change@1`（UI/演示用）；默认关闭时行为与历史完全一致。
+    //   演示命令需同时放行写工具的审批门，否则 turn 停在 RequireConfirm：
+    //   `harness-server --insecure --set llm.provider=mock --set llm.mock_write=true \
+    //     --set security.approval=auto_allow`。
     pub sandbox: SandboxConfig,        // 后端选择（见 5.2）
     pub plugins: Vec<PluginConfig>,    // 插件包 + 能力声明（见 5.3、30）
     pub update: UpdateConfig,          // 见 11

@@ -20,6 +20,12 @@ const replayStart = vi.fn();
 const replayStatus = vi.fn();
 const replayDiff = vi.fn();
 const replayPromote = vi.fn();
+const intentCreate = vi.fn();
+const intentList = vi.fn();
+const intentGet = vi.fn();
+const intentUpdate = vi.fn();
+const taskList = vi.fn();
+const taskStateSet = vi.fn();
 
 vi.mock("@open-harness/sdk", async () => {
   const actual = await vi.importActual<typeof import("@open-harness/sdk")>("@open-harness/sdk");
@@ -42,6 +48,12 @@ vi.mock("@open-harness/sdk", async () => {
     replayStatus = replayStatus;
     replayDiff = replayDiff;
     replayPromote = replayPromote;
+    intentCreate = intentCreate;
+    intentList = intentList;
+    intentGet = intentGet;
+    intentUpdate = intentUpdate;
+    taskList = taskList;
+    taskStateSet = taskStateSet;
   }
   return { ...actual, HarnessClient: FakeClient };
 });
@@ -59,6 +71,12 @@ beforeEach(() => {
   replayStatus.mockReset();
   replayDiff.mockReset();
   replayPromote.mockReset();
+  intentCreate.mockReset();
+  intentList.mockReset();
+  intentGet.mockReset();
+  intentUpdate.mockReset();
+  taskList.mockReset();
+  taskStateSet.mockReset();
   sessionStart.mockResolvedValue({ session_id: "s1" });
 });
 
@@ -399,5 +417,90 @@ describe("useHarness replay branch (§34, M6 PR-F)", () => {
     });
     expect(result.current.state.replay.record).toBeNull();
     expect(result.current.state.replay.diff).toBeNull();
+  });
+});
+
+describe("useHarness §14.1 intent / §14.2 task", () => {
+  const v1 = { version: 1, statement: "first", supersedes: null, source: "user_edit" };
+  const viewHead1 = { intent_id: "int_1", head: 1, revisions: [v1] };
+
+  it("createIntent writes v1, opens the chain and refreshes the list", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    intentCreate.mockResolvedValueOnce({ intent_id: "int_1", version: 1 });
+    intentGet.mockResolvedValueOnce(viewHead1);
+    intentList.mockResolvedValueOnce({ intents: [viewHead1] });
+
+    await act(async () => {
+      await result.current.createIntent("first");
+    });
+
+    expect(intentCreate).toHaveBeenCalledWith("s1", "first", undefined);
+    expect(result.current.state.intent.active).toEqual(viewHead1);
+    expect(result.current.state.intent.list).toEqual([viewHead1]);
+    expect(result.current.state.error).toBeUndefined();
+  });
+
+  it("a 1008 on update is a rebase hint and re-reads the real head, not an error", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    const head2 = { intent_id: "int_1", head: 2, revisions: [v1, { version: 2, statement: "second", supersedes: 1, source: "user_edit" }] };
+    intentGet.mockResolvedValue(head2);
+    // Optimistic update against a stale base: the chain refuses with 1008.
+    intentUpdate.mockRejectedValueOnce({ code: 1008, message: "revision base is stale" });
+
+    await act(async () => {
+      await result.current.updateIntent("int_1", "third", 1);
+    });
+
+    expect(result.current.state.error).toBeUndefined();
+    expect(result.current.state.intent.conflict).toContain("revision base is stale");
+    // The head was re-read so the user sees the true base to rebase onto.
+    expect(intentGet).toHaveBeenCalledWith("s1", "int_1");
+    expect(result.current.state.intent.active).toEqual(head2);
+  });
+
+  it("a genuine update failure still surfaces as an error banner", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    intentUpdate.mockRejectedValueOnce({ code: 1001, message: "session not found" });
+
+    await act(async () => {
+      await result.current.updateIntent("int_1", "third", 1);
+    });
+
+    expect(result.current.state.intent.conflict).toBeNull();
+    expect(result.current.state.error).toContain("session not found");
+  });
+
+  it("listTasks stores the projection read back over task/list", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    const tasks = [{ task_id: "tsk_1", title: "do it", status: "pending", assignee: null, session_id: "s1", intent_id: null }];
+    taskList.mockResolvedValueOnce({ tasks });
+
+    await act(async () => {
+      await result.current.listTasks();
+    });
+
+    expect(result.current.state.task.list).toEqual(tasks);
+  });
+
+  it("a 1009 on setTaskState leaves the task pending and re-reads the list", async () => {
+    const { result } = renderHook(() => useHarness());
+    await withSession(result);
+    const pending = [{ task_id: "tsk_1", title: "do it", status: "pending", assignee: null, session_id: "s1", intent_id: null }];
+    taskStateSet.mockRejectedValueOnce({ code: 1009, message: "gate not met" });
+    taskList.mockResolvedValue({ tasks: pending });
+
+    await act(async () => {
+      await result.current.setTaskState("tsk_1", "running");
+    });
+
+    // 1009 is the DAG's answer, not a transport failure, so no banner — and the list
+    // is re-read to show the unchanged status.
+    expect(result.current.state.error).toBeUndefined();
+    expect(taskList).toHaveBeenCalledWith("s1");
+    expect(result.current.state.task.list).toEqual(pending);
   });
 });

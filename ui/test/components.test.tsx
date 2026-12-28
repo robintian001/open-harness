@@ -3,14 +3,21 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import {
   ApprovalPanel,
   AttributionPanel,
+  buildConversation,
   CheckpointPanel,
+  ConversationPanel,
   EventStreamPanel,
   GatePanel,
+  IntentTaskPanel,
   LoginPanel,
+  OnboardingStrip,
   ReplayPanel,
+  SessionListPanel,
+  Tabs,
   ToolsPanel,
+  renderMarkdown,
 } from "../src/components";
-import type { BranchDiff, ReplayRecord, SessionEvent } from "@open-harness/sdk";
+import type { BranchDiff, IntentView, ReplayRecord, SessionEvent, SessionMeta, TaskView } from "@open-harness/sdk";
 
 describe("LoginPanel", () => {
   it("sends the typed subject and url when fetching a token", () => {
@@ -670,5 +677,380 @@ describe("ReplayPanel: the §34 branch comparison (M6 PR-F)", () => {
     expect(onReplayFrom).toHaveBeenCalledWith("evt-7");
     // A row with no id on the wire cannot be a fork point, so it gets no button.
     expect(screen.queryByTestId("replay-from-8")).toBeNull();
+  });
+});
+
+describe("buildConversation", () => {
+  it("surfaces the user's own text and merges a tool call with its result", () => {
+    const events = [
+      { seq: 1, ts: 0, session_id: "s1", scope: "local/default", branch: "main", kind: "user/message@1", data: { content: { type: "text", text: "写个笔记" } } },
+      { seq: 2, ts: 0, session_id: "s1", scope: "local/default", branch: "main", kind: "tool/call@1", data: { tool_call_id: "tc1", tool_name: "fs.write", arguments: { path: "notes.md" } } },
+      { seq: 3, ts: 0, session_id: "s1", scope: "local/default", branch: "main", kind: "tool/result@1", data: { tool_call_id: "tc1", status: "success", output: { type: "text", text: "wrote 2 lines" }, duration_ms: 5 } },
+      { seq: 4, ts: 0, session_id: "s1", scope: "local/default", branch: "main", kind: "assistant/message@1", data: { content: { type: "text", text: "已经写好" } } },
+    ] as unknown as SessionEvent[];
+    const items = buildConversation(events);
+    expect(items.map((i) => i.role)).toEqual(["user", "tool", "assistant"]);
+    expect(items[0].text).toBe("写个笔记");
+    // The call and its result fold into one card carrying both name and status.
+    expect(items[1].tool).toMatchObject({ name: "fs.write", status: "success", output: "wrote 2 lines" });
+    expect(items[2].text).toBe("已经写好");
+  });
+});
+
+describe("ConversationPanel", () => {
+  it("renders user/assistant bubbles and a tool card", () => {
+    render(
+      <ConversationPanel
+        items={[
+          { key: "u1", seq: 1, role: "user", text: "写个笔记" },
+          { key: "t1", seq: 2, role: "tool", tool: { name: "fs.write", args: '{"path":"notes.md"}', status: "success" } },
+          { key: "a1", seq: 3, role: "assistant", text: "已经写好" },
+        ]}
+        liveDelta=""
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend={false}
+        hasSession
+        waitingCheckpoint={false}
+        onAsk={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("bubble-user")).toHaveTextContent("写个笔记");
+    expect(screen.getByTestId("bubble-assistant")).toHaveTextContent("已经写好");
+    expect(screen.getByTestId("tool-card")).toHaveTextContent("fs.write");
+  });
+
+  it("shows the streaming delta as a trailing live bubble", () => {
+    render(
+      <ConversationPanel
+        items={[]}
+        liveDelta="正在生成…"
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend={false}
+        hasSession
+        waitingCheckpoint={false}
+        onAsk={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("bubble-live")).toHaveTextContent("正在生成…");
+  });
+
+  it("offers who-changed on a recorded write and fires onAsk", () => {
+    const onAsk = vi.fn();
+    render(
+      <ConversationPanel
+        items={[{ key: "c1", seq: 2, role: "assistant", change: { file: "notes.md", line: 1 } }]}
+        liveDelta=""
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend={false}
+        hasSession
+        waitingCheckpoint={false}
+        onAsk={onAsk}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("who-changed"));
+    expect(onAsk).toHaveBeenCalledWith("notes.md", 1);
+  });
+
+  it("explains how to start when there is no session yet", () => {
+    render(
+      <ConversationPanel
+        items={[]}
+        liveDelta=""
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        canSend={false}
+        hasSession={false}
+        waitingCheckpoint={false}
+        onAsk={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("conv-empty")).toHaveTextContent(/New session/);
+  });
+});
+
+describe("Tabs", () => {
+  it("shows only the active tab and switches on click", () => {
+    render(
+      <Tabs
+        tabs={[
+          { id: "a", label: "Alpha", content: <p>panel-a</p> },
+          { id: "b", label: "Beta", badge: 3, content: <p>panel-b</p> },
+        ]}
+        active="a"
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("panel-a")).toBeInTheDocument();
+    expect(screen.queryByText("panel-b")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /beta/i })).toHaveTextContent("3");
+  });
+
+  it("fires onSelect with the clicked tab id", () => {
+    const onSelect = vi.fn();
+    render(
+      <Tabs
+        tabs={[
+          { id: "a", label: "Alpha", content: <p>panel-a</p> },
+          { id: "b", label: "Beta", content: <p>panel-b</p> },
+        ]}
+        active="a"
+        onSelect={onSelect}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /beta/i }));
+    expect(onSelect).toHaveBeenCalledWith("b");
+  });
+});
+
+describe("IntentTaskPanel (§14.1 / §14.2)", () => {
+  const active: IntentView = {
+    intent_id: "int_1",
+    head: 2,
+    revisions: [
+      { version: 1, statement: "first", supersedes: null, source: "user_edit" },
+      { version: 2, statement: "second", supersedes: 1, source: "user_edit" },
+    ],
+  };
+  const base = {
+    hasSession: true,
+    intents: [active],
+    active,
+    conflict: null,
+    tasks: [] as TaskView[],
+    onCreate: vi.fn(),
+    onList: vi.fn(),
+    onSelect: vi.fn(),
+    onUpdate: vi.fn(),
+    onListTasks: vi.fn(),
+    onSetTask: vi.fn(),
+  };
+
+  it("asks for a session before anything is editable", () => {
+    render(<IntentTaskPanel {...base} hasSession={false} />);
+    expect(screen.getByText(/先选一个会话/)).toBeInTheDocument();
+  });
+
+  it("renders the full revision chain of the active intent", () => {
+    render(<IntentTaskPanel {...base} />);
+    const chain = screen.getByTestId("intent-chain");
+    expect(chain).toHaveTextContent("first");
+    expect(chain).toHaveTextContent("second");
+  });
+
+  it("revise posts a version on top of the head", () => {
+    const onUpdate = vi.fn();
+    render(<IntentTaskPanel {...base} onUpdate={onUpdate} />);
+    fireEvent.change(screen.getByLabelText(/revise-intent/i), { target: { value: "third" } });
+    fireEvent.click(screen.getByRole("button", { name: /^revise$/i }));
+    expect(onUpdate).toHaveBeenCalledWith("int_1", "third", 2);
+  });
+
+  it("the 1008 probe deliberately posts a stale base", () => {
+    const onUpdate = vi.fn();
+    render(<IntentTaskPanel {...base} onUpdate={onUpdate} />);
+    fireEvent.click(screen.getByTestId("stale-revise"));
+    expect(onUpdate).toHaveBeenCalledWith("int_1", expect.any(String), 1);
+  });
+
+  it("renders a conflict as a rebase hint, not a red banner", () => {
+    render(<IntentTaskPanel {...base} conflict="revision base is stale (1008)" />);
+    expect(screen.getByTestId("intent-conflict")).toHaveTextContent("1008");
+  });
+
+  it("lists tasks and offers only state transitions (no task/create)", () => {
+    const onSetTask = vi.fn();
+    const tasks: TaskView[] = [
+      { task_id: "tsk_1", title: "do it", status: "pending", assignee: null, session_id: "s1", intent_id: null },
+    ];
+    render(<IntentTaskPanel {...base} tasks={tasks} onSetTask={onSetTask} />);
+    expect(screen.getByText("do it")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /→ done/i }));
+    expect(onSetTask).toHaveBeenCalledWith("tsk_1", "done");
+  });
+});
+
+describe("OnboardingStrip", () => {
+  it("shows the ladder until the user reaches a session", () => {
+    render(<OnboardingStrip hasToken={false} connected={false} hasSession={false} />);
+    expect(screen.getByTestId("onboarding")).toHaveTextContent(/Fetch token/);
+    expect(screen.getByTestId("onboarding")).toHaveTextContent(/New session/);
+  });
+
+  it("hides itself once the user is in a live session", () => {
+    render(<OnboardingStrip hasToken connected hasSession />);
+    expect(screen.queryByTestId("onboarding")).toBeNull();
+  });
+});
+
+describe("renderMarkdown (assistant bubbles)", () => {
+  it("renders bold, inline code and fenced code blocks", () => {
+    const { container } = render(<div>{renderMarkdown("**hi** `x`\n```\ncode line\n```")}</div>);
+    expect(container.querySelector("strong")?.textContent).toBe("hi");
+    expect(container.querySelector(".md-inline-code")?.textContent).toBe("x");
+    expect(container.querySelector("pre.md-code code")?.textContent).toBe("code line");
+  });
+
+  it("renders unordered and ordered lists", () => {
+    const ul = render(<div>{renderMarkdown("- a\n- b")}</div>);
+    expect(ul.container.querySelectorAll("ul.md-list li")).toHaveLength(2);
+    const ol = render(<div>{renderMarkdown("1. x\n2. y")}</div>);
+    expect(ol.container.querySelectorAll("ol.md-list li")).toHaveLength(2);
+  });
+
+  it("escapes raw HTML and drops javascript: links so model output cannot inject markup", () => {
+    const { container } = render(
+      <div>{renderMarkdown('<img src=x onerror=alert(1)> [click](javascript:alert(1))')}</div>,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("a[href]")).toBeNull();
+    // The raw markup survives only as escaped literal text, never as a live node.
+    expect(container.textContent).toContain("<img");
+  });
+
+  it("keeps safe http links as anchors with rel protection", () => {
+    const { container } = render(<div>{renderMarkdown("[docs](https://example.com/a)")}</div>);
+    const a = container.querySelector("a");
+    expect(a?.getAttribute("href")).toBe("https://example.com/a");
+    expect(a?.getAttribute("rel")).toContain("noopener");
+  });
+
+  // Regression: the heading branch once forgot to advance the line cursor, so any
+  // `#` line spun forever and froze the tab mid-stream.
+  it("renders ATX headings and terminates", () => {
+    const { container } = render(<div>{renderMarkdown("# Title\n## Sub\ntext\n### Deep")}</div>);
+    const heads = container.querySelectorAll("h3.md-heading, h4.md-heading, h5.md-heading");
+    expect(heads).toHaveLength(3);
+    expect(heads[0]?.textContent).toBe("Title");
+    expect(heads[1]?.tagName).toBe("H4");
+    expect(heads[2]?.tagName).toBe("H5");
+    expect(container.querySelector("p.md-p")?.textContent).toBe("text");
+  });
+});
+
+describe("ConversationPanel (markdown, copy, retry)", () => {
+  const base = {
+    liveDelta: "",
+    draft: "",
+    onDraftChange: vi.fn(),
+    onSend: vi.fn(),
+    canSend: false,
+    hasSession: true,
+    waitingCheckpoint: false,
+    onAsk: vi.fn(),
+  };
+
+  it("renders assistant text as markdown and user text verbatim", () => {
+    render(
+      <ConversationPanel
+        {...base}
+        items={[
+          { key: "u1", seq: 1, role: "user", text: "raw **not md**" },
+          { key: "a1", seq: 2, role: "assistant", text: "**bold** reply" },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("bubble-user").querySelector("strong")).toBeNull();
+    expect(screen.getByTestId("bubble-assistant").querySelector("strong")?.textContent).toBe("bold");
+  });
+
+  it("copies a message to the clipboard", () => {
+    const writeText = vi.fn();
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(<ConversationPanel {...base} items={[{ key: "a1", seq: 1, role: "assistant", text: "copy me" }]} />);
+    fireEvent.click(screen.getAllByTestId("copy-msg")[0]);
+    expect(writeText).toHaveBeenCalledWith("copy me");
+  });
+
+  it("offers a retry button that fires onRetry", () => {
+    const onRetry = vi.fn();
+    render(
+      <ConversationPanel
+        {...base}
+        items={[{ key: "u1", seq: 1, role: "user", text: "again" }]}
+        onRetry={onRetry}
+        canRetry
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /\u91cd\u8bd5/i }));
+    expect(onRetry).toHaveBeenCalled();
+  });
+});
+
+describe("SessionListPanel (local title / hide)", () => {
+  const sessions = [{ session_id: "ses_abcdef123456" } as unknown as SessionMeta];
+
+  it("shows a short id by default", () => {
+    render(<SessionListPanel sessions={sessions} onSelect={vi.fn()} onStart={vi.fn()} />);
+    expect(screen.getByTestId("session-pick").textContent).toBe("abcdef12");
+  });
+
+  it("shows the local title when one is set", () => {
+    render(
+      <SessionListPanel
+        sessions={sessions}
+        onSelect={vi.fn()}
+        onStart={vi.fn()}
+        titles={{ ses_abcdef123456: "My Chat" }}
+      />,
+    );
+    expect(screen.getByTestId("session-pick").textContent).toBe("My Chat");
+  });
+
+  it("renames inline and fires onHide", () => {
+    const onRename = vi.fn();
+    const onHide = vi.fn();
+    render(
+      <SessionListPanel
+        sessions={sessions}
+        onSelect={vi.fn()}
+        onStart={vi.fn()}
+        onRename={onRename}
+        onHide={onHide}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("rename session"));
+    fireEvent.change(screen.getByLabelText("rename session"), { target: { value: "  Renamed  " } });
+    fireEvent.keyDown(screen.getByLabelText("rename session"), { key: "Enter" });
+    expect(onRename).toHaveBeenCalledWith("ses_abcdef123456", "Renamed");
+    fireEvent.click(screen.getByLabelText("hide session"));
+    expect(onHide).toHaveBeenCalledWith("ses_abcdef123456");
+  });
+});
+
+describe("ApprovalPanel (rich card)", () => {
+  it("shows tool, reason, policy and a live countdown", () => {
+    const deadline = Date.now() + 5000;
+    render(
+      <ApprovalPanel
+        approvals={[
+          {
+            approvalId: "ap",
+            sessionId: "s1",
+            tool: "fs.write",
+            reason: "tool 'fs.write' requires confirmation",
+            policy: "require_confirm",
+            deadline,
+          },
+        ]}
+        onRespond={vi.fn()}
+      />,
+    );
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveTextContent("fs.write");
+    expect(card).toHaveTextContent("requires confirmation");
+    expect(card).toHaveTextContent("require_confirm");
+    expect(screen.getByTestId("approval-countdown").textContent).toMatch(/\u5269 \ds/);
+  });
+
+  it("explains the empty state and how to trigger it", () => {
+    render(<ApprovalPanel approvals={[]} onRespond={vi.fn()} />);
+    expect(screen.getByTestId("approval-empty")).toHaveTextContent("auto_allow");
   });
 });

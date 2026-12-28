@@ -301,3 +301,558 @@ button.link {
   font-size: 12px;
   margin: 4px 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * Chat-first product shell: three columns (sessions / conversation / inspector),
+ * message bubbles, inline tool cards, persistent inspector tabs and the
+ * onboarding strip. Reuses the existing semantic palette (green pass, red fail,
+ * purple accent, amber open, cyan focus) and stays a single-file CSS.
+ * ------------------------------------------------------------------------- */
+.app.chat {
+  max-width: 1600px;
+}
+.shell {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr) 380px;
+  gap: 12px;
+  align-items: start;
+}
+.rail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: sticky;
+  top: 12px;
+}
+.inspector-col {
+  min-width: 0;
+}
+
+/* Errors move out of the login panel so they never overlap the columns. */
+.banner-error {
+  background: #4a1e22;
+  color: #ff9aa2;
+  border: 1px solid #a13a44;
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+/* The onboarding strip: the "what do I do first" ladder, until a session exists. */
+.onboarding {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  background: #171a21;
+  border: 1px solid #262b36;
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+.ob-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #9aa4b2;
+}
+.ob-step .ob-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #262b36;
+  font-size: 11px;
+}
+.ob-step.done {
+  color: #7ef0b0;
+}
+.ob-step.done .ob-num {
+  background: #1c3d2a;
+  color: #7ef0b0;
+}
+
+/* The center column: the conversation. */
+.conversation {
+  display: flex;
+  flex-direction: column;
+  min-height: 60vh;
+  max-height: calc(100vh - 160px);
+}
+.conv-scroll {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+}
+.bubble {
+  max-width: 85%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.bubble .bubble-role {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.6;
+  margin-bottom: 2px;
+}
+.bubble.user {
+  align-self: flex-end;
+  background: #23304a;
+  border: 1px solid #2f4368;
+}
+.bubble.assistant {
+  align-self: flex-start;
+  background: #171a21;
+  border: 1px solid #262b36;
+}
+.bubble.assistant.live {
+  border-color: #7a5cff;
+}
+.conv-change {
+  align-self: flex-start;
+  font-size: 12px;
+  background: #14231b;
+  border-left: 2px solid #7ef0b0;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+.conv-waiting {
+  font-size: 12px;
+  color: #e3cfa7;
+  margin: 6px 0 0;
+}
+.composer {
+  margin-top: 10px;
+}
+
+/* Inline tool cards folded into the conversation. */
+.tool-card {
+  align-self: flex-start;
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid #262b36;
+  border-radius: 8px;
+  background: #12151c;
+  overflow: hidden;
+}
+.tool-card.tool-passed {
+  border-left: 2px solid #7ef0b0;
+}
+.tool-card.tool-failed {
+  border-left: 2px solid #ff9aa2;
+}
+.tool-card.tool-open {
+  border-left: 2px solid #e3cfa7;
+}
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.tool-toggle {
+  margin-left: auto;
+  color: #9aa4b2;
+}
+.tool-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.tool-status.tool-passed {
+  background: #1c3d2a;
+  color: #7ef0b0;
+}
+.tool-status.tool-failed {
+  background: #4a1e22;
+  color: #ff9aa2;
+}
+.tool-status.tool-open {
+  background: #3a3220;
+  color: #e3cfa7;
+}
+.tool-body {
+  padding: 4px 10px 10px;
+  font-size: 12px;
+}
+.tool-body pre {
+  margin: 2px 0 8px;
+  padding: 6px;
+  background: #0f1117;
+  border-radius: 6px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+/* The right column: a persistent tab strip. */
+.inspector {
+  background: #171a21;
+  border: 1px solid #262b36;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 40px);
+}
+.inspector-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 6px;
+  border-bottom: 1px solid #262b36;
+}
+.inspector-tab {
+  border: none;
+  background: transparent;
+  color: #9aa4b2;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.inspector-tab:hover {
+  background: #232838;
+}
+.inspector-tab.active {
+  background: #232838;
+  color: #e6e9ef;
+  box-shadow: inset 0 -2px 0 #7a5cff;
+}
+.tab-badge {
+  display: inline-block;
+  min-width: 16px;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #262b36;
+  color: #9aa4b2;
+  font-size: 10px;
+}
+.inspector-body {
+  overflow-y: auto;
+  padding: 12px;
+}
+.inspector-body .panel {
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+.tab-empty p {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.tab-empty code {
+  color: #6ad0e8;
+}
+
+/* §14.1 / §14.2 intent chain and task projection. */
+.intent-list,
+.task-list {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0;
+  font-size: 13px;
+}
+.intent-list button {
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+}
+.intent-list button.active {
+  border-color: #7a5cff;
+  color: #e6e9ef;
+}
+.intent-chain {
+  margin: 6px 0;
+  padding-left: 20px;
+  font-size: 12px;
+}
+.intent-chain li {
+  margin-bottom: 4px;
+}
+.task-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #262b36;
+}
+.task-status.task-done {
+  background: #1c3d2a;
+  color: #7ef0b0;
+}
+.task-status.task-running {
+  background: #3a3220;
+  color: #e3cfa7;
+}
+.task-status.task-blocked {
+  background: #4a1e22;
+  color: #ff9aa2;
+}
+.intent-conflict code {
+  display: block;
+  font-size: 12px;
+  color: #e3cfa7;
+  background: #2a2416;
+  border-left: 2px solid #e3cfa7;
+  padding: 4px 6px;
+}
+
+/* Narrow screens stack the three columns instead of overflowing. */
+@media (max-width: 1100px) {
+  .shell {
+    grid-template-columns: 1fr;
+  }
+  .rail,
+  .inspector {
+    position: static;
+    max-height: none;
+  }
+  .conversation {
+    max-height: none;
+    min-height: 40vh;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Chat-first polish (post-refactor): Markdown bodies, multiline composer,
+ * per-message affordances, live typing caret, jump-to-bottom, richer session
+ * rows and approval cards. Reuses the existing semantic palette
+ * (green #7ef0b0 / red #ff9aa2 / purple #7a5cff / amber #e3cfa7 / cyan #6ad0e8).
+ * ------------------------------------------------------------------------- */
+
+/* Markdown inside assistant bubbles. The bubble keeps pre-wrap for the user's
+   literal text, but rendered blocks manage their own spacing. */
+.bubble-text .md-p {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+}
+.bubble-text .md-p:last-child {
+  margin-bottom: 0;
+}
+.bubble-text .md-heading {
+  margin: 8px 0 4px;
+  font-size: 14px;
+  color: #e6e9ef;
+}
+.md-inline-code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  background: #0c0e13;
+  border: 1px solid #262b36;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.md-code {
+  margin: 6px 0;
+  padding: 8px 10px;
+  background: #0c0e13;
+  border: 1px solid #262b36;
+  border-left: 2px solid #6ad0e8;
+  border-radius: 6px;
+  overflow-x: auto;
+  white-space: pre;
+}
+.md-code code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12.5px;
+}
+.md-list {
+  margin: 4px 0 6px;
+  padding-left: 22px;
+}
+.md-list li {
+  margin: 2px 0;
+}
+.bubble-text a {
+  color: #6ad0e8;
+  text-decoration: underline;
+}
+
+/* Bubble header row: role label plus a copy affordance on hover. */
+.bubble-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bubble-head .bubble-role {
+  margin-bottom: 2px;
+}
+.copy-btn {
+  font-size: 11px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.bubble:hover .copy-btn {
+  opacity: 0.7;
+}
+.copy-btn:hover {
+  opacity: 1;
+}
+
+/* Live streaming caret after the in-progress assistant text. */
+.typing-caret {
+  display: inline-block;
+  width: 6px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -2px;
+  background: #7a5cff;
+  animation: caret-blink 1s steps(2, start) infinite;
+}
+@keyframes caret-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+/* Multiline composer. */
+.composer textarea {
+  flex: 1;
+  resize: vertical;
+  min-height: 44px;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+/* Floating "back to bottom" pill when the user has scrolled up. */
+.jump-bottom {
+  align-self: center;
+  margin-top: 4px;
+  font-size: 12px;
+  color: #6ad0e8;
+  background: #10222a;
+  border: 1px solid #2f6d7d;
+  border-radius: 999px;
+  padding: 2px 12px;
+  cursor: pointer;
+}
+
+/* Session rail rows: pick + local rename / hide affordances. */
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.session-pick {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-act {
+  font-size: 13px;
+  opacity: 0.55;
+  padding: 0 2px;
+}
+.session-row:hover .session-act {
+  opacity: 1;
+}
+.session-edit input {
+  width: 100%;
+}
+.sessions-hidden {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #9aa4b2;
+  margin: 6px 0 0;
+}
+
+/* Approval cards. */
+.approval-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.approval-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #262b36;
+  background: #12151c;
+}
+.approval-card.approval-open {
+  border-left: 3px solid #e3cfa7;
+}
+.approval-card.approval-passed {
+  border-left: 3px solid #7ef0b0;
+}
+.approval-card.approval-failed {
+  border-left: 3px solid #ff9aa2;
+}
+.approval-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.approval-tool {
+  font-size: 13px;
+  color: #e6e9ef;
+}
+.approval-policy {
+  font-size: 11px;
+  color: #9aa4b2;
+  background: #1a1f29;
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+.approval-reason {
+  font-size: 12px;
+  color: #b9c2cf;
+  margin: 4px 0 0;
+}
+.approval-countdown {
+  display: inline-block;
+  margin-top: 4px;
+  font-size: 12px;
+  color: #e3cfa7;
+}
+.approval-countdown.urgent {
+  color: #ff9aa2;
+}
+.approval-verdict {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.approval-verdict.approval-passed {
+  color: #7ef0b0;
+}
+.approval-verdict.approval-failed {
+  color: #ff9aa2;
+}
+.btn-allow {
+  border-color: #2f7d4f;
+  color: #7ef0b0;
+}
+.btn-deny {
+  border-color: #a13a44;
+  color: #ff9aa2;
+}
+

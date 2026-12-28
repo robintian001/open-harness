@@ -220,4 +220,22 @@ mod tests {
             .any(|c| matches!(c, ChatChunk::ToolCallStart { name, .. } if name == "fs.read")));
         assert!(matches!(&t2[0], ChatChunk::TextDelta(s) if s.contains("hello")));
     }
+
+    #[test]
+    fn fs_write_scenario_has_two_turns_and_a_write_call() {
+        let m = MockAdapter::fs_write_scenario("notes/a.md", "body");
+        let t1 = m.pop_turn().unwrap();
+        let t2 = m.pop_turn().unwrap();
+        assert!(m.pop_turn().is_none());
+        assert!(t1
+            .iter()
+            .any(|c| matches!(c, ChatChunk::ToolCallStart { name, .. } if name == "fs.write")));
+        // The write turn carries the target path in its arguments so the pipeline
+        // has a real diff to attribute (§32).
+        assert!(t1.iter().any(|c| matches!(
+            c,
+            ChatChunk::ToolCallArgsDelta { delta, .. } if delta.contains("notes/a.md")
+        )));
+        assert!(matches!(&t2[0], ChatChunk::TextDelta(s) if s.contains("notes/a.md")));
+    }
 }
