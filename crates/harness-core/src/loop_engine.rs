@@ -66,7 +66,9 @@ use crate::event::payload::{
 };
 use crate::event::SessionEvent;
 use crate::hooks::{HookOutcome, HookPoint, HookRegistry};
-use crate::ids::{AgentId, CompactionId, EventId, MessageId, StepId, ToolCallId, TurnId};
+use crate::ids::{
+    AgentId, CompactionId, EventId, MessageId, SessionId, StepId, ToolCallId, TurnId,
+};
 use crate::llm::{ChatChunk, ChatRequest, LlmAdapter, LlmError, ToolSpec};
 use crate::persist::EventDraft;
 use crate::session::Session;
@@ -82,6 +84,20 @@ pub trait ToolInvoker: Send + Sync {
     /// Run one tool invocation. Implementations are responsible for their
     /// own timeout / cancellation semantics beyond what the loop awaits.
     async fn invoke(&self, name: &str, arguments: JsonValue) -> InvokeOutcome;
+    /// Session-scoped variant used by the loop. Implementations that publish
+    /// live bus events (the §13 approval stage) tag them with `session_id` so
+    /// per-session subscribers actually receive them. The default ignores the
+    /// session and delegates to [`Self::invoke`], so invokers without bus
+    /// routing keep working untouched.
+    async fn invoke_in(
+        &self,
+        session_id: SessionId,
+        name: &str,
+        arguments: JsonValue,
+    ) -> InvokeOutcome {
+        let _ = session_id;
+        self.invoke(name, arguments).await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1251,6 +1267,7 @@ impl AgentLoop {
                     .unwrap_or_else(|| tr.arguments.clone());
                 let tools = self.tools.clone();
                 let permits = permits.clone();
+                let session_id = session.id();
                 awaiting.push(id);
                 // The call runs on its own task, so the span travels with the
                 // future instead of inheriting the current one (§18 `tool`).
@@ -1281,7 +1298,7 @@ impl AgentLoop {
                         // A closed semaphore (impossible here, but cheap to honour)
                         // still runs the call rather than dropping it.
                         let _permit = permits.acquire_owned().await.ok();
-                        let outcome = tools.invoke(&name, arguments).await;
+                        let outcome = tools.invoke_in(session_id, &name, arguments).await;
                         (id, outcome)
                     }
                     .instrument(tool_span),

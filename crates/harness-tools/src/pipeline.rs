@@ -273,11 +273,12 @@ impl Pipeline {
 
     /// Best-effort fan-out of an approval event onto the configured bus (§5.1).
     /// The durable log is written by the loop; these are live notifications, so
-    /// a nil session id and seq 0 are expected on the bus envelope.
-    fn publish(&self, payload: EventPayload) {
+    /// seq 0 is expected on the bus envelope. `session_id` is the owning session
+    /// (`run_with_session` supplies it) — per-session subscribers filter on it,
+    /// so a nil id here means the event reaches nobody.
+    fn publish(&self, session_id: SessionId, payload: EventPayload) {
         if let Some(bus) = &self.event_bus {
-            let ev = EventBuilder::new(0, now_millis(), SessionId::from_uuid(uuid::Uuid::nil()))
-                .build(payload);
+            let ev = EventBuilder::new(0, now_millis(), session_id).build(payload);
             bus.publish(Arc::new(ev));
         }
     }
@@ -292,9 +293,32 @@ fn now_millis() -> i64 {
 }
 
 /// Run the §23 pipeline for one tool call.
+///
+/// Session-less entry point: approval events leave unattributed (nil session
+/// id), which every per-session subscriber filters out. A loop that owns a
+/// session must call [`run_with_session`] instead so §13 confirmations reach
+/// the session's subscribers.
 pub async fn run(
     registry: &ToolRegistry,
     pipeline: &Pipeline,
+    name: &ToolName,
+    arguments: JsonValue,
+) -> Result<ToolRecord, PipelineError> {
+    run_with_session(
+        registry,
+        pipeline,
+        SessionId::from_uuid(uuid::Uuid::nil()),
+        name,
+        arguments,
+    )
+    .await
+}
+
+/// Run the §23 pipeline for one tool call on behalf of `session_id`.
+pub async fn run_with_session(
+    registry: &ToolRegistry,
+    pipeline: &Pipeline,
+    session_id: SessionId,
     name: &ToolName,
     arguments: JsonValue,
 ) -> Result<ToolRecord, PipelineError> {
@@ -352,14 +376,17 @@ pub async fn run(
             ApprovalDecision::RequireConfirm(approval_id) => {
                 let now = now_millis();
                 let deadline = now.saturating_add(outcome.timeout.as_millis() as i64);
-                pipeline.publish(EventPayload::ApprovalRequest(ApprovalRequestPayload {
-                    approval_id,
-                    tool_call_id,
-                    requestor: AgentId::new(),
-                    reason: format!("tool '{}' requires confirmation", schema.name),
-                    policy: "require_confirm".into(),
-                    deadline,
-                }));
+                pipeline.publish(
+                    session_id,
+                    EventPayload::ApprovalRequest(ApprovalRequestPayload {
+                        approval_id,
+                        tool_call_id,
+                        requestor: AgentId::new(),
+                        reason: format!("tool '{}' requires confirmation", schema.name),
+                        policy: "require_confirm".into(),
+                        deadline,
+                    }),
+                );
                 // §18: the confirmation wait is its own `approval` segment, so a
                 // human taking 4 minutes shows up as exactly that.
                 let approval_span = tracing::info_span!(
@@ -388,18 +415,24 @@ pub async fn run(
                 );
                 match resolved {
                     Ok(Some(Verdict::Allow)) => {
-                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
-                            approval_id,
-                            verdict: ApprovalVerdict::Allow,
-                            actor: ApprovalActor::User,
-                        }));
+                        pipeline.publish(
+                            session_id,
+                            EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                                approval_id,
+                                verdict: ApprovalVerdict::Allow,
+                                actor: ApprovalActor::User,
+                            }),
+                        );
                     }
                     Ok(Some(Verdict::Deny)) => {
-                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
-                            approval_id,
-                            verdict: ApprovalVerdict::Deny,
-                            actor: ApprovalActor::User,
-                        }));
+                        pipeline.publish(
+                            session_id,
+                            EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                                approval_id,
+                                verdict: ApprovalVerdict::Deny,
+                                actor: ApprovalActor::User,
+                            }),
+                        );
                         return Err(PipelineError::ApprovalDenied(format!(
                             "tool '{}' rejected by the approver",
                             schema.name
@@ -407,22 +440,28 @@ pub async fn run(
                     }
                     // Timed out, or the sender dropped without a verdict.
                     Err(_) => {
-                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
-                            approval_id,
-                            verdict: ApprovalVerdict::Timeout,
-                            actor: ApprovalActor::System,
-                        }));
+                        pipeline.publish(
+                            session_id,
+                            EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                                approval_id,
+                                verdict: ApprovalVerdict::Timeout,
+                                actor: ApprovalActor::System,
+                            }),
+                        );
                         return Err(PipelineError::ApprovalDenied(format!(
                             "tool '{}' confirmation timed out",
                             schema.name
                         )));
                     }
                     Ok(None) => {
-                        pipeline.publish(EventPayload::ApprovalDecision(ApprovalDecisionPayload {
-                            approval_id,
-                            verdict: ApprovalVerdict::Deny,
-                            actor: ApprovalActor::System,
-                        }));
+                        pipeline.publish(
+                            session_id,
+                            EventPayload::ApprovalDecision(ApprovalDecisionPayload {
+                                approval_id,
+                                verdict: ApprovalVerdict::Deny,
+                                actor: ApprovalActor::System,
+                            }),
+                        );
                         return Err(PipelineError::ApprovalDenied(format!(
                             "tool '{}' approval channel closed",
                             schema.name
@@ -1107,6 +1146,7 @@ mod tests {
         );
         let bus = Arc::new(harness_core::event_bus::EventBus::new(16));
         let mut collector = bus.subscribe();
+        let session = SessionId::new();
         let p = Pipeline::new(dir.path())
             .with_approval(Arc::new(engine.clone()))
             .with_event_bus(bus.clone());
@@ -1123,9 +1163,10 @@ mod tests {
             }
         });
 
-        let rec = run(
+        let rec = run_with_session(
             &fs_registry(),
             &p,
+            session,
             &ToolName::new("fs.read"),
             json!({"path": "a.txt"}),
         )
@@ -1133,13 +1174,18 @@ mod tests {
         .unwrap();
         assert_eq!(rec.status, ToolStatus::Ok);
 
-        // Both approval events reached the bus.
+        // Both approval events reached the bus, tagged with the caller's session
+        // — a nil id here would be dropped by every per-session forwarder (§24).
         let mut saw_request = false;
         let mut saw_allow = false;
         while let Ok(ev) = collector.try_recv() {
             match &ev.payload {
-                EventPayload::ApprovalRequest(_) => saw_request = true,
+                EventPayload::ApprovalRequest(_) => {
+                    assert_eq!(ev.session_id, session, "request must carry the session");
+                    saw_request = true;
+                }
                 EventPayload::ApprovalDecision(d) if d.verdict == ApprovalVerdict::Allow => {
+                    assert_eq!(ev.session_id, session, "decision must carry the session");
                     saw_allow = true
                 }
                 _ => {}

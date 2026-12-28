@@ -428,6 +428,102 @@ async fn approval_gate_blocks_until_resolved() {
     );
 }
 
+/// The UI approval path: a tool call issued from inside a session turn must
+/// surface `approval/request@1` on that session's `event/subscribe` stream.
+/// Regression: the pipeline used to publish with a nil session id, which the
+/// per-session forwarder drops, so the card never appeared.
+#[tokio::test]
+async fn session_turn_approval_request_reaches_the_subscriber() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "hello gate").unwrap();
+    let cfg = HarnessConfig {
+        workspace: dir.path().to_path_buf(),
+        security: harness_core::config::SecurityConfig {
+            approval: ApprovalPolicy::RequireConfirm,
+            approval_timeout_secs: 30,
+        },
+        ..HarnessConfig::default()
+    };
+    let state = ServerBuilder::new(cfg)
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::fs_read_scenario(
+            "README.md",
+            "hello gate",
+        )))
+        .token(Some("t3s".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "t3s").await;
+    let mut pending = Vec::new();
+
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    let sid = started["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sub = c
+        .request("event/subscribe", json!({"session_id": &sid}), &mut pending)
+        .await;
+    assert_eq!(sub["result"]["subscribed"], true);
+    c.request(
+        "session/send",
+        json!({"session_id": &sid, "text": "read README.md"}),
+        &mut pending,
+    )
+    .await;
+
+    // Reaching this notification already proves the event carried the session
+    // id: the forwarder filters `ev.session_id == sid` before it sends.
+    let request = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let n = c.wait_notification(&mut pending, "session/event").await;
+            if n["params"]["kind"] == "approval/request@1" {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("approval/request@1 never reached the subscriber");
+    assert!(
+        request["params"]
+            .to_string()
+            .contains("requires confirmation"),
+        "the request must carry its reason: {request}"
+    );
+
+    // A second connection resolves the gate; the turn then runs to completion.
+    let mut r = authed_client(addr, "t3s").await;
+    let mut rp = Vec::new();
+    let resolved = r
+        .request("approval/respond", json!({"verdict": "allow"}), &mut rp)
+        .await;
+    assert!(
+        resolved.get("result").is_some(),
+        "respond must find the pending request: {resolved}"
+    );
+
+    // Both the decision and the turn end reach the subscriber.
+    let mut saw_decision = false;
+    let mut saw_turn_end = false;
+    let finished = tokio::time::timeout(TIMEOUT, async {
+        while !(saw_decision && saw_turn_end) {
+            let n = c.wait_notification(&mut pending, "session/event").await;
+            match n["params"]["kind"].as_str() {
+                Some("approval/decision@1") => saw_decision = true,
+                Some("turn/end@1") => saw_turn_end = true,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        finished.is_ok(),
+        "turn must finish after allow (decision={saw_decision}, turn_end={saw_turn_end})"
+    );
+}
+
 // ---- §6.2 integration: cancel + export -------------------------------------
 
 #[tokio::test]

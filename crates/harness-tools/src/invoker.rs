@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::config::HarnessConfig;
+use harness_core::ids::SessionId;
 use harness_core::llm::ToolSpec;
 use harness_core::loop_engine::{InvokeOutcome, InvokeStatus, ToolInvoker};
 use harness_sandbox::Sandbox;
@@ -90,8 +91,28 @@ impl ToolInvoker for RegistryInvoker {
     }
 
     async fn invoke(&self, name: &str, arguments: JsonValue) -> InvokeOutcome {
+        // A bare invoke has no owning session, so approval events it publishes
+        // carry the nil id and reach no per-session subscriber.
+        self.invoke_in(SessionId::from_uuid(uuid::Uuid::nil()), name, arguments)
+            .await
+    }
+
+    async fn invoke_in(
+        &self,
+        session_id: SessionId,
+        name: &str,
+        arguments: JsonValue,
+    ) -> InvokeOutcome {
         let key = ToolName::new(name);
-        match crate::pipeline::run(&self.registry, &self.pipeline, &key, arguments).await {
+        match crate::pipeline::run_with_session(
+            &self.registry,
+            &self.pipeline,
+            session_id,
+            &key,
+            arguments,
+        )
+        .await
+        {
             Ok(rec) => InvokeOutcome {
                 status: match rec.status {
                     ToolStatus::Ok => InvokeStatus::Ok,
