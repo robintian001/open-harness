@@ -41,6 +41,20 @@ pub mod codes {
     pub const REPLAY_READONLY: i64 = 1010;
     pub const CHECKPOINT_WAITING: i64 = 1011;
     pub const ATTRIBUTION_MISS: i64 = 1012;
+    /// §11 / §24.2 (M7 A5): the self-update flow could not run — `[update].enabled`
+    /// is off, no signing key is configured, or the durable manifest queue is
+    /// unreachable. An operator/config condition, not a per-turn adjudication.
+    pub const UPDATE_UNAVAILABLE: i64 = 1013;
+    /// §11 / §24.2 (M7 B4): no skill is registered under the requested id (or it is
+    /// not reachable from the caller's scope). Distinct from 1005, which is a missing
+    /// *tool* — a skill that never loaded and a tool the registry lacks are different
+    /// answers a panel must not collapse.
+    pub const SKILL_NOT_FOUND: i64 = 1014;
+    /// §11 / §24.2 (M7 B4): an action was refused by a skill's own authority — the
+    /// `SkillMeta::allowed_tools` closed set rejecting a tool the skill may not drive
+    /// (§13 red line). A per-skill adjudication, so it is not 1003 (tenant) nor 1005
+    /// (no such tool).
+    pub const SKILL_DENIED: i64 = 1015;
     /// Storage-layer failures, including a turn closed by crash recovery
     /// (§15.2). Not part of the §24.2 RPC table; kept out of the 10xx
     /// attribution range collision by using the persistence block.

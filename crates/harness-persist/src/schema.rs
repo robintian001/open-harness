@@ -240,6 +240,49 @@ CREATE INDEX IF NOT EXISTS idx_replays_session ON replays(session_id, created_at
 CREATE INDEX IF NOT EXISTS idx_replays_branch ON replays(session_id, branch);
 "#;
 
+/// §11 / M7 A1: `update_manifests` — the durable record of signed manifests that have been
+/// fetched but not yet applied, so a restart resumes the apply (§15.2). The row stores the
+/// whole manifest as JSON (`manifest_json`) plus a few indexed columns so a reader can find
+/// the pending set without deserializing every row; `harness-persist` stays independent of
+/// `harness-update` by treating the body as an opaque blob it round-trips verbatim.
+/// `status` moves `pending` → `applied` / `aborted` as the applier consumes it.
+const V13_UPDATE_MANIFESTS: &str = r#"
+CREATE TABLE IF NOT EXISTS update_manifests(
+  manifest_id TEXT PRIMARY KEY,
+  target TEXT NOT NULL,
+  version TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  manifest_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_update_manifests_status ON update_manifests(status, created_at);
+"#;
+
+/// §11 / M7 B1: `skills` — the durable record of *plugin-sourced* skills only. A
+/// filesystem skill is re-scanned from its `SKILL.md` on every start (so on-disk
+/// edits stay authoritative and never go stale against a cached row), which is why
+/// only skills that arrive as part of a plugin install need a table. The row keeps
+/// enough to rebuild a `Skill::from_plugin` (its stable `skill_id`, the parsed
+/// `frontmatter_json`, the `body`) plus the owning `plugin_id` so uninstalling a
+/// plugin can withdraw the skills it shipped. `scope` is denormalised (§27) and
+/// `enabled` persists the operator's toggle across a restart.
+const V14_SKILLS: &str = r#"
+CREATE TABLE IF NOT EXISTS skills(
+  skill_id TEXT PRIMARY KEY,
+  plugin_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  frontmatter_json TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skills_plugin ON skills(plugin_id);
+CREATE INDEX IF NOT EXISTS idx_skills_scope ON skills(scope, name);
+"#;
+
 /// Every migration, newest last. Adding a statement here is the whole cost of
 /// a schema change; `migrate` applies only what a database has not seen.
 pub const MIGRATIONS: &[&str] = &[
@@ -255,6 +298,8 @@ pub const MIGRATIONS: &[&str] = &[
     V10_ATTRIBUTION_CHECKPOINT,
     V11_VERIFICATION_RUNS,
     V12_REPLAYS,
+    V13_UPDATE_MANIFESTS,
+    V14_SKILLS,
 ];
 
 /// The step that adds `events.event_id`, i.e. the one [`PostMigration`] backfills
@@ -498,6 +543,8 @@ mod tests {
             "change_blocks",
             "attribution_checkpoint",
             "verification_runs",
+            "update_manifests",
+            "skills",
             "schema_version",
         ] {
             let exists: i64 = sqlx::query(

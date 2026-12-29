@@ -26,6 +26,11 @@ const intentGet = vi.fn();
 const intentUpdate = vi.fn();
 const taskList = vi.fn();
 const taskStateSet = vi.fn();
+const skillList = vi.fn();
+const skillGet = vi.fn();
+const skillToggle = vi.fn();
+const skillInstall = vi.fn();
+const skillUninstall = vi.fn();
 
 vi.mock("@open-harness/sdk", async () => {
   const actual = await vi.importActual<typeof import("@open-harness/sdk")>("@open-harness/sdk");
@@ -54,6 +59,11 @@ vi.mock("@open-harness/sdk", async () => {
     intentUpdate = intentUpdate;
     taskList = taskList;
     taskStateSet = taskStateSet;
+    skillList = skillList;
+    skillGet = skillGet;
+    skillToggle = skillToggle;
+    skillInstall = skillInstall;
+    skillUninstall = skillUninstall;
   }
   return { ...actual, HarnessClient: FakeClient };
 });
@@ -77,6 +87,11 @@ beforeEach(() => {
   intentUpdate.mockReset();
   taskList.mockReset();
   taskStateSet.mockReset();
+  skillList.mockReset();
+  skillGet.mockReset();
+  skillToggle.mockReset();
+  skillInstall.mockReset();
+  skillUninstall.mockReset();
   sessionStart.mockResolvedValue({ session_id: "s1" });
 });
 
@@ -502,5 +517,90 @@ describe("useHarness §14.1 intent / §14.2 task", () => {
     expect(result.current.state.error).toBeUndefined();
     expect(taskList).toHaveBeenCalledWith("s1");
     expect(result.current.state.task.list).toEqual(pending);
+  });
+});
+
+describe("useHarness skills (§11, M7 C2)", () => {
+  const SK = "skill_11111111-1111-4111-8111-111111111111";
+  const summary = {
+    id: SK,
+    name: "writer",
+    description: "writes prose",
+    enabled: true,
+    scope: "local/default",
+    source: { kind: "filesystem" },
+  };
+
+  async function connected() {
+    const { result } = renderHook(() => useHarness());
+    await act(async () => {
+      await result.current.connect();
+    });
+    return result;
+  }
+
+  it("lists skills without needing an open session (scope-level, not session-level)", async () => {
+    const result = await connected();
+    skillList.mockResolvedValueOnce({ skills: [summary] });
+    await act(async () => {
+      await result.current.listSkills();
+    });
+    expect(result.current.state.activeSessionId).toBeUndefined();
+    expect(result.current.state.skills.list).toEqual([summary]);
+  });
+
+  it("applies the toggle verdict from the reply", async () => {
+    const result = await connected();
+    skillList.mockResolvedValueOnce({ skills: [summary] });
+    await act(async () => {
+      await result.current.listSkills();
+    });
+    expect(result.current.state.skills.list[0]!.enabled).toBe(true);
+    skillToggle.mockResolvedValueOnce({ skill_id: SK, enabled: false });
+    await act(async () => {
+      await result.current.toggleSkill(SK, false);
+    });
+    expect(result.current.state.skills.list[0]!.enabled).toBe(false);
+  });
+
+  it("re-lists on a 1015 instead of leaving a stuck switch", async () => {
+    const result = await connected();
+    const disabled = { ...summary, enabled: false };
+    skillList.mockResolvedValue({ skills: [disabled] });
+    // seed the list as enabled, then the enable attempt is refused 1015.
+    await act(async () => {
+      await result.current.listSkills();
+    });
+    skillList.mockResolvedValueOnce({ skills: [{ ...summary, enabled: true }] });
+    await act(async () => {
+      await result.current.listSkills();
+    });
+    expect(result.current.state.skills.list[0]!.enabled).toBe(true);
+    skillToggle.mockRejectedValueOnce({ code: 1015, message: "skill denied" });
+    await act(async () => {
+      await result.current.toggleSkill(SK, true);
+    });
+    // No banner; the truth is re-read, showing it stayed disabled.
+    expect(result.current.state.error).toBeUndefined();
+    expect(result.current.state.skills.list[0]!.enabled).toBe(false);
+  });
+
+  it("re-lists after install and clears the body after uninstall", async () => {
+    const result = await connected();
+    skillInstall.mockResolvedValueOnce({ plugin_id: "plug_a", installed: 2 });
+    skillList.mockResolvedValueOnce({ skills: [summary] });
+    await act(async () => {
+      await result.current.installSkills("plug_a");
+    });
+    expect(skillList).toHaveBeenCalled();
+    expect(result.current.state.skills.list).toEqual([summary]);
+
+    skillUninstall.mockResolvedValueOnce({ plugin_id: "plug_a", removed: 2 });
+    skillList.mockResolvedValueOnce({ skills: [] });
+    await act(async () => {
+      await result.current.uninstallSkills("plug_a");
+    });
+    expect(result.current.state.skills.active).toBeNull();
+    expect(result.current.state.skills.list).toEqual([]);
   });
 });

@@ -21,6 +21,8 @@ import type {
   ReplayStatusResult,
   SessionEvent,
   SessionMeta,
+  SkillSummary,
+  SkillView,
   TaskView,
   ToolDescriptor,
   VerificationRun,
@@ -191,6 +193,33 @@ export interface TaskState {
   list: TaskView[];
 }
 
+/**
+ * One `skill/invoked@1` read off the stream (§11, M7 C2): the loop matched a tool call to an
+ * enabled skill by name and recorded the invocation. Like a gate verdict it needs no round
+ * trip — the event is already in the trace — so the Skills panel can light up as skills run.
+ * `args_hash` (not the raw args) and `tool_call_ids` are what the payload carries (§11 B3).
+ */
+export interface SkillInvocationRecord {
+  skillId: string;
+  argsHash: string;
+  turnId: string;
+  toolCallIds: string[];
+  seq: number;
+}
+
+/**
+ * The §11 skills slice, read back over `skill/*` RPC (M7 C2). Skills live on the connection's
+ * scope, not on a session, so this slice is populated whether or not a session is open. The
+ * live registry is seeded at start (filesystem scan + durable plugin skills), so `list` is
+ * what the running loop can actually inject; `active` holds the full body of the one skill
+ * opened via `skill/get`; `invoked` is the stream-derived run history.
+ */
+export interface SkillsState {
+  list: SkillSummary[];
+  active: SkillView | null;
+  invoked: SkillInvocationRecord[];
+}
+
 export interface AppState {
   status: ConnectionStatus;
   error?: string;
@@ -217,6 +246,8 @@ export interface AppState {
   intent: IntentState;
   /** §14.2 task read projection (list/get/state-set). */
   task: TaskState;
+  /** §11 skills slice: the live registry, the opened body, and watched invocations (M7 C2). */
+  skills: SkillsState;
 }
 
 export const MAX_EVENTS = 500;
@@ -224,6 +255,7 @@ export const MAX_CHECKPOINT_HITS = 50;
 export const MAX_CHANGES = 200;
 export const MAX_GATE_RESULTS = 200;
 export const MAX_PROMOTIONS = 50;
+export const MAX_SKILL_INVOKED = 100;
 
 /**
  * The server base the login screen defaults to.
@@ -259,6 +291,7 @@ export const initialState: AppState = {
   replay: { record: null, diff: null, trunkSeesBranch: false, readonlyReason: null, promotions: [] },
   intent: { list: [], active: null, conflict: null },
   task: { list: [] },
+  skills: { list: [], active: null, invoked: [] },
 };
 
 export type Action =
@@ -292,6 +325,10 @@ export type Action =
   | { type: "intent/conflict"; reason: string }
   | { type: "intent/clear" }
   | { type: "task/set-list"; tasks: TaskView[] }
+  | { type: "skill/set-list"; skills: SkillSummary[] }
+  | { type: "skill/set-active"; view: SkillView | null }
+  | { type: "skill/toggle"; skillId: string; enabled: boolean }
+  | { type: "skill/clear" }
   | { type: "error"; message: string }
   | { type: "logout" };
 
@@ -467,6 +504,32 @@ export function branchPromotedFromEvent(event: SessionEvent): BranchPromotedReco
 }
 
 /**
+ * Turn a `skill/invoked@1` event into a run record, if it is one (§11, M7 C2).
+ *
+ * The loop appends this only when a tool call matched an enabled skill by name, so a row is
+ * proof the skill actually drove a turn. `skill_id` is the whole correlation; a row missing it
+ * is dropped rather than guessed at, since attributing an invocation to the wrong skill would
+ * light up a switch the user never flipped. Mirrors {@link gateResultFromEvent}.
+ */
+export function skillInvokedFromEvent(event: SessionEvent): SkillInvocationRecord | null {
+  if (event.kind !== "skill/invoked@1") return null;
+  const skillId = pickField(event, "skill_id");
+  if (typeof skillId !== "string") return null;
+  const argsHash = pickField(event, "args_hash");
+  const turnId = pickField(event, "turn_id");
+  const toolCallIds = pickField(event, "tool_call_ids");
+  return {
+    skillId,
+    argsHash: typeof argsHash === "string" ? argsHash : "",
+    turnId: typeof turnId === "string" ? turnId : "",
+    toolCallIds: Array.isArray(toolCallIds)
+      ? toolCallIds.filter((x): x is string => typeof x === "string")
+      : [],
+    seq: event.seq,
+  };
+}
+
+/**
  * Does the open branch still refuse writes? §34 makes promotion the only release, and the
  * server's `replay/status` answer is quoted through `trunkSeesBranch` when it has one.
  */
@@ -565,6 +628,14 @@ export function reducer(state: AppState, action: Action): AppState {
           readonlyReason: mine ? null : state.replay.readonlyReason,
         };
       }
+      // §11 C2: a landed invocation is stream truth about what the loop ran, kept like a
+      // gate verdict so the Skills panel lights up without a round trip.
+      const invocation = skillInvokedFromEvent(action.event);
+      let skills = state.skills;
+      if (invocation) {
+        const invoked = [...state.skills.invoked, invocation].slice(-MAX_SKILL_INVOKED);
+        skills = { ...state.skills, invoked };
+      }
       // The committed `assistant/message@1` carries the full text the deltas streamed
       // out, so once it lands the live tail for that session is spent: clear it so the
       // next turn streams into a fresh bubble instead of re-rendering committed text.
@@ -581,7 +652,7 @@ export function reducer(state: AppState, action: Action): AppState {
           }
         }
       }
-      return { ...state, events: trimmed, approvals, checkpoint, attribution, gate, replay, deltas };
+      return { ...state, events: trimmed, approvals, checkpoint, attribution, gate, replay, skills, deltas };
     }
     case "delta/append":
       return {
@@ -705,6 +776,28 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, intent: { ...state.intent, active: null, conflict: null } };
     case "task/set-list":
       return { ...state, task: { ...state.task, list: action.tasks } };
+    case "skill/set-list":
+      return { ...state, skills: { ...state.skills, list: action.skills } };
+    case "skill/set-active":
+      return { ...state, skills: { ...state.skills, active: action.view } };
+    case "skill/toggle":
+      // Move the switch on the reply's verdict, so a toggle the server accepted (and one it
+      // refused 1015, after which useHarness re-lists) never leaves the panel disagreeing.
+      return {
+        ...state,
+        skills: {
+          ...state.skills,
+          list: state.skills.list.map((s) =>
+            s.id === action.skillId ? { ...s, enabled: action.enabled } : s,
+          ),
+          active:
+            state.skills.active && state.skills.active.id === action.skillId
+              ? { ...state.skills.active, enabled: action.enabled }
+              : state.skills.active,
+        },
+      };
+    case "skill/clear":
+      return { ...state, skills: { ...state.skills, active: null } };
     case "error":
       return { ...state, error: action.message };
     case "logout":

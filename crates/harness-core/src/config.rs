@@ -581,6 +581,136 @@ impl AuthConfig {
     }
 }
 
+/// OTA release channel (§11.4, M7). `Stable` is the default so a stock binary
+/// never follows a pre-release feed it did not opt into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+    Canary,
+}
+
+impl UpdateChannel {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
+            "canary" => Some(Self::Canary),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+            Self::Canary => "canary",
+        }
+    }
+}
+
+/// §11 / §27 / M7 A4: how far an update channel is allowed to reach. A canary
+/// build is only useful if it lands on a bounded slice of tenants first, so the
+/// rollout gate is separate from the channel a manifest was published to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutMode {
+    /// Every scope may take the update. The default, so a plain `enabled = true`
+    /// config behaves the way A3 did before the gate existed.
+    #[default]
+    All,
+    /// No scope may take the update even when one is parked — a dry-run that
+    /// keeps the fetch/verify path warm without ever applying.
+    None,
+    /// Only scopes that are descendants of (or equal to) an allowlist entry.
+    Allowlist,
+}
+
+/// §11 / §27 / M7 A4: the tenant allowlist that gates `check`/`apply`. Each entry
+/// is a scope prefix (`org`, `org/team`); a requesting [`ScopeId`](crate::ids::ScopeId)
+/// matches when it is that segment path or nested beneath one. Empty under
+/// [`RolloutMode::Allowlist`] means nobody matches, which is the safe reading.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct Rollout {
+    pub mode: RolloutMode,
+    /// Scope prefixes, only consulted under [`RolloutMode::Allowlist`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowlist: Vec<String>,
+}
+
+/// OTA / self-update settings (§11, §29, M7 A1).
+///
+/// Disabled by default so a stock harness binary makes no outbound connection
+/// and fetches nothing on its own (零外联 red line): `enabled = false`, no
+/// `fetch_url`, no `pubkey_path`. Enabling it is an explicit operator decision.
+/// The signing key material lives on disk behind `pubkey_path`, never inline
+/// (§13 red line).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct UpdateConfig {
+    /// Master switch. Off, `update/check` refuses and nothing is fetched.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Which release feed to follow (§11.4).
+    pub channel: UpdateChannel,
+    /// Path to the ed25519 public key used to verify manifest signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey_path: Option<PathBuf>,
+    /// Signed-manifest fetch URL. `http(s)://` for the online channel; a
+    /// `file://` URL keeps the flow local (§11.4, A4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub fetch_url: Option<Url>,
+    /// Local directory holding pre-staged manifests / binaries, used when the
+    /// network is unavailable or the fetch channel is offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_dir: Option<PathBuf>,
+    /// §11 / §27 (M7 A4): how far a fetched update is allowed to reach. Defaults
+    /// to [`RolloutMode::All`], so an operator who only set `enabled = true` keeps
+    /// the pre-A4 behaviour until they narrow it deliberately.
+    #[serde(default)]
+    pub rollout: Rollout,
+}
+
+/// §11 / §29 (M7 B2): filesystem skill discovery settings.
+///
+/// On by default, but an empty or absent skill directory is indistinguishable
+/// from the feature being off — no skill is discovered, so a stock binary's
+/// behaviour is unchanged until an operator actually drops a `SKILL.md` on disk.
+/// The two built-in roots follow the DSH convention (`<scope>/.harness/skills/*/SKILL.md`,
+/// never recursive); `override_paths` lets an operator add roots. A later root
+/// outranks an earlier one of the same skill name, so project beats user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct SkillsConfig {
+    /// Master switch. Off, nothing is scanned regardless of the directories.
+    pub enabled: bool,
+    /// User-level skills root. `None` resolves to `$HOME/.harness/skills`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_dir: Option<PathBuf>,
+    /// Project-level skills root. `None` resolves to `<workspace>/.harness/skills`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<PathBuf>,
+    /// Extra roots, scanned last and therefore highest priority (§11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub override_paths: Vec<PathBuf>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            // On by default; an empty directory keeps behaviour identical to off.
+            enabled: true,
+            user_dir: None,
+            project_dir: None,
+            override_paths: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct HarnessConfig {
@@ -618,6 +748,15 @@ pub struct HarnessConfig {
     /// 200 events) and a fresh branch read-only until promoted.
     #[serde(default)]
     pub replay: ReplayConfig,
+    /// §11 / §29: OTA / self-update settings (M7). Absent in a pre-M7 TOML, which is the
+    /// documented default: disabled, so a stock binary fetches nothing and opens no socket.
+    #[serde(default)]
+    pub update: UpdateConfig,
+    /// §11 / §29: filesystem skill discovery (M7 B2). Absent in a pre-B2 TOML, which is the
+    /// documented default: enabled but pointed at the conventional empty directories, so
+    /// discovery yields nothing until a `SKILL.md` is actually placed on disk.
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 /// §34 / §29: the branch replay engine's own settings.
@@ -908,6 +1047,8 @@ impl Default for HarnessConfig {
             attribution: AttributionConfig::default(),
             gate: GateConfig::default(),
             replay: ReplayConfig::default(),
+            update: UpdateConfig::default(),
+            skills: SkillsConfig::default(),
         }
     }
 }
@@ -1541,5 +1682,61 @@ mod tests {
         let cli = vec![("auth.enforce".to_string(), "true".to_string())];
         let cfg = HarnessConfig::load_from(dir.path(), None, &cli);
         assert!(cfg.auth.enforce);
+    }
+
+    // --- M7 A1: OTA / update config -------------------------------------
+
+    #[test]
+    fn update_defaults_are_off_with_no_outbound_channel() {
+        // 零外联 red line: a stock config fetches nothing and carries no key path.
+        let cfg = HarnessConfig::default();
+        assert!(!cfg.update.enabled);
+        assert_eq!(cfg.update.channel, UpdateChannel::Stable);
+        assert!(cfg.update.pubkey_path.is_none());
+        assert!(cfg.update.fetch_url.is_none());
+        assert!(cfg.update.offline_dir.is_none());
+    }
+
+    #[test]
+    fn update_channel_parses_and_round_trips() {
+        assert_eq!(UpdateChannel::parse("stable"), Some(UpdateChannel::Stable));
+        assert_eq!(UpdateChannel::parse("BETA"), Some(UpdateChannel::Beta));
+        assert_eq!(
+            UpdateChannel::parse(" canary "),
+            Some(UpdateChannel::Canary)
+        );
+        assert_eq!(UpdateChannel::parse("nightly"), None);
+        for ch in [
+            UpdateChannel::Stable,
+            UpdateChannel::Beta,
+            UpdateChannel::Canary,
+        ] {
+            assert_eq!(UpdateChannel::parse(ch.as_str()), Some(ch));
+        }
+    }
+
+    #[test]
+    fn update_section_parses_from_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/ota.toml",
+            "[update]\nenabled = true\nchannel = \"canary\"\npubkey_path = \"/keys/update.pub\"\nfetch_url = \"file:///srv/manifests\"\noffline_dir = \"/var/cache/harness\"\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("ota"), &[]);
+        assert!(cfg.update.enabled);
+        assert_eq!(cfg.update.channel, UpdateChannel::Canary);
+        assert_eq!(
+            cfg.update.pubkey_path,
+            Some(PathBuf::from("/keys/update.pub"))
+        );
+        assert_eq!(
+            cfg.update.fetch_url.as_ref().map(|u| u.as_str()),
+            Some("file:///srv/manifests")
+        );
+        assert_eq!(
+            cfg.update.offline_dir,
+            Some(PathBuf::from("/var/cache/harness"))
+        );
     }
 }

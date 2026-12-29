@@ -243,6 +243,14 @@ pub trait SessionPersistence: Send + Sync {
         None
     }
 
+    /// §18 / M7 C1: the read half of the audit channel (list a scope's rows,
+    /// verify its hash chain). `None` = this backend keeps no durable audit table
+    /// (a memory store is a test/embedder choice), so `audit/list` and
+    /// `audit/verify` answer `available: false` rather than inventing a chain.
+    fn audit_reader(&self) -> Option<Arc<dyn crate::audit::AuditReader>> {
+        None
+    }
+
     /// §32: the change-block table sharing this backend, so an attribution query can
     /// read persisted history without a second database. `None` = this store keeps no
     /// attribution rows, and the caller answers from the live index alone (a rebuild
@@ -270,6 +278,22 @@ pub trait SessionPersistence: Send + Sync {
     /// `replay/promote` can find a branch created by an earlier request — possibly from an
     /// earlier process. `None` = records live only in this process.
     fn replay_store(&self) -> Option<Arc<dyn crate::replay::ReplayStore>> {
+        None
+    }
+
+    /// §11 / M7 A3: the `update_manifests` queue sharing this backend, so an
+    /// interrupted apply resumes from the pending set after a restart (§15.2). `None`
+    /// = this store keeps no manifest rows, and the caller can only fetch-and-apply in
+    /// one sitting (nothing survives to resume).
+    fn update_store(&self) -> Option<Arc<dyn crate::update::UpdateManifestStore>> {
+        None
+    }
+
+    /// §11 / M7 B4: the durable plugin-shipped skill set sharing this backend
+    /// (migration V14). `skill/install` reads a plugin's rows from here to activate
+    /// its skills, and a restart re-seeds the live registry from `list_all`. `None` =
+    /// this store keeps no skill table, so plugin skills never survive a restart.
+    fn skill_store(&self) -> Option<Arc<dyn crate::skill::SkillStore>> {
         None
     }
 
@@ -343,6 +367,10 @@ pub struct InMemoryPersistence {
     /// §34 / §15.3: the snapshot and replay registries, on the same lifetime rule.
     snapshots: Arc<crate::replay::InMemorySnapshotStore>,
     replays: Arc<crate::replay::InMemoryReplayStore>,
+    /// §11 / M7 A3: the pending-manifest queue, on the same lifetime rule.
+    manifests: Arc<crate::update::InMemoryUpdateStore>,
+    /// §11 / M7 B4: the plugin-shipped skill table, on the same lifetime rule.
+    skills: Arc<crate::skill::InMemorySkillStore>,
 }
 
 #[derive(Debug, Default)]
@@ -375,6 +403,16 @@ impl InMemoryPersistence {
     /// The §34 replay registry behind this store, for test assertions.
     pub fn replay_rows(&self) -> Arc<crate::replay::InMemoryReplayStore> {
         self.replays.clone()
+    }
+
+    /// The §11 pending-manifest queue behind this store, for test assertions.
+    pub fn manifest_rows(&self) -> Arc<crate::update::InMemoryUpdateStore> {
+        self.manifests.clone()
+    }
+
+    /// The §11 / M7 B4 plugin-shipped skill table behind this store, for test assertions.
+    pub fn skill_rows(&self) -> Arc<crate::skill::InMemorySkillStore> {
+        self.skills.clone()
     }
 
     /// Total events persisted across all sessions (test assertion helper).
@@ -561,6 +599,14 @@ impl SessionPersistence for InMemoryPersistence {
 
     fn replay_store(&self) -> Option<Arc<dyn crate::replay::ReplayStore>> {
         Some(self.replays.clone())
+    }
+
+    fn update_store(&self) -> Option<Arc<dyn crate::update::UpdateManifestStore>> {
+        Some(self.manifests.clone())
+    }
+
+    fn skill_store(&self) -> Option<Arc<dyn crate::skill::SkillStore>> {
+        Some(self.skills.clone())
     }
 }
 

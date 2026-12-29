@@ -16,6 +16,8 @@ futures      = { workspace = true }
 async-trait  = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
+# §11 / M7 Skills: SKILL.md YAML frontmatter parsing (`skill::SkillMeta`).
+serde_yaml   = { workspace = true }
 schemars     = { workspace = true }
 thiserror    = { workspace = true }
 tracing      = { workspace = true }
@@ -24,6 +26,12 @@ figment      = { workspace = true }
 uuid         = { workspace = true }
 crc32fast    = { workspace = true }
 url          = { workspace = true }
+# §11 / M7 B3: `skill/invoked@1` carries a SHA-256 of the call arguments as
+# `args_hash`, so a reader correlates an invocation without the raw prompt. Both
+# are already in the tree via `harness-update` (A1), so `cargo deny` sees no new
+# source.
+sha2         = { workspace = true }
+hex          = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

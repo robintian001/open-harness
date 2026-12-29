@@ -4,7 +4,7 @@
  * These mirror the Rust server exactly: the request/response envelope from
  * `harness-server/src/rpc.rs`, the method table from `handlers/mod.rs`, the two
  * notification streams (`session/event`, `session/delta`) and the §17 event
- * `kind` vocabulary (27 kinds as of M6 PR-F — new kinds are additive only, so this
+ * `kind` vocabulary (33 kinds as of M7 B1 — new kinds are additive only, so this
  * union grows but never breaks).
  */
 
@@ -27,10 +27,13 @@ export const Codes = {
   ReplayReadonly: 1010,
   CheckpointWaiting: 1011,
   AttributionMiss: 1012,
+  UpdateUnavailable: 1013,
+  SkillNotFound: 1014,
+  SkillDenied: 1015,
 } as const;
 
 /**
- * The §24.2 domain value range. Mirrors `harness_core::error::codes` 1001–1012;
+ * The §24.2 domain value range. Mirrors `harness_core::error::codes` 1001–1015;
  * consumers switch on this instead of magic numbers (same table the UI uses).
  */
 export type ApiErrorCode =
@@ -45,7 +48,10 @@ export type ApiErrorCode =
   | typeof Codes.TaskGateUnmet
   | typeof Codes.ReplayReadonly
   | typeof Codes.CheckpointWaiting
-  | typeof Codes.AttributionMiss;
+  | typeof Codes.AttributionMiss
+  | typeof Codes.UpdateUnavailable
+  | typeof Codes.SkillNotFound
+  | typeof Codes.SkillDenied;
 
 /**
  * Lifecycle of a `checkpoint/set` anchor (§14.3, §22.1). The server serialises it
@@ -132,6 +138,24 @@ export const EVENT_KINDS = [
   // §34 (M6 PR-F): the only place a branch's promotion is recorded — an append on the trunk,
   // which is what makes the branch's rows part of the trunk's derived history (§34 「新提交」).
   "session/branch_promoted@1",
+  // §17.2 (M7 A2): a plugin's tools joining or leaving the registry, including a runtime
+  // hot-replace. The log records the change; it never rewrites what the plugin already did.
+  "plugin/loaded@1",
+  "plugin/unloaded@1",
+  // §11 / §17.2 (M7 B1): the skill lifecycle — a SKILL.md or plugin-shipped skill
+  // loading, unloading, being invoked in a turn, or having its enabled flag toggled.
+  "skill/loaded@1",
+  "skill/unloaded@1",
+  "skill/invoked@1",
+  "skill/toggle@1",
+  // §11 / §17.2 (M7 A3): the core self-update flow — a check against a release channel,
+  // a pending manifest applied onto a binary, and an abort that names the live turns the
+  // swap interrupted (§15.2 restart handoff). `update/rollback@1` (A4) restores the
+  // `.old` backup a prior apply left behind.
+  "update/check@1",
+  "update/apply@1",
+  "update/abort@1",
+  "update/rollback@1",
 ] as const;
 
 /** The `kind` discriminator carried by every persisted session event (§17). */
@@ -212,6 +236,12 @@ export interface FileChangeData {
   /** `IntentVersion` on the wire: the ordinal, not `v7`. */
   intent_version?: number;
   supersedes?: string;
+  /**
+   * §11 / M7 B3: the skill that drove this change, when the harness can say so.
+   * It rides only the append-only event JSON (never a `change_blocks` column, so
+   * `SCHEMA_VERSION` stays 14); absent it, correlate `skill/invoked@1` by `turn_id`.
+   */
+  skill_id?: string;
 }
 
 /**
@@ -488,6 +518,161 @@ export interface BranchPromotedData {
   through_seq: number;
   branch_events: number;
   superseded?: string[];
+}
+
+/** §17.2 (M7 A2): the `plugin/loaded@1` body (`PluginLoadedPayload`). */
+export interface PluginLoadedData {
+  plugin_id: string;
+  version?: string;
+  tools?: string[];
+  replaced: boolean;
+}
+
+/** §17.2 (M7 A2): the `plugin/unloaded@1` body (`PluginUnloadedPayload`). */
+export interface PluginUnloadedData {
+  plugin_id: string;
+  tools?: string[];
+}
+
+/** §11 / §17.2 (M7 B1): the `skill/loaded@1` body (`SkillLoadedPayload`). */
+export interface SkillLoadedData {
+  skill_id: string;
+  name: string;
+  source: string;
+  version?: string;
+  replaced: boolean;
+}
+
+/** §11 / §17.2 (M7 B1): the `skill/unloaded@1` body (`SkillUnloadedPayload`). */
+export interface SkillUnloadedData {
+  skill_id: string;
+  name: string;
+}
+
+/** §11 / §17.2 (M7 B1): the `skill/invoked@1` body (`SkillInvokedPayload`). */
+export interface SkillInvokedData {
+  skill_id: string;
+  args_hash: string;
+  turn_id: string;
+  tool_call_ids?: string[];
+}
+
+/** §11 / §17.2 (M7 B1): the `skill/toggle@1` body (`SkillTogglePayload`). */
+export interface SkillToggleData {
+  skill_id: string;
+  name: string;
+  enabled: boolean;
+}
+
+/**
+ * §11 / §24.1 (M7 B4): where a skill came from, as the `skill/*` RPC reports it.
+ * A filesystem skill carries its `path`; a plugin skill carries its `plugin_id`
+ * (the durable source `skill/install` / `skill/uninstall` address by).
+ */
+export interface SkillSource {
+  kind: "filesystem" | "plugin";
+  path?: string;
+  plugin_id?: string;
+}
+
+/** §11 (M7 B4): a skill's parsed frontmatter (`SkillMeta` on the server). */
+export interface SkillMeta {
+  name: string;
+  description?: string;
+  allowed_tools?: string[];
+  subscribes?: string[];
+  version?: string | null;
+}
+
+/** §11 (M7 B4): a skill summary as `skill/list` returns it (no body). */
+export interface SkillSummary {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  scope: string;
+  source: SkillSource;
+}
+
+/** §11 (M7 B4): a full skill as `skill/get` returns it — the summary plus body/frontmatter. */
+export interface SkillView extends SkillSummary {
+  body: string;
+  frontmatter: SkillMeta;
+}
+
+/** §11 (M7 B4): the `skill/list` result envelope. */
+export interface SkillListResult {
+  skills: SkillSummary[];
+}
+
+/**
+ * §18 (M7 C1): one committed audit row as `audit/list` surfaces it — the wire view of
+ * the tamper-evident chain, including the identity/timestamp/digest fields a writer cannot
+ * supply. `payload` is the row's action detail (a JSON object, or a string the backend could
+ * not parse back into one). `prev_hash`/`hash` are the chain links an operator re-verifies.
+ */
+export interface AuditRow {
+  audit_id: string;
+  ts: number;
+  scope: string;
+  actor: string;
+  kind: string;
+  target: string;
+  payload: unknown;
+  prev_hash: string;
+  hash: string;
+}
+
+/** §18 (M7 C1): the `audit/list` envelope; `available` is false with no durable table. */
+export interface AuditListResult {
+  available: boolean;
+  scope?: string;
+  count: number;
+  entries: AuditRow[];
+}
+
+/**
+ * §18 (M7 C1): the `audit/verify` report. `ok` iff every row re-hashes and links; the first
+ * offending row is named by `broken_at` (0-based, chain order) and `reason` when it broke.
+ */
+export interface AuditVerifyResult {
+  available: boolean;
+  scope?: string;
+  ok: boolean;
+  rows: number;
+  broken_at?: number | null;
+  reason?: string | null;
+}
+
+/** §11 / §17.2 (M7 A3): the `update/check@1` body (`UpdateCheckPayload`). */
+export interface UpdateCheckData {
+  channel: string;
+  current_version: string;
+  available_version?: string;
+  manifest_id?: string;
+}
+
+/** §11 / §17.2 (M7 A3): the `update/apply@1` body (`UpdateApplyPayload`). */
+export interface UpdateApplyData {
+  target: string;
+  version: string;
+  manifest_id: string;
+  backup_path?: string;
+}
+
+/** §11 / §17.2 (M7 A3): the `update/abort@1` body (`UpdateAbortPayload`). */
+export interface UpdateAbortData {
+  manifest_id: string;
+  turn_ids?: string[];
+  reason: string;
+}
+
+/** §11 / §17.2 (M7 A4): the `update/rollback@1` body (`UpdateRollbackPayload`). */
+export interface UpdateRollbackData {
+  target: string;
+  manifest_id: string;
+  to_version?: string;
+  backup_path?: string;
 }
 
 /** §34: does this record still refuse writes on its branch? Promotion is the only release. */

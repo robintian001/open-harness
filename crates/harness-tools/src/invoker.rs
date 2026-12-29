@@ -15,10 +15,12 @@ use harness_sandbox::Sandbox;
 use serde_json::Value as JsonValue;
 
 use crate::pipeline::{Pipeline, ToolStatus};
-use crate::registry::{ToolName, ToolRegistry};
+use crate::registry::{SharedRegistry, ToolName};
 
 pub struct RegistryInvoker {
-    registry: Arc<ToolRegistry>,
+    /// Shared, runtime-editable handle (§30 hot-replace): a plugin swap mutates
+    /// the registry behind this `Arc`, and every later call observes the new set.
+    registry: SharedRegistry,
     pipeline: Pipeline,
 }
 
@@ -26,7 +28,7 @@ impl RegistryInvoker {
     /// The M1-shaped constructor: a workspace and, if the host has one, the
     /// §5.2 backend dangerous tools must run behind.
     pub fn new(
-        registry: Arc<ToolRegistry>,
+        registry: SharedRegistry,
         workspace_root: impl Into<std::path::PathBuf>,
         sandbox: Option<Arc<dyn Sandbox>>,
     ) -> Self {
@@ -38,7 +40,7 @@ impl RegistryInvoker {
     }
 
     /// Full control over every §23 input.
-    pub fn with_pipeline(registry: Arc<ToolRegistry>, pipeline: Pipeline) -> Self {
+    pub fn with_pipeline(registry: SharedRegistry, pipeline: Pipeline) -> Self {
         Self { registry, pipeline }
     }
 
@@ -46,7 +48,7 @@ impl RegistryInvoker {
     /// sandbox limits come from it (§29).
     pub fn from_config(
         cfg: &HarnessConfig,
-        registry: Arc<ToolRegistry>,
+        registry: SharedRegistry,
         sandbox: Option<Arc<dyn Sandbox>>,
     ) -> Self {
         let pipeline = Pipeline::new(cfg.workspace.clone())
@@ -60,6 +62,12 @@ impl RegistryInvoker {
         Self { registry, pipeline }
     }
 
+    /// The shared registry handle, so a host (or a plugin-swap path) can mutate
+    /// the same tool set this invoker dispatches against.
+    pub fn registry(&self) -> &SharedRegistry {
+        &self.registry
+    }
+
     pub fn pipeline(&self) -> &Pipeline {
         &self.pipeline
     }
@@ -70,7 +78,10 @@ impl ToolInvoker for RegistryInvoker {
     /// Only tools the §23 `capability` stage would actually let through. The
     /// model is not offered a shell it cannot use.
     fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.registry
+        // Short synchronous read lock: `schemas()` clones out, then the guard
+        // drops before any `await` (there are none in this method).
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        registry
             .schemas()
             .into_iter()
             .filter(|s| {
@@ -87,7 +98,11 @@ impl ToolInvoker for RegistryInvoker {
     }
 
     fn has_tool(&self, name: &str) -> bool {
-        self.registry.get(&ToolName::new(name)).is_some()
+        self.registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ToolName::new(name))
+            .is_some()
     }
 
     async fn invoke(&self, name: &str, arguments: JsonValue) -> InvokeOutcome {
@@ -104,15 +119,30 @@ impl ToolInvoker for RegistryInvoker {
         arguments: JsonValue,
     ) -> InvokeOutcome {
         let key = ToolName::new(name);
-        match crate::pipeline::run_with_session(
-            &self.registry,
-            &self.pipeline,
-            session_id,
-            &key,
-            arguments,
-        )
-        .await
-        {
+        // Snapshot the tool under a short read lock and drop the guard before
+        // the pipeline `await`s: a `std::sync` guard is not `Send`, so holding it
+        // across `await` would both break the future's `Send` bound and risk
+        // deadlocking a swap that wants the write lock. An unregistered name is
+        // reported exactly as the registry-owning path would: `UnknownTool`.
+        let tool = self
+            .registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key);
+        let outcome = match tool {
+            Some(tool) => {
+                crate::pipeline::run_tool_with_session(
+                    tool,
+                    &self.pipeline,
+                    session_id,
+                    &key,
+                    arguments,
+                )
+                .await
+            }
+            None => Err(crate::pipeline::PipelineError::UnknownTool(key.to_string())),
+        };
+        match outcome {
             Ok(rec) => InvokeOutcome {
                 status: match rec.status {
                     ToolStatus::Ok => InvokeStatus::Ok,
@@ -160,7 +190,11 @@ mod tests {
 
     #[test]
     fn specs_include_the_file_tools_and_exclude_the_shell() {
-        let inv = RegistryInvoker::new(Arc::new(default_registry()), std::env::temp_dir(), None);
+        let inv = RegistryInvoker::new(
+            crate::shared_registry(default_registry()),
+            std::env::temp_dir(),
+            None,
+        );
         let names: Vec<_> = inv.tool_specs().into_iter().map(|s| s.name).collect();
         assert!(names.iter().any(|n| n == "fs.read"));
         assert!(names.iter().any(|n| n == "fs.write"));
@@ -182,7 +216,7 @@ mod tests {
         };
         let inv = RegistryInvoker::from_config(
             &cfg,
-            Arc::new(crate::registry_for(&cfg)),
+            crate::shared_registry(crate::registry_for(&cfg)),
             Some(Arc::new(LocalSandbox::new(cfg.workspace.clone()))),
         );
         let names: Vec<_> = inv.tool_specs().into_iter().map(|s| s.name).collect();
@@ -213,7 +247,7 @@ mod tests {
         };
         let inv = RegistryInvoker::from_config(
             &cfg,
-            Arc::new(crate::registry_for(&cfg)),
+            crate::shared_registry(crate::registry_for(&cfg)),
             Some(Arc::new(LocalSandbox::new(dir.path()))),
         );
         assert!(inv.tool_specs().into_iter().any(|s| s.name == "bash"));
@@ -232,7 +266,11 @@ mod tests {
             tools: vec![ToolConfig::new("bash", true)],
             ..HarnessConfig::default()
         };
-        let inv = RegistryInvoker::from_config(&cfg, Arc::new(crate::registry_for(&cfg)), None);
+        let inv = RegistryInvoker::from_config(
+            &cfg,
+            crate::shared_registry(crate::registry_for(&cfg)),
+            None,
+        );
         let out = inv.invoke("bash", json!({"command": "touch nope"})).await;
         assert_eq!(out.status, InvokeStatus::Error);
         assert!(
@@ -242,5 +280,60 @@ mod tests {
         );
         // Refusing for lack of a boundary must not have run the command.
         assert!(!dir.path().join("nope").exists());
+    }
+
+    /// §30 (M7 A2): mutating the shared registry behind a live invoker is observed
+    /// by the next call — the primitive the plugin hot-replace rides on.
+    #[tokio::test]
+    async fn a_registry_swap_is_observed_by_the_next_call() {
+        let shared = crate::shared_registry(default_registry());
+        let inv = RegistryInvoker::new(shared.clone(), std::env::temp_dir(), None);
+        assert!(inv.has_tool("fs.read"));
+
+        // Drop one tool from the live registry; the invoker sees it gone at once.
+        shared
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ToolName::new("fs.read"));
+        assert!(!inv.has_tool("fs.read"));
+        assert!(inv.has_tool("fs.write"));
+        let out = inv.invoke("fs.read", json!({"path": "x"})).await;
+        assert_eq!(out.status, InvokeStatus::Error);
+        assert!(out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("tool not registered")));
+
+        // Register a brand-new name; it is callable without rebuilding the invoker.
+        struct Echo;
+        #[async_trait]
+        impl crate::tool::Tool for Echo {
+            fn schema(&self) -> crate::tool::ToolSchema {
+                crate::tool::ToolSchema {
+                    name: ToolName::new("echo.ping"),
+                    description: "echo".into(),
+                    parameters: json!({"type": "object"}),
+                    dangerous: false,
+                    needs_sandbox: false,
+                    network: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &crate::tool::ToolContext<'_>,
+                _args: JsonValue,
+            ) -> crate::tool::ToolResult {
+                Ok(crate::tool::ToolOutput::text("pong", false))
+            }
+        }
+        shared
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .register(Arc::new(Echo))
+            .unwrap();
+        assert!(inv.has_tool("echo.ping"));
+        let out = inv.invoke("echo.ping", json!({})).await;
+        assert_eq!(out.status, InvokeStatus::Ok, "{:?}", out.error);
+        assert_eq!(out.content, "pong");
     }
 }

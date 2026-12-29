@@ -18,7 +18,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use base64::Engine;
 use harness_core::config::{ApprovalPolicy, AuthConfig, HarnessConfig, JwtAlg};
 use harness_core::error::codes;
+use harness_core::ids::{PluginId, SkillId};
 use harness_core::persist::InMemoryPersistence;
+use harness_core::skill::{Skill, SkillMeta};
 use harness_llm::MockAdapter;
 use harness_server::{auth, bind, ServerBuilder, ServerState};
 
@@ -213,6 +215,187 @@ async fn tools_list_returns_registered_schemas() {
     assert!(names.contains(&"fs.read"), "{names:?}");
     assert!(names.contains(&"fs.write"), "{names:?}");
     assert!(names.contains(&"fs.list"), "{names:?}");
+}
+
+// §11 / §24.1 (M7 A5): the update/* RPC group over the zero-outbound default.
+#[tokio::test]
+async fn update_group_holds_the_zero_outbound_red_line() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("t1".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "t1").await;
+    let mut pending = Vec::new();
+
+    // update/check with [update].enabled off (the default) reports disabled and
+    // fetches nothing.
+    let reply = c.request("update/check", json!({}), &mut pending).await;
+    assert_eq!(reply["result"]["enabled"], json!(false), "{reply}");
+    assert!(reply["result"]["available_version"].is_null(), "{reply}");
+
+    // update/status reads the (empty) durable queue.
+    let status = c.request("update/status", json!({}), &mut pending).await;
+    assert_eq!(
+        status["result"]["manifests"].as_array().unwrap().len(),
+        0,
+        "{status}"
+    );
+
+    // update/apply is refused before any disk work while updates are off (1013).
+    let apply = c.request("update/apply", json!({}), &mut pending).await;
+    assert_eq!(apply["error"]["code"], codes::UPDATE_UNAVAILABLE, "{apply}");
+}
+
+// §11 / §24.1 (M7 B4): the skill/* RPC group drives the live `SkillRegistry` over the
+// durable plugin-skill queue. `install` is the A2 seam: a plugin's skills are recorded
+// in the store (here, after build, so the registry starts without them), and the RPC
+// promotes them; `toggle` adjudicates a skill's own authority; `uninstall` withdraws.
+#[tokio::test]
+async fn skill_group_installs_gets_toggles_and_uninstalls() {
+    let store = Arc::new(InMemoryPersistence::new());
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(store)
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("t1".into()))
+        .build()
+        .await
+        .unwrap();
+
+    let skill_store = state
+        .skill_store
+        .clone()
+        .expect("the backend keeps a durable skill queue");
+    let plugin = PluginId::new();
+    let writer = Skill::from_plugin(
+        SkillId::new(),
+        SkillMeta {
+            name: "writer".into(),
+            description: "writes prose".into(),
+            ..Default::default()
+        },
+        "# writer body",
+        plugin,
+        ScopeId::default_local(),
+    );
+    skill_store.insert(&writer).await.unwrap();
+    // An inert skill: a non-empty allowed_tools closed set naming no loaded tool.
+    let ghost = Skill::from_plugin(
+        SkillId::new(),
+        SkillMeta {
+            name: "ghost".into(),
+            allowed_tools: vec!["no.such.tool".into()],
+            ..Default::default()
+        },
+        "# ghost",
+        plugin,
+        ScopeId::default_local(),
+    );
+    skill_store.insert(&ghost).await.unwrap();
+
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "t1").await;
+    let mut pending = Vec::new();
+
+    let has = |reply: &Json, id: SkillId| -> bool {
+        reply["result"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"].as_str() == Some(&id.to_string()))
+    };
+
+    // Not in the live registry yet (only the durable store carries them).
+    let before = c.request("skill/list", json!({}), &mut pending).await;
+    assert!(!has(&before, writer.id), "{before}");
+
+    // install promotes both plugin skills into the live registry.
+    let inst = c
+        .request(
+            "skill/install",
+            json!({ "plugin_id": plugin.to_string() }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(inst["result"]["installed"], json!(2), "{inst}");
+    let listed = c.request("skill/list", json!({}), &mut pending).await;
+    assert!(has(&listed, writer.id), "{listed}");
+
+    // get returns the full detail, body included.
+    let got = c
+        .request(
+            "skill/get",
+            json!({ "skill_id": writer.id.to_string() }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(got["result"]["name"], json!("writer"), "{got}");
+    assert_eq!(got["result"]["body"], json!("# writer body"), "{got}");
+
+    // toggle disables writer (empty allowed_tools => never inert, so always permitted).
+    let tog = c
+        .request(
+            "skill/toggle",
+            json!({ "skill_id": writer.id.to_string(), "enabled": false }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(tog["result"]["enabled"], json!(false), "{tog}");
+
+    // enabling the inert skill is refused 1015: its allowed_tools name no loaded tool.
+    c.request(
+        "skill/toggle",
+        json!({ "skill_id": ghost.id.to_string(), "enabled": false }),
+        &mut pending,
+    )
+    .await;
+    let ghost_on = c
+        .request(
+            "skill/toggle",
+            json!({ "skill_id": ghost.id.to_string(), "enabled": true }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(ghost_on["error"]["code"], codes::SKILL_DENIED, "{ghost_on}");
+
+    // an unknown id is 1014 (distinct from a missing tool, 1005).
+    let nf = c
+        .request(
+            "skill/get",
+            json!({ "skill_id": SkillId::new().to_string() }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(nf["error"]["code"], codes::SKILL_NOT_FOUND, "{nf}");
+
+    // uninstall withdraws both from the registry and the durable rows.
+    let un = c
+        .request(
+            "skill/uninstall",
+            json!({ "plugin_id": plugin.to_string() }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(un["result"]["removed"], json!(2), "{un}");
+    let after = c.request("skill/list", json!({}), &mut pending).await;
+    assert!(!has(&after, writer.id), "{after}");
+
+    // the durable rows are gone, so a re-install finds nothing (1014).
+    let reinstall = c
+        .request(
+            "skill/install",
+            json!({ "plugin_id": plugin.to_string() }),
+            &mut pending,
+        )
+        .await;
+    assert_eq!(
+        reinstall["error"]["code"],
+        codes::SKILL_NOT_FOUND,
+        "{reinstall}"
+    );
 }
 
 #[tokio::test]
@@ -2073,6 +2256,120 @@ async fn the_audit_chain_records_actions_and_cross_tenant_refusals() {
     }
     let all = audit.verify_all().await.unwrap();
     assert!(all.iter().all(|s| s.ok), "{all:?}");
+}
+
+/// §18 / §24.1 (M7 C1): the `audit/*` group is the wire face of the chain the test
+/// above inspects in-process. A caller lists and re-verifies *its own* scope's chain
+/// over the socket, and reaches for another scope only under §27 — here the scope
+/// tree is off, so naming a foreign scope is a cross-tenant read and the shared
+/// funnel answers 1003 (and records the denial). A backend with no audit table
+/// (a memory store) reports `available: false` rather than inventing a chain.
+#[tokio::test]
+async fn audit_group_lists_and_verifies_over_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "audited wire").unwrap();
+    let mut cfg = auto_allow_config();
+    cfg.workspace = dir.path().to_path_buf();
+    cfg.session.backend = StorageBackend::Sqlite;
+    cfg.session.db_path = dir.path().join("harness.db");
+    let store: Arc<dyn harness_core::persist::SessionPersistence> =
+        Arc::new(SqlitePersistence::open(&cfg.session.db_path).await.unwrap());
+    let state = ServerBuilder::new(cfg)
+        .store(store)
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("tauditwire".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "tauditwire").await;
+    let mut pending = Vec::new();
+
+    // Generate rows through the ordinary §18 funnel: open a session, call a tool.
+    let started = c.request("session/start", json!({}), &mut pending).await;
+    assert!(started.get("result").is_some(), "{started}");
+    let called = c
+        .request(
+            "tools/call",
+            json!({"name": "fs.read", "arguments": {"path": "README.md"}}),
+            &mut pending,
+        )
+        .await;
+    assert!(called.get("error").is_none(), "{called}");
+
+    // audit/list reads back the caller's own scope chain, newest first.
+    let list = c
+        .request("audit/list", json!({"limit": 50}), &mut pending)
+        .await;
+    assert_eq!(list["result"]["available"], json!(true), "{list}");
+    assert_eq!(
+        list["result"]["scope"],
+        json!(ScopeId::default_local().as_str()),
+        "{list}"
+    );
+    let kinds: Vec<&str> = list["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"session/start"), "{kinds:?}");
+    assert!(kinds.contains(&"tools/call"), "{kinds:?}");
+    let count = list["result"]["count"].as_u64().unwrap();
+    assert!(count >= 2, "{list}");
+    // Each row carries its chain digests, so an operator can re-hash offline and agree.
+    let first = &list["result"]["entries"][0];
+    assert!(!first["hash"].as_str().unwrap().is_empty(), "{first}");
+
+    // Narrowing by kind is honored.
+    let only_start = c
+        .request("audit/list", json!({"kind": "session/start"}), &mut pending)
+        .await;
+    assert_eq!(only_start["result"]["count"], json!(1), "{only_start}");
+
+    // audit/verify re-hashes the chain and reports it intact.
+    let verify = c.request("audit/verify", json!({}), &mut pending).await;
+    assert_eq!(verify["result"]["available"], json!(true), "{verify}");
+    assert_eq!(verify["result"]["ok"], json!(true), "{verify}");
+    assert!(verify["result"]["rows"].as_u64().unwrap() >= 2, "{verify}");
+
+    // A foreign scope is unreachable with the tree off: 1003, and the denial itself
+    // becomes a `scope/denied` row (so the next list grows by one — the point is the
+    // refusal is auditable, not silent).
+    let cross = c
+        .request("audit/list", json!({"scope": "org/other"}), &mut pending)
+        .await;
+    assert_eq!(cross["error"]["code"], codes::SCOPE_DENIED, "{cross}");
+
+    // A malformed scope string is bad params (-32602), not a denial: an empty
+    // segment (`bad//scope`) fails `ScopeId::parse` before any reachability check.
+    let bad = c
+        .request("audit/verify", json!({"scope": "bad//scope"}), &mut pending)
+        .await;
+    assert_eq!(bad["error"]["code"], jsonrpc_codes::INVALID_PARAMS, "{bad}");
+}
+
+/// §18 (M7 C1): a memory backend keeps no audit table, so both `audit/*` methods
+/// answer `available: false` instead of fabricating a chain that never existed.
+#[tokio::test]
+async fn audit_group_reports_unavailable_without_a_durable_table() {
+    let state = ServerBuilder::new(auto_allow_config())
+        .store(Arc::new(InMemoryPersistence::new()))
+        .adapter(Arc::new(MockAdapter::reply("x")))
+        .token(Some("tauditmem".into()))
+        .build()
+        .await
+        .unwrap();
+    let addr = spawn_server(state).await;
+    let mut c = authed_client(addr, "tauditmem").await;
+    let mut pending = Vec::new();
+
+    let list = c.request("audit/list", json!({}), &mut pending).await;
+    assert_eq!(list["result"]["available"], json!(false), "{list}");
+    assert_eq!(list["result"]["count"], json!(0), "{list}");
+    let verify = c.request("audit/verify", json!({}), &mut pending).await;
+    assert_eq!(verify["result"]["available"], json!(false), "{verify}");
+    assert_eq!(verify["result"]["ok"], json!(true), "{verify}");
 }
 
 // --- PR-D (§32): the attribution jump contract ------------------------------

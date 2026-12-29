@@ -15,7 +15,7 @@ use harness_core::persist::InMemoryPersistence;
 use harness_core::session::manager::SessionManager;
 use harness_llm::MockAdapter;
 use harness_orchestration::{OrchestrationError, SubAgentCoordinator};
-use harness_tools::{RegistryInvoker, ToolRegistry};
+use harness_tools::{shared_registry, RegistryInvoker, ToolRegistry};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +25,7 @@ fn text_turn(text: &str) -> Vec<ChatChunk> {
 
 fn engine_from(llm: Arc<dyn LlmAdapter>) -> Arc<AgentLoop> {
     let invoker = Arc::new(RegistryInvoker::new(
-        Arc::new(ToolRegistry::new()),
+        shared_registry(ToolRegistry::new()),
         std::path::Path::new("."),
         None,
     ));

@@ -21,7 +21,8 @@ use harness_core::observability::UsageSink;
 use harness_telemetry::metrics::{
     APPROVAL_DURATION_MS, APPROVAL_VERDICT_TOTAL, CHECKPOINT_WAITING, COMPACTION_TOTAL,
     EVENTS_APPEND_TOTAL, SESSIONS_ACTIVE, TOKEN_BUDGET_REMAINING, TOKEN_INPUT, TOKEN_OUTPUT,
-    TOOL_CALL_TOTAL, TOOL_FAILURE_TOTAL, TOOL_LATENCY_MS,
+    TOOL_CALL_TOTAL, TOOL_FAILURE_TOTAL, TOOL_LATENCY_MS, UPDATE_APPLY_DURATION_MS,
+    UPDATE_CHECK_TOTAL, UPDATE_MANIFEST_INVALID, UPDATE_ROLLBACK_TOTAL,
 };
 use harness_telemetry::{
     request_span, turn_attributes, TelemetryPipeline, ATTR_INTENT_VERSION, ATTR_SCOPE,
@@ -373,6 +374,55 @@ fn the_remaining_instruments_move_when_their_event_lands() {
     // directions, or an operator watching it would see waiters pile up forever.
     let waiters = metric(&batches, CHECKPOINT_WAITING).expect("checkpoint.waiting");
     assert_eq!(delta_total(waiters), 1, "hit parks, release unparks");
+}
+
+/// §18 / §11 (M7 A5): the four self-update instruments are host-recorded directly by the
+/// `update/*` handlers, so they are asserted here on that production path — none may be a
+/// dead channel. `apply` is a histogram (a duration), the other three are counters.
+#[test]
+fn the_update_instruments_move_when_the_flow_runs() {
+    let pipeline = pipeline_at(1.0);
+    let m = pipeline.metrics();
+
+    m.record_update_check();
+    m.record_update_check();
+    m.record_update_apply(12);
+    m.record_update_rollback();
+    m.record_update_manifest_invalid();
+
+    let batches = pipeline.exported_metrics();
+
+    assert_eq!(
+        counter_total(
+            metric(&batches, UPDATE_CHECK_TOTAL).expect("update.check.count"),
+            &[]
+        ),
+        2,
+        "each check counts once"
+    );
+    assert_eq!(
+        counter_total(
+            metric(&batches, UPDATE_ROLLBACK_TOTAL).expect("update.rollback.count"),
+            &[]
+        ),
+        1
+    );
+    assert_eq!(
+        counter_total(
+            metric(&batches, UPDATE_MANIFEST_INVALID).expect("update.manifest.invalid"),
+            &[]
+        ),
+        1
+    );
+
+    let apply = metric(&batches, UPDATE_APPLY_DURATION_MS).expect("update.apply.duration_ms");
+    let AggregatedMetrics::U64(data) = apply.data() else {
+        panic!("update.apply.duration_ms should aggregate as u64");
+    };
+    let opentelemetry_sdk::metrics::data::MetricData::Histogram(h) = data else {
+        panic!("update.apply.duration_ms is a histogram");
+    };
+    assert_eq!(h.data_points().map(|p| p.count()).sum::<u64>(), 1);
 }
 
 /// Sum an i64 instrument's data points — the `UpDownCounter` case, where the value

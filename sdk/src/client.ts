@@ -12,6 +12,8 @@
 import type {
   AttributionHistoryResult,
   AttributionLookupResult,
+  AuditListResult,
+  AuditVerifyResult,
   CheckpointClearResult,
   CheckpointReleaseResult,
   CheckpointSetResult,
@@ -35,12 +37,17 @@ import type {
   RpcError,
   SessionEvent,
   SessionMeta,
+  SkillListResult,
+  SkillView,
   TaskListResult,
   TaskStateSetResult,
   TaskStatus,
   TaskView,
   ToolCallResult,
   ToolDescriptor,
+  UpdateApplyData,
+  UpdateCheckData,
+  UpdateRollbackData,
 } from "./types.js";
 
 /** The minimal socket surface the client relies on (matches `ws` and browsers). */
@@ -599,6 +606,137 @@ export class HarnessClient {
       ...(reason ? { reason } : {}),
       ...(actor ? { actor } : {}),
     });
+  }
+
+  /**
+   * §11 / §24.1 `update/check([current_version])` — fetch the channel's signed manifests,
+   * verify, park valid ones as pending, and report the newest candidate this connection's
+   * scope is allowed to see (§27 rollout gate). With `[update].enabled` off it fetches
+   * nothing and returns `enabled: false` (zero-outbound). `current_version` defaults to the
+   * server build.
+   */
+  updateCheck(currentVersion?: string): Promise<{ enabled: boolean } & UpdateCheckData> {
+    return this.request("update/check", {
+      ...(currentVersion ? { current_version: currentVersion } : {}),
+    });
+  }
+  /**
+   * §11 `update/apply([target])` — drain the verified pending queue onto `target` (default:
+   * the server's own executable), backing the previous binary up to `<target>.old`. Refused
+   * with 1013 (`Codes.UpdateUnavailable`) while `[update].enabled` is off.
+   */
+  updateApply(target?: string): Promise<{
+    target: string;
+    duration_ms: number;
+    applied: UpdateApplyData[];
+  }> {
+    return this.request("update/apply", { ...(target ? { target } : {}) });
+  }
+  /**
+   * §11 A4 `update/rollback([target])` — restore the `.old` backup a prior apply left
+   * behind so the previous binary runs on next launch. A rollback is itself reversible;
+   * with no backup it is refused with 1013.
+   */
+  updateRollback(target?: string): Promise<{ target: string; rollback: UpdateRollbackData }> {
+    return this.request("update/rollback", { ...(target ? { target } : {}) });
+  }
+  /**
+   * §11 `update/status` — every manifest this build has parked, newest first. A pure read
+   * of the durable queue; fetches nothing.
+   */
+  updateStatus(): Promise<{
+    manifests: Array<{
+      manifest_id: string;
+      target: string;
+      version: string;
+      channel: string;
+      status: "pending" | "applied" | "aborted";
+      created_at: number;
+    }>;
+  }> {
+    return this.request("update/status", {});
+  }
+
+  /**
+   * §11 / §24.1 `skill/list` — every skill loaded in the server's live registry that is
+   * reachable from this connection's scope, as summaries (no body). A pure read: the
+   * filesystem set is re-scanned at start and plugin skills are seeded from the durable
+   * store, so this reflects what the running loop can actually inject.
+   */
+  skillList(): Promise<SkillListResult> {
+    return this.request("skill/list", {});
+  }
+  /**
+   * §11 `skill/get(skill_id)` — one skill in full (body + frontmatter). An unknown id, or
+   * one not reachable from the caller's scope, rejects with 1014 (`Codes.SkillNotFound`),
+   * deliberately distinct from a missing tool (1005).
+   */
+  skillGet(skillId: string): Promise<SkillView> {
+    return this.request("skill/get", { skill_id: skillId });
+  }
+  /**
+   * §11 `skill/toggle(skill_id[, enabled])` — flip (or set) a skill's `enabled` flag; with
+   * `enabled` omitted it toggles. It changes only the live flag (and, for a plugin skill,
+   * the persisted column), never the skill's file. Enabling a skill whose non-empty
+   * `allowed_tools` name no loaded tool is refused with 1015 (`Codes.SkillDenied`).
+   */
+  skillToggle(
+    skillId: string,
+    enabled?: boolean,
+  ): Promise<{ skill_id: string; enabled: boolean }> {
+    return this.request("skill/toggle", {
+      skill_id: skillId,
+      ...(enabled !== undefined ? { enabled } : {}),
+    });
+  }
+  /**
+   * §11 B4 `skill/install(plugin_id)` — promote the skills a plugin shipped (recorded in
+   * the durable store by A2's plugin hot-replace) into the live registry. It references a
+   * plugin only; there is no separate download channel. Idempotent (a re-install refreshes).
+   * A plugin shipping no skills reachable from this scope rejects with 1014.
+   */
+  skillInstall(pluginId: string): Promise<{ plugin_id: string; installed: number }> {
+    return this.request("skill/install", { plugin_id: pluginId });
+  }
+  /**
+   * §11 B4 `skill/uninstall(plugin_id)` — the reverse of {@link skillInstall}: withdraw the
+   * plugin's skills from the live registry and delete their durable rows. Filesystem skills
+   * are untouched, since they never carry a plugin id.
+   */
+  skillUninstall(pluginId: string): Promise<{ plugin_id: string; removed: number }> {
+    return this.request("skill/uninstall", { plugin_id: pluginId });
+  }
+
+  /**
+   * §18 / §24.1 `audit/list([scope][, kind][, limit])` — one scope's tamper-evident audit
+   * chain, newest first, as the operator reads it over the wire (M7 C1). `scope` defaults
+   * to this connection's own; naming another is allowed only under §27 (its own, or a
+   * descendant when `[auth].scope_tree` is on) — otherwise 1003 (`Codes.ScopeDenied`), which
+   * is itself audited. `limit` is clamped to 1..=1000. When the backend keeps no durable
+   * audit table (a memory store) the answer is `available: false` with an empty page rather
+   * than a fabricated chain.
+   */
+  auditList(opts?: {
+    scope?: string;
+    kind?: string;
+    limit?: number;
+  }): Promise<AuditListResult> {
+    const { scope, kind, limit } = opts ?? {};
+    return this.request("audit/list", {
+      ...(scope ? { scope } : {}),
+      ...(kind ? { kind } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+  }
+  /**
+   * §18 `audit/verify([scope])` — re-hash one scope's whole chain and report the first row
+   * that did not verify (`ok`, `rows`, `broken_at`, `reason`). The same fields an operator
+   * reads from the file with a cold `sqlite3`, so the wire answer and an offline inspection
+   * agree. Scope visibility follows §27 exactly as {@link auditList}; `available: false`
+   * when there is no audit table.
+   */
+  auditVerify(scope?: string): Promise<AuditVerifyResult> {
+    return this.request("audit/verify", { ...(scope ? { scope } : {}) });
   }
 
   /** Typed helper: subscribe to the `session/event` stream. */

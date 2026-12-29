@@ -18,6 +18,9 @@ pub enum PluginError {
     /// A credential scope read was outside the grant (§13 red line).
     #[error("credential scope denied: {0}")]
     CredentialDenied(String),
+    /// No plugin with that id is registered (§30 uninstall / replace, M7 A2).
+    #[error("plugin not found: {0}")]
+    NotFound(String),
     /// The manifest failed to parse or is internally inconsistent.
     #[error("manifest error: {0}")]
     Manifest(String),

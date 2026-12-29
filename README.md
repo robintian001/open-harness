@@ -6,11 +6,26 @@ Design: [`docs/harness-rust-architecture.md`](docs/harness-rust-architecture.md)
 
 ## Status
 
-Milestone **M6** (protocol-surface close-out) has landed at version `0.6.0`. It
-follows M1 (vertical slice, `0.1.0`), M2 (concurrency, durability, real tools,
-metering, `0.2.0`), M3 (JSON-RPC/WS server + security foundation, `0.3.0`),
-M4 (plugin host + multi-agent orchestration, `0.4.0`) and M5 (access
-authentication + frontend-facing surface, `0.5.0`).
+Milestone **M7** (OTA self-update + first-class Skills + audit wire + Web UI
+Skills panel) has landed at version `0.7.0`. It follows **M6**
+(protocol-surface close-out, `0.6.0`), which itself follows M1 (vertical slice,
+`0.1.0`), M2 (concurrency, durability, real tools, metering, `0.2.0`), M3
+(JSON-RPC/WS server + security foundation, `0.3.0`), M4 (plugin host +
+multi-agent orchestration, `0.4.0`) and M5 (access authentication +
+frontend-facing surface, `0.5.0`).
+**M7 ran A1 … C3 on the same `0.6.0` and settled with a single `0.7.0` bump at
+C3** (tag `m7-complete`): the A-line closed the OTA loop (signed manifest +
+ed25519 trust primitives, plugin hot-replace, core self-update + session
+recovery, canary/rollback/offline channel, the `update/*` RPC group + SDK +
+telemetry instruments), the B-line made Skills first-class (data model + V14 +
+four event kinds, filesystem discoverer, AgentLoop injection + `SkillTool`, the
+`skill/*` RPC group + SDK + CLI + install channel), and C wrapped up (`audit/*`
+wire read surface, the Web UI Skills panel, the version settlement). See the
+"What M7 added" section below and §36 in `docs/harness-rust-architecture.md`
+for the code-as-truth ledger (42 registered RPC methods, 37 event kinds,
+`SCHEMA_VERSION` 14, 14 crates).
+
+The prior milestone **M6** (protocol-surface close-out, `0.6.0`).
 **M6 ran PR-1 … PR-G on the same `0.5.0` and settled with a single `0.6.0`
 bump at PR-G** (tag `m6-complete`): PR-1 landed the §27 scope tree and the write
 side of tenancy, PR-2 wired scope validation into every trust boundary and pushed
@@ -27,10 +42,11 @@ runner (making 1009 reachable) and PR-F the §34 replay engine + snapshot store
 (making 1010 reachable and finally giving `branch` a producer), and PR-G delivered
 the `intent/*` / `task/*` RPC group (making 1008 reachable), removed the
 `#[deprecated] SessionLog` alias and bumped the workspace to `0.6.0`. For a
-code-as-truth list of what the protocol surface actually implements (31 of the
-§24 methods, 27 event kinds, `SCHEMA_VERSION` 12), see **§36 (implementation-status
+code-as-truth ledger *as settled at M6* (31 of the §24 methods, 27 event kinds,
+`SCHEMA_VERSION` 12 — §36 has since advanced to the M7 `42 / 37 / 14` ledger
+noted above) lives in **§36 (implementation-status
 reconciliation)** in `docs/harness-rust-architecture.md` — the design doc's "done"
-markers mean *specified*, not *implemented*. Current workspace (13 crates):
+markers mean *specified*, not *implemented*. Current workspace (14 crates):
 
 | crate                 | role                                                        |
 |-----------------------|-------------------------------------------------------------|
@@ -46,6 +62,7 @@ markers mean *specified*, not *implemented*. Current workspace (13 crates):
 | `harness-plugin`      | plugin host — static registry + capability checks; wasmtime component host behind `wasm` (§5.3, §30) |
 | `harness-orchestration` | sub-agents, agent teams, workflow DAG, goal state machine, Intent/Task (§14) |
 | `harness-telemetry`   | §18 OpenTelemetry pipeline — `tracing` layer + OTLP exporter, span/metric vocabulary, `Metrics` implementing core's `UsageSink` |
+| `harness-update`      | §11 / §25 OTA self-update — signed `UpdateManifest` + ed25519 verify, `Fetcher` (http/`file://`/offline dir), atomic `applier` + rollback, `Updater` check/apply/status/resume state machine, §27 canary rollout gate |
 | `harness-cli`         | `harness-cli chat / session / tools / plugin / agent / team / workflow / goal` entrypoint |
 
 Beyond the Rust workspace, M5 ships three front-end artifacts under the repo root:
@@ -385,6 +402,64 @@ bump** — one commit, the only place this milestone tags and pushes:
 - **Still `-32601`**: the three `update/*` methods, which belong to **M7** (OTA,
   §11) — deliberately out of M6.
 
+## What M7 landed (A1 … C3, settled at `0.7.0`)
+
+M7 ran two lines in parallel plus a close-out, all on `0.6.0` until a single
+`0.7.0` bump at C3 (tag `m7-complete`). Registered RPC methods went **31 → 42**,
+event kinds **27 → 37**, `SCHEMA_VERSION` **12 → 14**, workspace crates **13 →
+14** (new `harness-update`), and error codes reached **1013 / 1014 / 1015**.
+
+**OTA line (A1 – A5) — the self-update loop, §11 / §25:**
+
+- **A1** — new `harness-update` crate: `UpdateManifest` signed/verified with
+  ed25519 (round-trip, tamper/expiry/hash-mismatch refusals), `Target{Core,
+  Plugin, Skill}`, `[update]` config defaulting to `enabled = false` (zero
+  outbound until turned on), and migration **V13** `update_manifests`.
+- **A2** — plugin **hot-replace without downtime**: `ToolRegistry::replace/
+  remove`, a shared `Arc<RwLock<ToolRegistry>>`, `GrantedTool` revocation so a
+  swapped-out plugin's stale handle returns `PluginUnavailable` (never entering
+  retired code); event kinds `plugin/loaded@1` / `plugin/unloaded@1`.
+- **A3** — core self-update state machine (`Updater::check/apply/status/
+  resume_pending`, atomic `.new`→`.old` swap), session recovery across restart,
+  and CLI `update check|apply|status`.
+- **A4** — canary rollout gate (all / none / scope-allowlist by `ScopeId`),
+  reversible `rollback` (+ `update/rollback@1`), and an offline `file://` /
+  `offline_dir` fetch channel.
+- **A5** — the `update/{check,apply,rollback,status}` RPC group + SDK wrappers +
+  four `harness.update.*` telemetry instruments; a disabled/no-backend
+  `apply`/`rollback` returns **1013 `UPDATE_UNAVAILABLE`** (the zero-outbound red
+  line carried onto the wire).
+
+**Skills line (B1 – B4) — Skills become first-class, §11:**
+
+- **B1** — `harness-core::skill`: `Skill` / `SkillMeta` (YAML frontmatter) /
+  `SkillSource{Filesystem, Plugin}` / `SkillRegistry` + `SharedSkillRegistry`,
+  four kinds `skill/{loaded,unloaded,invoked,toggle}@1`, migration **V14**
+  `skills` (plugin-sourced rows only; filesystem skills are re-scanned).
+- **B2** — filesystem discoverer (`<root>/*/SKILL.md`, non-recursive, project
+  overrides user) behind `SkillsConfig`.
+- **B3** — `AgentLoop` injects enabled-skill summaries as a system turn and
+  exposes each enabled skill as a `SkillTool` (reusing the §23 pipeline, so §13
+  approval applies); a matched call appends `skill/invoked@1`.
+- **B4** — the `skill/{list,get,toggle,install,uninstall}` RPC group + SDK +
+  CLI; `install` promotes a plugin's durable skills into the live registry (the
+  A2 seam). Unknown/cross-scope id → **1014 `SKILL_NOT_FOUND`**; enabling an inert
+  skill (its `allowed_tools` name no loaded tool) → **1015 `SKILL_DENIED`**.
+
+**Close-out (C1 – C3):**
+
+- **C1** — the `audit/{list,verify}` wire read surface (§18): `list` returns a
+  scope's tamper-evident chain rows, `verify` re-hashes it and reports the first
+  broken link. Read-only and audit-silent; the read contract goes through a new
+  core `AuditReader` trait (server never names SQLite, upholding the §18 red
+  line); memory backend / `audit_enabled = false` answers `available: false`.
+- **C2** — the Web UI **Skills panel** (9th Inspector tab): a `SkillsState`
+  slice + five `useHarness` wrappers over the existing `skill/*` methods, with a
+  live enable/disable switch, body preview, plugin install/uninstall and a
+  stream-driven invoked history — no new RPC/SDK/kind/schema.
+- **C3** — the `0.6.0` → `0.7.0` settlement across the workspace, SDK, UI, and
+  desktop package metadata + lockfiles.
+
 ## Build & Run
 
 Rust **1.94** is the MSRV (`workspace.package.rust-version`) — the floor the
@@ -469,18 +544,17 @@ through `Cargo.toml` version ranges; the runtime contract is JSON-RPC 2.0
 over WebSocket (§24) plus the thin SDK (§26). No product name (ADE or
 otherwise) may appear under `crates/**` outside this README and `docs/`.
 
-## What comes next (M7+)
+## What comes next (M8+)
 
-M1–M6 are on `main` (tags `m1-complete` … `m6-complete`, the last at `0.6.0`).
-Remaining roadmap items:
+M1–M7 are on `main` (tags `m1-complete` … `m7-complete`, the last at `0.7.0`).
+M7 shipped the `update/*` RPC group (OTA self-update, canary/rollback) and the
+`skill/*` group, so those methods no longer answer `-32601`. Remaining roadmap
+items:
 
-- **M7** — the `update/*` method group (`update/status` / `update/trigger` /
-  `update/rollback`) and the §11.6 OTA state machine with canary/rollback, still
-  returning `-32601`; removal of the M3 legacy handshake `auth.params.scope`
-  (deprecated since PR-1); and publishing the §17.4 `@1 → @2` payload declaration
-  (declared in the PR-C chain, unpublished because renaming a shipped kind is a
-  wire break).
-- **M8** — §10.4 platform acceptance, cross-platform sandbox/plugin security test
+- **M8** — removal of the M3 legacy handshake `auth.params.scope` (deprecated
+  since M6 PR-1); publishing the §17.4 `@1 → @2` payload declaration (declared
+  in M6 PR-C's chain, unpublished because renaming a shipped kind is a wire
+  break); §10.4 platform acceptance, cross-platform sandbox/plugin security test
   gates, and a `SessionId` wire form carrying its scope prefix (currently enforced
   by two runtime checks).
 - Later — sub-agent / plugin **separate-process** hosts (the event `host` enum is

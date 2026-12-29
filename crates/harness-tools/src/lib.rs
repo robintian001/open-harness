@@ -12,6 +12,7 @@ pub mod gate;
 pub mod invoker;
 pub mod pipeline;
 pub mod registry;
+pub mod skill;
 pub mod tool;
 
 pub use builtin::{BashTool, FsListTool, FsReadTool, FsWriteTool};
@@ -21,9 +22,11 @@ pub use gate::{
 };
 pub use invoker::RegistryInvoker;
 pub use pipeline::{
-    run as run_pipeline, Capability, Pipeline, PipelineError, PipelineStage, ToolRecord, ToolStatus,
+    run as run_pipeline, run_tool_with_session, Capability, Pipeline, PipelineError, PipelineStage,
+    ToolRecord, ToolStatus,
 };
-pub use registry::{RegistryError, ToolName, ToolRegistry};
+pub use registry::{shared_registry, RegistryError, SharedRegistry, ToolName, ToolRegistry};
+pub use skill::{register_skill_tools, SkillTool};
 pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolResult, ToolSchema};
 
 // Re-export the harness-core ids that appear in tool-facing types.

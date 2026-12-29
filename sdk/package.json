@@ -1,6 +1,6 @@
 {
   "name": "@open-harness/sdk",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "description": "TypeScript client for the open-harness JSON-RPC/WebSocket protocol (§24), with JWT access auth (§24.3, M5).",
   "license": "MIT OR Apache-2.0",

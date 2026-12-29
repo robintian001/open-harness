@@ -20,6 +20,8 @@ pub mod observability;
 pub mod persist;
 pub mod replay;
 pub mod session;
+pub mod skill;
+pub mod update;
 
 pub use attribution::{
     AttributionCheckpoint, AttributionError, AttributionIndex, AttributionRecorder,
@@ -34,7 +36,7 @@ pub use checkpoint::{
 pub use config::{
     ApprovalPolicy, AttributionConfig, CompactionPolicy, ContextConfig, GateCommand, GateConfig,
     HarnessConfig, LlmConfig, LlmProviderKind, ReplayConfig, SecurityConfig, SessionConfig,
-    ToolConfig,
+    SkillsConfig, ToolConfig, UpdateChannel, UpdateConfig,
 };
 pub use context::{
     estimate_history_tokens, Budget, CharRatioEstimator, Compaction, CompactionPlan,
@@ -54,7 +56,8 @@ pub use hooks::{Hook, HookContext, HookOutcome, HookPoint, HookRegistry};
 pub use ids::{
     ActorId, AgentId, ApprovalId, AuditId, BranchId, ChangeId, CheckpointId, CompactionId,
     ContentRef, EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ReplayId,
-    ScopeId, SeedRef, SessionId, StepId, TaskId, ToolCallId, TurnId, VerificationId, WorkflowId,
+    ScopeId, SeedRef, SessionId, SkillId, StepId, TaskId, ToolCallId, TurnId, VerificationId,
+    WorkflowId,
 };
 pub use observability::{NoUsageSink, UsageSink};
 pub use persist::{
@@ -71,3 +74,8 @@ pub use session::{
     events_to_history, events_to_history_provenance, is_end_seed, split_end_seed,
     CompactionResolver, Session, TurnGuard,
 };
+pub use skill::{
+    shared_skill_registry, InMemorySkillStore, SharedSkillRegistry, Skill, SkillError, SkillMeta,
+    SkillRegistry, SkillSource, SkillStore,
+};
+pub use update::{InMemoryUpdateStore, ManifestStatus, UpdateManifestRecord, UpdateManifestStore};

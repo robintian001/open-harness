@@ -252,6 +252,90 @@ fn summarize(payload: &EventPayload) -> String {
                 .map(|h| format!(" hash={}", truncate(h, 12)))
                 .unwrap_or_default()
         ),
+        // §17.2 (M7 A2): a plugin's tools entering or leaving the registry. The count
+        // is what a reader scans for; the names ride along for a hot-replace audit.
+        EventPayload::PluginLoaded(p) => format!(
+            "plugin/loaded@1     plugin={}{} tools={} [{}]",
+            p.plugin_id,
+            p.version
+                .as_deref()
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_default(),
+            p.tools.len(),
+            p.tools.join(","),
+        ),
+        EventPayload::PluginUnloaded(p) => format!(
+            "plugin/unloaded@1   plugin={} tools={} [{}]",
+            p.plugin_id,
+            p.tools.len(),
+            p.tools.join(","),
+        ),
+        // §11 / §17.2 (M7 B1): the skill lifecycle. Loaded names the source so a
+        // reader tells a scanned SKILL.md from a shipped one; invoked carries the
+        // arg hash and tool-call count rather than the prompt itself.
+        EventPayload::SkillLoaded(p) => format!(
+            "skill/loaded@1      skill={} name={} source={}{}{}",
+            p.skill_id,
+            p.name,
+            p.source,
+            p.version
+                .as_deref()
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_default(),
+            if p.replaced { " (replaced)" } else { "" },
+        ),
+        EventPayload::SkillUnloaded(p) => {
+            format!("skill/unloaded@1    skill={} name={}", p.skill_id, p.name)
+        }
+        EventPayload::SkillInvoked(p) => format!(
+            "skill/invoked@1     skill={} turn={} args_hash={} tools={}",
+            p.skill_id,
+            p.turn_id,
+            p.args_hash,
+            p.tool_call_ids.len(),
+        ),
+        EventPayload::SkillToggle(p) => format!(
+            "skill/toggle@1      skill={} name={} enabled={}",
+            p.skill_id, p.name, p.enabled
+        ),
+        EventPayload::UpdateCheck(p) => format!(
+            "update/check@1      channel={} current={}{}",
+            p.channel,
+            p.current_version,
+            p.available_version
+                .as_deref()
+                .map(|v| format!(" available={v}"))
+                .unwrap_or_default(),
+        ),
+        EventPayload::UpdateApply(p) => format!(
+            "update/apply@1      target={} version={} manifest={}{}",
+            p.target,
+            p.version,
+            p.manifest_id,
+            p.backup_path
+                .as_deref()
+                .map(|b| format!(" backup={b}"))
+                .unwrap_or_default(),
+        ),
+        EventPayload::UpdateAbort(p) => format!(
+            "update/abort@1      manifest={} turns={} reason={}",
+            p.manifest_id,
+            p.turn_ids.len(),
+            p.reason,
+        ),
+        EventPayload::UpdateRollback(p) => format!(
+            "update/rollback@1   target={} manifest={}{}{}",
+            p.target,
+            p.manifest_id,
+            p.to_version
+                .as_deref()
+                .map(|v| format!(" to_version={v}"))
+                .unwrap_or_default(),
+            p.backup_path
+                .as_deref()
+                .map(|b| format!(" displaced={b}"))
+                .unwrap_or_default(),
+        ),
     }
 }
 

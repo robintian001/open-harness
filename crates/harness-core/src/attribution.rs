@@ -186,6 +186,10 @@ impl ChangeBlock {
             task_id: self.task_id,
             intent_version: self.intent_version,
             supersedes: self.supersedes,
+            // A block is rebuilt from a landed event; the skill link is not a
+            // `change_blocks` column, so the index-side copy stays silent and the
+            // event JSON remains the source of truth (§11 / M7 B3).
+            skill_id: None,
         }
     }
 }
@@ -633,6 +637,9 @@ impl AttributionRecorder {
                 task_id: None,
                 intent_version: None,
                 supersedes,
+                // The loop stamps a skill only when it can attribute one (§11 / M7 B3);
+                // a bare diff has none.
+                skill_id: None,
             });
             staged.insert(hunk.file.clone(), change_id);
         }
@@ -1133,7 +1140,34 @@ mod tests {
             task_id: None,
             intent_version: None,
             supersedes: None,
+            skill_id: None,
         }
+    }
+
+    /// §11 / M7 B3: a skill link is durable in the append-only `file/change@1`
+    /// JSON rather than a `change_blocks` column, so `SCHEMA_VERSION` stays 14 and
+    /// an unattributed change stays byte-identical to a pre-B3 payload (the key is
+    /// omitted, never written null).
+    #[test]
+    fn a_file_change_carries_its_skill_through_the_event_json() {
+        let skill = crate::ids::SkillId::new();
+        let p = FileChangePayload {
+            skill_id: Some(skill),
+            ..payload("s.rs", (1, 1), (1, 2))
+        };
+        let json = serde_json::to_string(&EventPayload::FileChange(p)).unwrap();
+        let back: EventPayload = serde_json::from_str(&json).unwrap();
+        match back {
+            EventPayload::FileChange(q) => assert_eq!(q.skill_id, Some(skill)),
+            other => panic!("kind drifted on the wire: {other:?}"),
+        }
+        let bare =
+            serde_json::to_string(&EventPayload::FileChange(payload("s.rs", (1, 1), (1, 2))))
+                .unwrap();
+        assert!(
+            !bare.contains("skill_id"),
+            "an unattributed change omits the key"
+        );
     }
 
     #[test]

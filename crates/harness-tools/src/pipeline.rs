@@ -315,6 +315,11 @@ pub async fn run(
 }
 
 /// Run the §23 pipeline for one tool call on behalf of `session_id`.
+///
+/// The registry is consulted only at dispatch (step 1). A caller that has already
+/// resolved the tool — the invoker snapshotting it out of a shared, runtime-editable
+/// registry under a short lock (§30 hot-replace) — calls [`run_tool_with_session`]
+/// directly so no lock is held across the `await`s below.
 pub async fn run_with_session(
     registry: &ToolRegistry,
     pipeline: &Pipeline,
@@ -326,6 +331,20 @@ pub async fn run_with_session(
     let tool: Arc<dyn Tool> = registry
         .get(name)
         .ok_or_else(|| PipelineError::UnknownTool(name.to_string()))?;
+    run_tool_with_session(tool, pipeline, session_id, name, arguments).await
+}
+
+/// Run the §23 pipeline stages 2-8 for an already-dispatched `tool`.
+///
+/// `name` is the id the record is filed under (the caller resolved it at dispatch);
+/// the schema is read back from the tool, so a stale name cannot desync the record.
+pub async fn run_tool_with_session(
+    tool: Arc<dyn Tool>,
+    pipeline: &Pipeline,
+    session_id: SessionId,
+    name: &ToolName,
+    arguments: JsonValue,
+) -> Result<ToolRecord, PipelineError> {
     let schema = tool.schema();
 
     // 2. validate: arguments must be a JSON object, and the schema's declared

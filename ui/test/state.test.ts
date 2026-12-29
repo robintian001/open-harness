@@ -19,11 +19,13 @@ import {
   recentPromotions,
   reducer,
   replayIsReadonly,
+  skillInvokedFromEvent,
   toWsUrl,
   waitingCheckpoint,
+  MAX_SKILL_INVOKED,
   type AppState,
 } from "../src/state";
-import type { IntentView, ReplayRecord, SessionEvent, TaskView } from "@open-harness/sdk";
+import type { IntentView, ReplayRecord, SessionEvent, SkillSummary, SkillView, TaskView } from "@open-harness/sdk";
 
 function ev(partial: Partial<SessionEvent>): SessionEvent {
   return {
@@ -677,6 +679,109 @@ describe("§14.1 intent / §14.2 task slice", () => {
     const s = reducer(populated, { type: "logout" });
     expect(s.intent).toEqual({ list: [], active: null, conflict: null });
     expect(s.task).toEqual({ list: [] });
+  });
+});
+
+describe("skills slice (§11, M7 C2)", () => {
+  const summary: SkillSummary = {
+    id: "skill_11111111-1111-4111-8111-111111111111",
+    name: "writer",
+    description: "writes prose",
+    enabled: true,
+    scope: "local/default",
+    source: { kind: "filesystem" },
+  };
+  const view: SkillView = {
+    ...summary,
+    body: "# writer body",
+    frontmatter: { name: "writer", allowed_tools: [] },
+  };
+  const invokeEvent = (over: Record<string, unknown> = {}, seq = 7) =>
+    ev({
+      kind: "skill/invoked@1",
+      seq,
+      data: {
+        skill_id: summary.id,
+        args_hash: "a".repeat(64),
+        turn_id: "turn_1",
+        tool_call_ids: ["tc_1"],
+        ...over,
+      },
+    });
+
+  it("stores summaries on skill/set-list", () => {
+    const s = reducer(initialState, { type: "skill/set-list", skills: [summary] });
+    expect(s.skills.list).toEqual([summary]);
+  });
+
+  it("stores the opened body on skill/set-active", () => {
+    const s = reducer(initialState, { type: "skill/set-active", view });
+    expect(s.skills.active).toEqual(view);
+  });
+
+  it("moves the switch on both list and active on skill/toggle", () => {
+    let s = reducer(initialState, { type: "skill/set-list", skills: [summary] });
+    s = reducer(s, { type: "skill/set-active", view });
+    s = reducer(s, { type: "skill/toggle", skillId: summary.id, enabled: false });
+    expect(s.skills.list[0]!.enabled).toBe(false);
+    expect(s.skills.active!.enabled).toBe(false);
+  });
+
+  it("leaves other skills untouched on skill/toggle", () => {
+    const other = { ...summary, id: "skill_other", enabled: true };
+    let s = reducer(initialState, { type: "skill/set-list", skills: [summary, other] });
+    s = reducer(s, { type: "skill/toggle", skillId: summary.id, enabled: false });
+    expect(s.skills.list.find((x) => x.id === other.id)!.enabled).toBe(true);
+  });
+
+  it("drops the active body on skill/clear but keeps the list", () => {
+    let s = reducer(initialState, { type: "skill/set-active", view });
+    s = reducer(s, { type: "skill/set-list", skills: [summary] });
+    s = reducer(s, { type: "skill/clear" });
+    expect(s.skills.active).toBeNull();
+    expect(s.skills.list).toEqual([summary]);
+  });
+
+  it("records a landed skill/invoked@1 from the stream without a round trip", () => {
+    const s = reducer(initialState, { type: "event/append", event: invokeEvent() });
+    expect(s.skills.invoked).toHaveLength(1);
+    expect(s.skills.invoked[0]).toMatchObject({
+      skillId: summary.id,
+      argsHash: "a".repeat(64),
+      turnId: "turn_1",
+      toolCallIds: ["tc_1"],
+      seq: 7,
+    });
+  });
+
+  it("ignores non-invocation events for the invoked strip", () => {
+    const s = reducer(initialState, { type: "event/append", event: ev({ kind: "turn/start@1" }) });
+    expect(s.skills.invoked).toHaveLength(0);
+  });
+
+  it("drops an invocation missing skill_id rather than guessing", () => {
+    expect(skillInvokedFromEvent(invokeEvent({ skill_id: undefined }))).toBeNull();
+    const s = reducer(initialState, {
+      type: "event/append",
+      event: invokeEvent({ skill_id: undefined }),
+    });
+    expect(s.skills.invoked).toHaveLength(0);
+  });
+
+  it("caps the invoked history at MAX_SKILL_INVOKED, keeping the newest", () => {
+    let s: AppState = initialState;
+    for (let i = 0; i < MAX_SKILL_INVOKED + 5; i += 1) {
+      s = reducer(s, { type: "event/append", event: invokeEvent({}, i) });
+    }
+    expect(s.skills.invoked).toHaveLength(MAX_SKILL_INVOKED);
+    expect(s.skills.invoked[s.skills.invoked.length - 1]!.seq).toBe(MAX_SKILL_INVOKED + 4);
+  });
+
+  it("resets the skills slice on logout", () => {
+    let s = reducer(initialState, { type: "skill/set-list", skills: [summary] });
+    s = reducer(s, { type: "event/append", event: invokeEvent() });
+    s = reducer(s, { type: "logout" });
+    expect(s.skills).toEqual({ list: [], active: null, invoked: [] });
   });
 });
 

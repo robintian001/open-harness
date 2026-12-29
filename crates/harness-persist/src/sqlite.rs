@@ -611,6 +611,12 @@ impl SessionPersistence for SqlitePersistence {
         Some(Arc::new(self.audit_log()))
     }
 
+    /// §18 / M7 C1: the same chain's read half, so `audit/list` / `audit/verify`
+    /// reach it through a core trait rather than naming SQLite.
+    fn audit_reader(&self) -> Option<Arc<dyn harness_core::audit::AuditReader>> {
+        Some(Arc::new(self.audit_log()))
+    }
+
     /// §32: the change-block table is in the same database as the `file/change@1`
     /// events it projects, so a watermark and the events past it are always read from
     /// one consistent snapshot (§15.2 step 3).
@@ -636,6 +642,21 @@ impl SessionPersistence for SqlitePersistence {
     /// transaction for no benefit.
     fn replay_store(&self) -> Option<Arc<dyn harness_core::replay::ReplayStore>> {
         Some(Arc::new(self.replay_registry()))
+    }
+
+    /// §11 / M7 A3: the manifest queue shares the log's database, so a pending apply
+    /// survives the restart that would otherwise strand it — §15.2 resumes from these
+    /// rows rather than re-fetching.
+    fn update_store(&self) -> Option<Arc<dyn harness_core::update::UpdateManifestStore>> {
+        Some(Arc::new(self.update_index()))
+    }
+
+    /// §11 / M7 B4: the plugin-shipped skill table shares the log's database, so a
+    /// skill installed alongside its plugin survives a restart and re-seeds the live
+    /// `SkillRegistry` from these rows rather than depending on the plugin re-mounting
+    /// first. Filesystem skills stay out of the table (they are re-scanned each start).
+    fn skill_store(&self) -> Option<Arc<dyn harness_core::skill::SkillStore>> {
+        Some(Arc::new(self.skill_index()))
     }
 }
 
@@ -758,6 +779,16 @@ impl SqlitePersistence {
     /// §34: the `replays` registry over the same database.
     pub fn replay_registry(&self) -> crate::replay::SqliteReplayStore {
         crate::replay::SqliteReplayStore::from_pool(self.pool.clone())
+    }
+
+    /// §11 / M7 A3: the `update_manifests` queue over the same database.
+    pub fn update_index(&self) -> crate::update::SqliteUpdateStore {
+        crate::update::SqliteUpdateStore::from_pool(self.pool.clone())
+    }
+
+    /// §11 / M7 B4: the `skills` table over the same database.
+    pub fn skill_index(&self) -> crate::skill::SqliteSkillStore {
+        crate::skill::SqliteSkillStore::from_pool(self.pool.clone())
     }
 }
 

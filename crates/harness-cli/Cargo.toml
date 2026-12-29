@@ -22,6 +22,8 @@ harness-sandbox = { workspace = true }
 harness-context = { workspace = true }
 harness-plugin = { workspace = true }
 harness-orchestration = { workspace = true }
+# §11 / M7 A3: the self-update state machine behind `harness-cli update …`.
+harness-update  = { workspace = true }
 # §18: the CLI's entry subscriber (and, when enabled, its OTel pipeline) comes from
 # the same place the daemons get theirs, so a traced run looks alike everywhere.
 harness-telemetry = { workspace = true }

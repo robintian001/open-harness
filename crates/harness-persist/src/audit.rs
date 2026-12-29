@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use sqlx::sqlite::SqlitePool;
 use sqlx::Row;
 
-use harness_core::audit::{AuditEntry, AuditSink};
+use harness_core::audit::{AuditEntry, AuditReader, AuditRow, AuditSink, AuditVerifyReport};
 use harness_core::error::{CoreError, Result};
 use harness_core::ids::{AuditId, ScopeId};
 use harness_core::persist::now_ms;
@@ -294,7 +294,46 @@ where
 #[async_trait]
 impl AuditSink for AuditLog {
     async fn record(&self, entry: &AuditEntry) -> Result<()> {
-        self.append(entry).await.map(|_| ())
+        self.append(entry).await.map(|_: AuditRecord| ())
+    }
+}
+
+/// The read half (§18, M7 C1), reached through `SessionPersistence::audit_reader`
+/// so `audit/list` / `audit/verify` never name SQLite either. A corrupt
+/// `payload_json` degrades to a string cell rather than failing the whole listing —
+/// the digest columns are what verification trusts, and those still come through.
+#[async_trait]
+impl AuditReader for AuditLog {
+    async fn list(&self, scope: &ScopeId, kind: Option<&str>, limit: u32) -> Result<Vec<AuditRow>> {
+        let records = AuditLog::list(self, Some(scope), kind, limit).await?;
+        Ok(records.into_iter().map(to_row).collect())
+    }
+
+    async fn verify(&self, scope: &ScopeId) -> Result<AuditVerifyReport> {
+        let s = self.verify_chain(scope).await?;
+        Ok(AuditVerifyReport {
+            scope: s.scope,
+            rows: s.rows,
+            ok: s.ok,
+            broken_at: s.broken_at,
+            reason: s.reason,
+        })
+    }
+}
+
+fn to_row(r: AuditRecord) -> AuditRow {
+    let payload = serde_json::from_str(&r.payload_json)
+        .unwrap_or_else(|_| serde_json::Value::from(r.payload_json.clone()));
+    AuditRow {
+        audit_id: r.audit_id.to_string(),
+        ts: r.ts,
+        scope: r.scope,
+        actor: r.actor,
+        kind: r.kind,
+        target: r.target,
+        payload,
+        prev_hash: r.prev_hash,
+        hash: r.hash,
     }
 }
 

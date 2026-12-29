@@ -150,6 +150,53 @@ impl AuditSink for NullAuditSink {
     }
 }
 
+/// One stored audit row as the read side surfaces it (§18, M7 C1). The write-side
+/// [`AuditEntry`] deliberately does not carry the identity / timestamp / digest
+/// fields — a caller cannot supply them — but an operator reading the chain must
+/// see them, so this is the wire view of a committed row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRow {
+    pub audit_id: String,
+    pub ts: i64,
+    pub scope: String,
+    pub actor: String,
+    pub kind: String,
+    pub target: String,
+    pub payload: JsonValue,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+/// The result of re-hashing one scope's chain (§18, M7 C1). `ok` iff every row
+/// re-hashes to its stored digest and links to its predecessor; otherwise the
+/// first offending row is named by `broken_at` (0-based, chain order) + `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditVerifyReport {
+    pub scope: String,
+    pub rows: u64,
+    pub ok: bool,
+    pub broken_at: Option<u64>,
+    pub reason: Option<String>,
+}
+
+/// The read half of the audit channel (§18, M7 C1): list a scope's rows and verify
+/// its hash chain. Kept separate from [`AuditSink`] (write-only) so an embedder can
+/// hand out an append-only sink with no read path, and so `harness-server` reaches
+/// the chain through a core trait rather than naming SQLite. Only a durable backend
+/// implements it; a store with no audit table reports `None` and the RPC answers
+/// `available: false` rather than fabricating a chain.
+
+#[async_trait]
+pub trait AuditReader: Send + Sync {
+    /// Newest-first listing of one scope's rows, optionally narrowed by `kind`.
+    /// The caller has already resolved visibility, so `scope` is concrete (never
+    /// "all scopes") — that is what keeps a tenant from reading another's chain.
+    async fn list(&self, scope: &ScopeId, kind: Option<&str>, limit: u32) -> Result<Vec<AuditRow>>;
+
+    /// Re-hash one scope's whole chain and report where (if anywhere) it broke.
+    async fn verify(&self, scope: &ScopeId) -> Result<AuditVerifyReport>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

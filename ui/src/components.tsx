@@ -13,6 +13,8 @@ import type {
   ReplayRecord,
   SessionEvent,
   SessionMeta,
+  SkillSummary,
+  SkillView,
   TaskStatus,
   TaskView,
   ToolDescriptor,
@@ -31,6 +33,7 @@ import {
   type GateResultRecord,
   type GateSnapshot,
   type PendingApproval,
+  type SkillInvocationRecord,
   type WaitingCheckpoint,
 } from "./state";
 
@@ -975,7 +978,7 @@ function describeEvent(e: SessionEvent): string {
 
 function shortId(id: string | undefined): string {
   if (!id) return "—";
-  const bare = id.replace(/^(ckpt|ses|chg|tsk|ver|rpl)_/, "");
+  const bare = id.replace(/^(ckpt|ses|chg|tsk|ver|rpl|skill|plug)_/, "");
   return bare.length > 8 ? bare.slice(0, 8) : bare;
 }
 
@@ -1046,6 +1049,131 @@ export function CheckpointPanel(props: {
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  );
+}
+
+/**
+ * §11 (M7 C2): the skills surface. The live registry is what the running loop can actually
+ * inject, so the list is authoritative (§24.1 `skill/list`), the switch adjudicates a skill's
+ * own authority (`skill/toggle`, a 1015 re-lists the truth), and the body preview is `skill/get`.
+ * Install/uninstall drive the A2 seam — a plugin's skills are recorded durably, then promoted or
+ * withdrawn here. The invoked strip is stream truth (`skill/invoked@1`): a row proves the loop ran
+ * that skill, so it lights up without a round trip. Skills hang off the connection's scope, not a
+ * session, so this panel works with no session open.
+ */
+export function SkillsPanel(props: {
+  list: SkillSummary[];
+  active: SkillView | null;
+  invoked: SkillInvocationRecord[];
+  onList: () => void;
+  onSelect: (skillId: string) => void;
+  onToggle: (skillId: string, enabled: boolean) => void;
+  onInstall: (pluginId: string) => void;
+  onUninstall: (pluginId: string) => void;
+}) {
+  const [pluginRef, setPluginRef] = useState("");
+  const ref = pluginRef.trim();
+  const recent = props.invoked.slice(-8).reverse();
+  return (
+    <section className="panel skills" aria-label="skills">
+      <div className="row skills-head">
+        <h2>Skills</h2>
+        <button className="ghost" onClick={props.onList} data-testid="skills-refresh">
+          Refresh
+        </button>
+      </div>
+      <div className="row skills-install">
+        <input
+          value={pluginRef}
+          onChange={(e) => setPluginRef(e.target.value)}
+          placeholder="plugin id to install/uninstall"
+          aria-label="skill-plugin-ref"
+        />
+        <button
+          disabled={!ref}
+          onClick={() => {
+            if (!ref) return;
+            props.onInstall(ref);
+          }}
+          data-testid="skill-install"
+        >
+          Install
+        </button>
+        <button
+          className="ghost"
+          disabled={!ref}
+          onClick={() => {
+            if (!ref) return;
+            props.onUninstall(ref);
+          }}
+          data-testid="skill-uninstall"
+        >
+          Uninstall
+        </button>
+      </div>
+      {props.list.length === 0 ? (
+        <p className="muted" data-testid="skills-empty">
+          未发现技能。文件系统技能需落在已配置的 skills 根目录；插件技能需先经{" "}
+          <code>skill/install</code> 从持久队列提升到实时注册表。
+        </p>
+      ) : (
+        <ul className="skill-list">
+          {props.list.map((s) => (
+            <li key={s.id} className="skill-row" data-testid="skill-row">
+              <button
+                className="skill-name"
+                onClick={() => props.onSelect(s.id)}
+                data-testid="skill-select"
+              >
+                <strong>{s.name}</strong>
+                <span className={`skill-source skill-source-${s.source.kind}`}>
+                  {s.source.kind}
+                </span>
+              </button>
+              {s.description && <p className="muted skill-desc">{s.description}</p>}
+              <label className="skill-toggle">
+                <input
+                  type="checkbox"
+                  checked={s.enabled}
+                  onChange={(e) => props.onToggle(s.id, e.target.checked)}
+                  data-testid="skill-toggle"
+                />
+                {s.enabled ? "启用" : "停用"}
+              </label>
+            </li>
+          ))}
+        </ul>
+      )}
+      {props.active && (
+        <div className="skill-detail" data-testid="skill-detail">
+          <h3>{props.active.name}</h3>
+          <p className="muted">
+            {shortId(props.active.id)}
+            {props.active.frontmatter.version ? ` · v${props.active.frontmatter.version}` : ""}
+            {props.active.frontmatter.allowed_tools && props.active.frontmatter.allowed_tools.length > 0
+              ? ` · tools: ${props.active.frontmatter.allowed_tools.join(", ")}`
+              : ""}
+          </p>
+          <pre className="skill-body">{props.active.body}</pre>
+        </div>
+      )}
+      {recent.length > 0 && (
+        <div className="skill-invoked" data-testid="skill-invoked">
+          <h3>最近调用</h3>
+          <ul>
+            {recent.map((r) => (
+              <li key={`${r.seq}-${r.skillId}`}>
+                <code>{shortId(r.skillId)}</code>{" "}
+                <span className="muted">
+                  {r.argsHash ? `args ${shortId(r.argsHash)}` : "args —"}
+                  {r.turnId ? ` · turn ${shortId(r.turnId)}` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </section>
   );

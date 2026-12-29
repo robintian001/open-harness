@@ -45,6 +45,8 @@ harness-security = { workspace = true }
 harness-telemetry = { workspace = true }
 # §24.1 intent/task group: the read-projection stores (§14) the RPC methods answer from.
 harness-orchestration = { workspace = true }
+# §24.1 / §11 (M7 A5) update group: the self-update state machine the RPC methods drive.
+harness-update = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

@@ -23,6 +23,7 @@ import {
   OnboardingStrip,
   ReplayPanel,
   SessionListPanel,
+  SkillsPanel,
   Tabs,
   ToolsPanel,
   type TabDef,
@@ -80,6 +81,11 @@ export default function App() {
     updateIntent,
     listTasks,
     setTaskState,
+    listSkills,
+    selectSkill,
+    toggleSkill,
+    installSkills,
+    uninstallSkills,
   } = useHarness();
   const [draft, setDraft] = useState("");
   // The trace row a replay was asked for, kept here so the two panels can share it without
@@ -236,6 +242,23 @@ export default function App() {
         ) : (
           <TabEmpty>连接后自动读取本会话可用工具。</TabEmpty>
         ),
+    },
+    {
+      id: "skills",
+      label: "Skills",
+      badge: state.skills.list.length,
+      content: (
+        <SkillsPanel
+          list={state.skills.list}
+          active={state.skills.active}
+          invoked={state.skills.invoked}
+          onList={() => void listSkills()}
+          onSelect={(id) => void selectSkill(id)}
+          onToggle={(id, enabled) => void toggleSkill(id, enabled)}
+          onInstall={(pluginId) => void installSkills(pluginId)}
+          onUninstall={(pluginId) => void uninstallSkills(pluginId)}
+        />
+      ),
     },
     {
       id: "gate",

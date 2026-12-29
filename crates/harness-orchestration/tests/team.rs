@@ -12,7 +12,7 @@ use harness_core::persist::InMemoryPersistence;
 use harness_core::session::manager::SessionManager;
 use harness_llm::MockAdapter;
 use harness_orchestration::{OrchestrationError, Orchestrator, WorkItem};
-use harness_tools::{RegistryInvoker, ToolRegistry};
+use harness_tools::{shared_registry, RegistryInvoker, ToolRegistry};
 
 async fn orchestrator() -> Orchestrator {
     let manager = SessionManager::new(Arc::new(InMemoryPersistence::new()));
@@ -198,7 +198,7 @@ async fn task_and_intent_land_in_the_envelope() {
         vec![ChatChunk::TextDelta("still on it".into()), ChatChunk::Done],
     ]));
     let tools = Arc::new(RegistryInvoker::new(
-        Arc::new(ToolRegistry::new()),
+        shared_registry(ToolRegistry::new()),
         std::env::temp_dir(),
         None,
     ));

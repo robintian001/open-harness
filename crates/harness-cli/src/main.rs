@@ -28,7 +28,7 @@ use harness_core::config::{HarnessConfig, LlmProviderKind, StorageBackend};
 use harness_core::error::{CoreError, Result};
 use harness_core::event::decode_line;
 use harness_core::event::payload::{CheckpointTransition, EventPayload};
-use harness_core::ids::{ActorId, AgentId, CheckpointId, EventId, SessionId};
+use harness_core::ids::{ActorId, AgentId, CheckpointId, EventId, PluginId, SessionId, SkillId};
 use harness_core::llm::{ChatChunk, LlmAdapter};
 use harness_core::loop_engine::{AgentLoop, TurnOptions, TurnUpdate};
 use harness_core::persist::SessionPersistence;
@@ -43,7 +43,7 @@ use harness_orchestration::{
 use harness_persist::{InMemoryPersistence, SqlitePersistence};
 use harness_plugin::{static_plugin, PluginHost};
 use harness_sandbox::Sandbox;
-use harness_tools::{registry_for, RegistryInvoker};
+use harness_tools::{registry_for, shared_registry, RegistryInvoker, SharedRegistry};
 use tokio_util::sync::CancellationToken;
 
 mod print;
@@ -131,6 +131,17 @@ enum Cmd {
     Checkpoint {
         #[command(subcommand)]
         sub: CheckpointCmd,
+    },
+    /// Core self-update: check / apply / status (§11, M7 A3).
+    Update {
+        #[command(subcommand)]
+        sub: UpdateCmd,
+    },
+    /// Inspect and manage skills (§11, M7 B4): list / show / enable / disable /
+    /// install / uninstall / paths.
+    Skill {
+        #[command(subcommand)]
+        sub: SkillCmd,
     },
 }
 
@@ -271,6 +282,58 @@ enum ReleaseFlag {
     Stop,
 }
 
+/// §11 / M7 A3: the self-update verbs. `check` only ever writes `pending` rows (it
+/// fetches + verifies but never touches a binary); `apply` drains the verified queue
+/// onto the target, backing the old one up; `status` reports the durable queue.
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// Fetch the channel's signed manifests, verify, and park valid ones as pending.
+    Check,
+    /// Apply every pending core manifest onto the target binary (default: this exe).
+    Apply {
+        /// Binary to replace; defaults to the running `harness-cli` path.
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
+    /// List every manifest this build has parked, newest first, with its status.
+    Status,
+    /// Restore the `.old` backup the last apply left behind, so the previous
+    /// binary runs again (default target: this exe). Fails when there is no backup.
+    Rollback {
+        /// Binary to restore; defaults to the running `harness-cli` path.
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// List every skill the workspace sees now: filesystem-discovered plus plugin-shipped.
+    List,
+    /// Print one skill in full — description, frontmatter authority and body.
+    Show {
+        /// The skill id (a `skill-…` uuid).
+        id: String,
+    },
+    /// Turn a plugin-shipped skill on (persists the flag in the durable store).
+    Enable { id: String },
+    /// Turn a plugin-shipped skill off (persists the flag in the durable store).
+    Disable { id: String },
+    /// Report the skills a plugin ships, read back from the durable store (delivered
+    /// over A2's plugin hot-replace); a running server seeds its live registry.
+    Install {
+        /// The plugin id whose recorded skills to (re)confirm.
+        plugin_ref: String,
+    },
+    /// Withdraw a plugin's skills from the durable store — the reverse of install.
+    Uninstall {
+        /// The plugin id whose shipped skills to delete.
+        plugin_ref: String,
+    },
+    /// Print the resolved skill discovery roots and whether each exists on disk.
+    Paths,
+}
+
 /// Open the configured store. SQLite in WAL mode is the default backend and
 /// the only durable one (§5.4); `memory` stays available for throwaway runs
 /// and tests via `HARNESS_STORAGE_BACKEND=memory`.
@@ -313,8 +376,9 @@ async fn main() -> ExitCode {
     };
 
     // The registry follows the configuration: `bash` is only registered when the
-    // operator enabled it (§5.2, §29).
-    let registry = Arc::new(registry_for(&cfg));
+    // operator enabled it (§5.2, §29). It is a shared handle so a plugin
+    // hot-replace (§30, M7 A2) could mutate the same tool set the invoker reads.
+    let registry = shared_registry(registry_for(&cfg));
     let result = run(cli, cfg, registry).await;
     // Flush whatever the run recorded before the process leaves (§18).
     let _ = telemetry.flush();
@@ -352,11 +416,7 @@ fn load_config(cli: &Cli) -> HarnessConfig {
     cfg
 }
 
-async fn run(
-    cli: Cli,
-    cfg: HarnessConfig,
-    registry: Arc<harness_tools::ToolRegistry>,
-) -> Result<(), CoreError> {
+async fn run(cli: Cli, cfg: HarnessConfig, registry: SharedRegistry) -> Result<(), CoreError> {
     match cli.cmd {
         Cmd::Chat {
             provider,
@@ -692,7 +752,7 @@ async fn run(
         Cmd::Tools { sub } => match sub {
             ToolsCmd::List => {
                 let sandbox = build_sandbox(&cfg).await;
-                let schemas = registry.schemas();
+                let schemas = registry.read().unwrap_or_else(|e| e.into_inner()).schemas();
                 if cli.json {
                     let v = serde_json::to_value(&schemas).unwrap();
                     println!("{}", serde_json::to_string_pretty(&v).unwrap());
@@ -726,6 +786,8 @@ async fn run(
         Cmd::Workflow { sub } => workflow_cmd(sub, &cfg).await?,
         Cmd::Goal { sub } => goal_cmd(sub, &cfg).await?,
         Cmd::Checkpoint { sub } => checkpoint_cmd(sub, &cfg).await?,
+        Cmd::Update { sub } => update_cmd(sub, &cfg).await?,
+        Cmd::Skill { sub } => skill_cmd(sub, &cfg).await?,
     }
     Ok(())
 }
@@ -746,7 +808,7 @@ async fn orchestration_stack(cfg: &HarnessConfig) -> Result<(Arc<AgentLoop>, Arc
         ChatChunk::TextDelta("(orchestration reply)".to_string()),
         ChatChunk::Done,
     ]])) as Arc<dyn LlmAdapter>;
-    let registry = Arc::new(registry_for(cfg));
+    let registry = shared_registry(registry_for(cfg));
     let sandbox = build_sandbox(cfg).await;
     let invoker = Arc::new(RegistryInvoker::from_config(cfg, registry, Some(sandbox)));
     let engine = Arc::new(
@@ -761,7 +823,7 @@ fn plugin_cmd(sub: PluginCmd, cfg: &HarnessConfig) -> Result<()> {
     use harness_plugin::{validate, PluginManifest};
     match sub {
         PluginCmd::List => {
-            let mut host = PluginHost::new();
+            let host = PluginHost::new();
             for factory in static_plugin::take_registered() {
                 let plugin = factory();
                 let m = plugin.manifest();
@@ -1244,6 +1306,321 @@ async fn checkpoint_cmd(sub: CheckpointCmd, cfg: &HarnessConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// §11 / M7 A3: drive the self-update state machine from a terminal.
+///
+/// The three verbs mirror the trust split in [`harness_update::Updater`]: `check`
+/// only ever parks verified `pending` rows (fetch + verify, never a disk write),
+/// `apply` consumes those rows to swap the binary, and `status` just reads the queue.
+/// Each command records its outcome as `update/*@1` events on a dedicated session
+/// (§17.2) so a self-update is part of the same append-only audit the chat turns are,
+/// and with `[update].enabled` off (the default) `check` fetches nothing and simply
+/// reports the current version — zero outbound by construction (§11 red line).
+async fn update_cmd(sub: UpdateCmd, cfg: &HarnessConfig) -> Result<()> {
+    use harness_update::{HttpFetcher, Updater};
+
+    let store = build_store(cfg).await?;
+    let queue = store.update_store().ok_or_else(|| {
+        CoreError::Config(
+            "this storage backend keeps no update-manifest table; use the sqlite session store (§11)"
+                .to_string(),
+        )
+    })?;
+    let mgr = SessionManager::new(store);
+    let session = mgr.create().await?;
+    let current = env!("CARGO_PKG_VERSION");
+    let updater = Updater::new(
+        cfg.update.clone(),
+        queue,
+        std::sync::Arc::new(HttpFetcher::new()),
+    );
+
+    match sub {
+        UpdateCmd::Check => {
+            let report = updater
+                .check(current)
+                .await
+                .map_err(|e| CoreError::Config(e.to_string()))?;
+            let payload = report.payload.clone();
+            session
+                .append(EventPayload::UpdateCheck(payload.clone()))
+                .await?;
+            if !report.enabled {
+                println!(
+                    "self-update is off ([update].enabled=false); current {current}, nothing fetched"
+                );
+            } else if let Some(av) = payload.available_version.as_deref() {
+                println!(
+                    "update available on {}: {current} -> {av} (manifest {})",
+                    payload.channel,
+                    payload.manifest_id.as_deref().unwrap_or("?"),
+                );
+                println!("run `harness-cli update apply` to install it (§11)");
+            } else {
+                println!(
+                    "up to date on channel {} (current {current})",
+                    payload.channel
+                );
+            }
+        }
+        UpdateCmd::Apply { target } => {
+            let target = match target {
+                Some(p) => p,
+                None => std::env::current_exe()
+                    .map_err(|e| CoreError::Config(format!("resolve current exe: {e}")))?,
+            };
+            // §15.2: this is also the restart-resume entry point — a manifest parked by
+            // an earlier `check` (even a prior process) is drained here, so a crash
+            // between check and apply loses nothing.
+            let report = updater
+                .apply(&target)
+                .await
+                .map_err(|e| CoreError::Config(e.to_string()))?;
+            if report.applied.is_empty() {
+                println!("no pending core manifests to apply (run `update check` first)");
+                return Ok(());
+            }
+            for p in &report.applied {
+                session.append(EventPayload::UpdateApply(p.clone())).await?;
+                println!(
+                    "applied {} v{} onto {} (backup: {})",
+                    p.target,
+                    p.version,
+                    target.display(),
+                    p.backup_path.as_deref().unwrap_or("none"),
+                );
+            }
+            println!("the swap takes effect on the next launch (§11)");
+        }
+        UpdateCmd::Status => {
+            let rows = updater
+                .status()
+                .await
+                .map_err(|e| CoreError::Config(e.to_string()))?;
+            if rows.is_empty() {
+                println!("no update manifests parked (current {current})");
+                return Ok(());
+            }
+            println!(
+                "{:<44} {:<7} {:<9} {:<7} {:<8} CREATED",
+                "ID", "TARGET", "VERSION", "CHANNEL", "STATUS"
+            );
+            for r in &rows {
+                println!(
+                    "{:<44} {:<7} {:<9} {:<7} {:<8} {}",
+                    r.manifest_id,
+                    r.target,
+                    r.version,
+                    r.channel,
+                    r.status.as_str(),
+                    r.created_at,
+                );
+            }
+        }
+        UpdateCmd::Rollback { target } => {
+            let target = match target {
+                Some(p) => p,
+                None => std::env::current_exe()
+                    .map_err(|e| CoreError::Config(format!("resolve current exe: {e}")))?,
+            };
+            // §11 A4: restore the `.old` backup the last apply left behind; the newer
+            // row stays `applied` in the queue, so a later `check` can offer it again.
+            let payload = updater
+                .rollback(&target)
+                .await
+                .map_err(|e| CoreError::Config(e.to_string()))?;
+            session
+                .append(EventPayload::UpdateRollback(payload.clone()))
+                .await?;
+            println!(
+                "rolled back {} (undid manifest {}, displaced to {}); previous binary runs on next launch",
+                target.display(),
+                if payload.manifest_id.is_empty() {
+                    "?"
+                } else {
+                    &payload.manifest_id
+                },
+                payload.backup_path.as_deref().unwrap_or("none"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// §11 / M7 B4: the local face of the `skill/*` RPCs. Where the RPC drives a running
+/// server's live registry, this drives the same two sources the server seeds from at
+/// start — the filesystem scan (authoritative on disk, re-read now) and the durable
+/// plugin-skill table A2's hot-replace records into. A filesystem skill's `enabled`
+/// flag lives in its `SKILL.md`, so only a plugin skill's toggle is persisted here.
+async fn skill_cmd(sub: SkillCmd, cfg: &HarnessConfig) -> Result<()> {
+    use harness_core::skill::{default_roots, discover_with_config, Skill, SkillSource};
+
+    let scope = cfg
+        .auth
+        .parsed_default_scope()
+        .map_err(|e| CoreError::Config(e.to_string()))?;
+    let store = build_store(cfg).await?;
+    let skill_store = store.skill_store();
+
+    let report = discover_with_config(&cfg.skills, &cfg.workspace, &scope);
+    let fs_skills = report.skills;
+    let plugin_skills = match skill_store.as_ref() {
+        Some(s) => s.list_all().await?,
+        None => Vec::new(),
+    };
+    let find = |id: SkillId| -> Option<Skill> {
+        fs_skills
+            .iter()
+            .chain(plugin_skills.iter())
+            .find(|s| s.id == id)
+            .cloned()
+    };
+
+    let toggle_to = match &sub {
+        SkillCmd::Enable { .. } => Some(true),
+        SkillCmd::Disable { .. } => Some(false),
+        _ => None,
+    };
+    match sub {
+        SkillCmd::List => {
+            let rows: Vec<&Skill> = fs_skills.iter().chain(plugin_skills.iter()).collect();
+            if rows.is_empty() {
+                println!("no skills discovered (see `skill paths` for the scanned roots)");
+            } else {
+                println!(
+                    "{:<44} {:<18} {:<11} {:<16} ENABLED",
+                    "ID", "NAME", "SOURCE", "SCOPE"
+                );
+                for s in &rows {
+                    println!(
+                        "{:<44} {:<18} {:<11} {:<16} {}",
+                        s.id,
+                        s.name,
+                        skill_source_kind(s),
+                        s.scope.as_str(),
+                        yes(s.enabled),
+                    );
+                }
+            }
+            for e in &report.errors {
+                eprintln!("skill load error: {}", e.path.display());
+            }
+        }
+        SkillCmd::Show { id } => {
+            let sid = parse_skill_id(&id)?;
+            let skill = find(sid).ok_or_else(|| {
+                CoreError::Config(format!("no skill {id} is visible here (1014)"))
+            })?;
+            println!("id:      {skill_id}", skill_id = skill.id);
+            println!("name:    {}", skill.name);
+            println!("desc:    {}", skill.description);
+            println!("source:  {}", skill_source_detail(&skill));
+            println!("scope:   {}", skill.scope.as_str());
+            println!("enabled: {}", skill.enabled);
+            let tools = if skill.frontmatter.allowed_tools.is_empty() {
+                "(any)".to_string()
+            } else {
+                skill.frontmatter.allowed_tools.join(", ")
+            };
+            println!("allowed_tools: {tools}");
+            println!("--- body ---\n{}", skill.body);
+        }
+        SkillCmd::Enable { id } | SkillCmd::Disable { id } => {
+            let enable = toggle_to.unwrap();
+            let sid = parse_skill_id(&id)?;
+            let skill = find(sid).ok_or_else(|| {
+                CoreError::Config(format!("no skill {id} is visible here (1014)"))
+            })?;
+            match &skill.source {
+                SkillSource::Plugin(_) => {
+                    let s = skill_store.as_ref().ok_or_else(|| {
+                        CoreError::Config("this backend keeps no skill table; use the sqlite store (§11)".into())
+                    })?;
+                    s.set_enabled(sid, enable).await?;
+                    println!(
+                        "skill {} -> {}",
+                        skill.name,
+                        if enable { "enabled" } else { "disabled" }
+                    );
+                }
+                SkillSource::Filesystem(p) => println!(
+                    "{} is a filesystem skill; its enabled flag lives in its SKILL.md frontmatter, not a store (path: {})",
+                    skill.name,
+                    p.display()
+                ),
+            }
+        }
+        SkillCmd::Install { plugin_ref } => {
+            let pid = parse_plugin_id(&plugin_ref)?;
+            let s = skill_store.as_ref().ok_or_else(|| {
+                CoreError::Config(
+                    "this backend keeps no skill table; use the sqlite store (§11)".into(),
+                )
+            })?;
+            let rows = s.list_by_plugin(&pid).await?;
+            if rows.is_empty() {
+                println!("plugin {plugin_ref} ships no skills in the durable store (nothing to install) (1014)");
+            } else {
+                println!("plugin {plugin_ref} ships {} skill(s):", rows.len());
+                for r in &rows {
+                    println!(
+                        "  {r_id} ({r_name}): {state}",
+                        r_id = r.id,
+                        r_name = r.name,
+                        state = if r.enabled { "on" } else { "off" }
+                    );
+                }
+                println!("the durable record is already here; a running server promotes it via `skill/install` (§11 B4)");
+            }
+        }
+        SkillCmd::Uninstall { plugin_ref } => {
+            let pid = parse_plugin_id(&plugin_ref)?;
+            let s = skill_store.as_ref().ok_or_else(|| {
+                CoreError::Config(
+                    "this backend keeps no skill table; use the sqlite store (§11)".into(),
+                )
+            })?;
+            let rows = s.list_by_plugin(&pid).await?;
+            let n = rows.len();
+            for r in rows {
+                s.remove(r.id).await?;
+            }
+            println!("withdrew {n} skill(s) shipped by plugin {plugin_ref} from the durable store");
+        }
+        SkillCmd::Paths => {
+            println!("[skills].enabled = {}", cfg.skills.enabled);
+            for root in default_roots(&cfg.skills, &cfg.workspace) {
+                let mark = if root.is_dir() { "" } else { "  (missing)" };
+                println!("  {}{mark}", root.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_skill_id(raw: &str) -> Result<SkillId> {
+    raw.parse::<SkillId>()
+        .map_err(|e| CoreError::Config(format!("bad skill id: {e}")))
+}
+
+fn parse_plugin_id(raw: &str) -> Result<PluginId> {
+    raw.parse::<PluginId>()
+        .map_err(|e| CoreError::Config(format!("bad plugin id: {e}")))
+}
+
+fn skill_source_kind(skill: &harness_core::skill::Skill) -> &'static str {
+    match &skill.source {
+        harness_core::skill::SkillSource::Plugin(_) => "plugin",
+        harness_core::skill::SkillSource::Filesystem(_) => "filesystem",
+    }
+}
+
+fn skill_source_detail(skill: &harness_core::skill::Skill) -> String {
+    match &skill.source {
+        harness_core::skill::SkillSource::Plugin(p) => format!("plugin {p}"),
+        harness_core::skill::SkillSource::Filesystem(path) => format!("{}", path.display()),
+    }
 }
 
 fn yes(flag: bool) -> &'static str {

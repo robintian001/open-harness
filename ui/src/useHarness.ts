@@ -67,6 +67,16 @@ export interface HarnessApi {
   listTasks: () => Promise<void>;
   /** §14.2: move a task; a 1009 gate refusal leaves it pending and re-reads the list. */
   setTaskState: (taskId: string, to: TaskStatus, reason?: string) => Promise<void>;
+  /** §11 (M7 C2): read the live skill registry for this connection's scope (`skill/list`). */
+  listSkills: () => Promise<void>;
+  /** §11 (M7 C2): open one skill's full body (`skill/get`); an unknown id is a 1014 error. */
+  selectSkill: (skillId: string) => Promise<void>;
+  /** §11 (M7 C2): flip a skill's enabled flag (`skill/toggle`); a 1015 re-lists the truth. */
+  toggleSkill: (skillId: string, enabled: boolean) => Promise<void>;
+  /** §11 B4 (M7 C2): promote a plugin's durable skills into the live registry (`skill/install`). */
+  installSkills: (pluginId: string) => Promise<void>;
+  /** §11 B4 (M7 C2): withdraw a plugin's skills from the registry and durable rows (`skill/uninstall`). */
+  uninstallSkills: (pluginId: string) => Promise<void>;
 }
 
 /**
@@ -552,6 +562,87 @@ export function useHarness(): HarnessApi {
     [listTasks],
   );
 
+  /**
+   * §11 (M7 C2): read the live skill registry. Skills hang off the connection's scope, not a
+   * session, so no active session is required — the panel lists them the moment it is opened.
+   */
+  const listSkills = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    try {
+      const got = await client.skillList();
+      dispatch({ type: "skill/set-list", skills: got.skills ?? [] });
+    } catch (e) {
+      dispatch({ type: "error", message: `skill list failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  const selectSkill = useCallback(async (skillId: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    try {
+      const view = await client.skillGet(skillId);
+      dispatch({ type: "skill/set-active", view });
+    } catch (e) {
+      dispatch({ type: "error", message: `skill get failed: ${rpcMessageOf(e)}` });
+    }
+  }, []);
+
+  /**
+   * §11 (M7 C2): move one skill's switch. The optimistic `skill/toggle` is applied only on the
+   * reply's verdict. A 1015 is the registry refusing to enable a skill whose `allowed_tools`
+   * name no loaded tool — the panel's disagreement is worse than a banner here, so it re-lists
+   * to show the truth instead of leaving a switch stuck where the server said it cannot go.
+   */
+  const toggleSkill = useCallback(
+    async (skillId: string, enabled: boolean) => {
+      const client = clientRef.current;
+      if (!client) return;
+      try {
+        const got = await client.skillToggle(skillId, enabled);
+        dispatch({ type: "skill/toggle", skillId, enabled: got.enabled });
+      } catch (e) {
+        if (rpcCodeOf(e) === Codes.SkillDenied) {
+          await listSkills();
+          return;
+        }
+        dispatch({ type: "error", message: `skill toggle failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [listSkills],
+  );
+
+  /** §11 B4 (M7 C2): promote a plugin's durable skills, then re-read so the new rows show. */
+  const installSkills = useCallback(
+    async (pluginId: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      try {
+        await client.skillInstall(pluginId);
+        await listSkills();
+      } catch (e) {
+        dispatch({ type: "error", message: `skill install failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [listSkills],
+  );
+
+  /** §11 B4 (M7 C2): withdraw a plugin's skills, then re-read; the active body is dropped. */
+  const uninstallSkills = useCallback(
+    async (pluginId: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      try {
+        await client.skillUninstall(pluginId);
+        dispatch({ type: "skill/clear" });
+        await listSkills();
+      } catch (e) {
+        dispatch({ type: "error", message: `skill uninstall failed: ${rpcMessageOf(e)}` });
+      }
+    },
+    [listSkills],
+  );
+
   const disconnect = useCallback(() => {
     clientRef.current?.close();
     clientRef.current = null;
@@ -591,6 +682,11 @@ export function useHarness(): HarnessApi {
       updateIntent,
       listTasks,
       setTaskState,
+      listSkills,
+      selectSkill,
+      toggleSkill,
+      installSkills,
+      uninstallSkills,
     }),
     [
       state,
@@ -621,6 +717,11 @@ export function useHarness(): HarnessApi {
       updateIntent,
       listTasks,
       setTaskState,
+      listSkills,
+      selectSkill,
+      toggleSkill,
+      installSkills,
+      uninstallSkills,
     ],
   );
 }

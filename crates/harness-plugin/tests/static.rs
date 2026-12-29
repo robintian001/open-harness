@@ -101,7 +101,7 @@ async fn register_plugin_macro_populates_the_inventory() {
 
 #[tokio::test]
 async fn granted_tool_installs_and_runs() {
-    let mut host = PluginHost::new();
+    let host = PluginHost::new();
     let _grant = host.register(Arc::new(EchoPlugin::default())).unwrap();
     let mut registry = ToolRegistry::new();
     let n = host.install_tools(&mut registry).unwrap();
@@ -132,7 +132,7 @@ async fn undeclared_report_is_rejected_at_register() {
             caps(&["a", "b"], &[], &[])
         }
     }
-    let mut host = PluginHost::new();
+    let host = PluginHost::new();
     let err = host.register(Arc::new(Overreacher)).unwrap_err();
     assert!(matches!(err, PluginError::Undeclared(_)), "{err}");
     assert!(host.is_empty());
@@ -140,7 +140,7 @@ async fn undeclared_report_is_rejected_at_register() {
 
 #[tokio::test]
 async fn event_fanout_respects_subscription() {
-    let mut host = PluginHost::new();
+    let host = PluginHost::new();
     let plugin = Arc::new(EchoPlugin::default());
     let _grant = host.register(plugin.clone()).unwrap();
     // Grant-scoped context builder (on_event ignores ctx here).
@@ -181,7 +181,7 @@ async fn credential_seam_denies_undeclared_scope() {
     let outside = ScopeId::new("other");
     store.set(&vault, "api_key", b"shh").await.unwrap();
 
-    let mut host = PluginHost::new();
+    let host = PluginHost::new();
     let grant = host.register(Arc::new(EchoPlugin::default())).unwrap();
     let ctx = PluginCtx::new(grant, Some(Arc::new(store)), vault.clone());
 

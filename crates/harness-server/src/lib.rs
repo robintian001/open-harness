@@ -37,7 +37,7 @@ use harness_core::persist::{InMemoryPersistence, SessionPersistence};
 use harness_core::session::manager::SessionManager;
 use harness_persist::SqlitePersistence;
 use harness_security::ApprovalEngine;
-use harness_tools::{registry_for, Pipeline, RegistryInvoker};
+use harness_tools::{registry_for, shared_registry, Pipeline, RegistryInvoker};
 
 pub use state::ServerState;
 
@@ -182,7 +182,7 @@ impl ServerBuilder {
             Duration::from_secs(cfg.security.approval_timeout_secs),
         ));
 
-        let registry = Arc::new(registry_for(&cfg));
+        let registry = shared_registry(registry_for(&cfg));
         let sandbox = harness_sandbox::build(&cfg.sandbox, cfg.workspace.clone()).await;
         // §33: the gate runner shares the pipeline's sandbox rather than building its
         // own, so a command `[sandbox]` will not allow for `bash` is refused for
@@ -214,6 +214,34 @@ impl ServerBuilder {
             spawn_metrics_pump(bus.clone(), obs.metrics.clone(), manager.clone());
         }
 
+        // §11 / M7 B4: assemble the live skill registry. Filesystem skills are re-scanned
+        // each start so the file on disk stays authoritative (never persisted); skills a
+        // plugin shipped are re-seeded from the durable store so an install survives the
+        // restart that would otherwise drop it. The one handle feeds both the loop's
+        // injection stage below and the `skill/*` RPCs — a toggle is visible to the very
+        // next turn. Discovery reads only the filesystem; it opens no socket (§11 zero-outbound).
+        let skill_store = store.skill_store();
+        let mut skill_registry = harness_core::skill::SkillRegistry::new();
+        for skill in
+            harness_core::skill::discover_with_config(&cfg.skills, &cfg.workspace, &default_scope)
+                .skills
+        {
+            skill_registry.insert(skill);
+        }
+        if let Some(ss) = skill_store.as_ref() {
+            match ss.list_all().await {
+                Ok(rows) => {
+                    for skill in rows {
+                        skill_registry.insert(skill);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "skill store unreadable; plugin skills skipped at build")
+                }
+            }
+        }
+        let skills = harness_core::skill::shared_skill_registry(skill_registry);
+
         let engine = Arc::new(
             wiring
                 .apply_to(AgentLoop::new(
@@ -223,6 +251,10 @@ impl ServerBuilder {
                 ))
                 .with_tool_concurrency(cfg.max_tool_concurrency())
                 .with_retry(cfg.retry.clone())
+                // §11 / M7 B3/B4: the loop injects the enabled skills into the system prompt
+                // and tags a completed `SkillTool` call with `skill/invoked@1`. Same handle
+                // the `skill/*` RPCs mutate, so a `skill/toggle` shows up on the next turn.
+                .with_skills(skills.clone())
                 // §18: `harness.token.*` is the one instrument whose numbers only
                 // the loop has, so the server's own metrics handle is injected.
                 .with_usage_sink(std::sync::Arc::new(obs.metrics.clone())),
@@ -235,6 +267,18 @@ impl ServerBuilder {
             Some(r) => r,
             None => Arc::new(handlers::replay::LoopReplayRunner::new(engine.clone())),
         };
+
+        // §11 / M7 A5: the self-update state machine, wired to the store's manifest
+        // queue when the backend keeps one. Building it opens no socket — the fetcher
+        // only connects once `[update].enabled` and a `check`/`apply` runs, so a stock
+        // server with updates off is inert exactly like the CLI (§11 zero-outbound).
+        let updater = store.update_store().map(|queue| {
+            Arc::new(harness_update::Updater::new(
+                cfg.update.clone(),
+                queue,
+                Arc::new(harness_update::HttpFetcher::new()),
+            ))
+        });
 
         Ok(warm_pending_checkpoints(Arc::new(ServerState {
             config: cfg,
@@ -252,8 +296,12 @@ impl ServerBuilder {
             watches: Mutex::new(HashMap::new()),
             orchestrators: Mutex::new(HashMap::new()),
             audit: obs.audit,
+            audit_reader: obs.audit_reader,
             metrics: obs.metrics,
             telemetry: obs.pipeline,
+            updater,
+            skills,
+            skill_store,
         }))
         .await)
     }
@@ -269,6 +317,7 @@ impl ServerBuilder {
 /// provider its instruments report into.
 struct Observability {
     audit: Arc<dyn harness_core::audit::AuditSink>,
+    audit_reader: Option<Arc<dyn harness_core::audit::AuditReader>>,
     metrics: harness_telemetry::metrics::Metrics,
     pipeline: Option<Arc<harness_telemetry::TelemetryPipeline>>,
 }
@@ -280,6 +329,13 @@ fn observability(cfg: &HarnessConfig, store: &Arc<dyn SessionPersistence>) -> Ob
             .unwrap_or_else(|| Arc::new(harness_core::audit::NullAuditSink))
     } else {
         Arc::new(harness_core::audit::NullAuditSink)
+    };
+    // §18 / M7 C1: the read half is only offered when audit is on and the backend
+    // actually keeps a durable chain; otherwise `None` and the RPCs report unavailable.
+    let audit_reader = if cfg.telemetry.audit_enabled {
+        store.audit_reader()
+    } else {
+        None
     };
     let pipeline = match harness_telemetry::TelemetryPipeline::from_config(cfg) {
         Ok(p) => Some(Arc::new(p)),
@@ -301,6 +357,7 @@ fn observability(cfg: &HarnessConfig, store: &Arc<dyn SessionPersistence>) -> Ob
     };
     Observability {
         audit,
+        audit_reader,
         metrics,
         pipeline,
     }
@@ -528,7 +585,14 @@ mod tests {
             .build()
             .await
             .unwrap();
-        assert_eq!(state.registry.len(), 3); // fs.read/write/list
+        assert_eq!(
+            state
+                .registry
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            3
+        ); // fs.read/write/list
         assert!(state.approval.pending().is_empty());
         // Router builds without a listener.
         let _ = router(state);

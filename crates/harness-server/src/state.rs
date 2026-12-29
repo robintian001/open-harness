@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use harness_core::audit::{AuditSink, NullAuditSink};
+use harness_core::audit::{AuditReader, AuditSink, NullAuditSink};
 use harness_core::checkpoint::{CheckpointStore, CheckpointWatch};
 use harness_core::config::HarnessConfig;
 use harness_core::event_bus::EventBus;
@@ -16,11 +16,12 @@ use harness_core::ids::{AgentId, ScopeId, SessionId};
 use harness_core::loop_engine::AgentLoop;
 use harness_core::replay::ReplayRunner;
 use harness_core::session::manager::SessionManager;
+use harness_core::skill::{SharedSkillRegistry, SkillStore};
 use harness_core::Session;
 use harness_orchestration::Orchestrator;
 use harness_security::ApprovalEngine;
 use harness_telemetry::metrics::Metrics;
-use harness_tools::{RegistryInvoker, ToolRegistry};
+use harness_tools::{RegistryInvoker, SharedRegistry};
 
 pub struct ServerState {
     pub config: Arc<HarnessConfig>,
@@ -34,7 +35,7 @@ pub struct ServerState {
     /// which is the only reason a `replay/diff` is a comparison rather than two unrelated
     /// traces. A host injects a scripted runner to make the branch deterministic.
     pub replays: Arc<dyn ReplayRunner>,
-    pub registry: Arc<ToolRegistry>,
+    pub registry: SharedRegistry,
     /// The tool pipeline owner, so `tools/call` can drive it directly without
     /// going through the agent loop's step logic (§24 `tools/call`).
     pub invoker: Arc<RegistryInvoker>,
@@ -73,12 +74,33 @@ pub struct ServerState {
     /// `[telemetry].audit_enabled = false` or the backend keeps no audit table,
     /// so the handlers stay unconditional and the decision lives in one place.
     pub audit: Arc<dyn AuditSink>,
+    /// §18 / M7 C1: the read half of the audit chain, reached by `audit/list` /
+    /// `audit/verify`. `None` when the backend keeps no durable audit table (a
+    /// memory store) or audit is off, so those RPCs answer `available: false`
+    /// rather than inventing a chain.
+    pub audit_reader: Option<Arc<dyn AuditReader>>,
     /// §18: the host-side metrics. Bound to the pipeline this server built, not to
     /// whatever happens to be installed globally.
     pub metrics: Metrics,
     /// The provider behind [`Self::metrics`], kept alive for the state's lifetime.
     /// `None` only when the config could not build one.
     pub telemetry: Option<Arc<harness_telemetry::TelemetryPipeline>>,
+    /// §11 / §24.1 (M7 A5): the self-update state machine the `update/*` RPCs drive.
+    /// `None` when the persistence backend keeps no manifest queue
+    /// (`SessionPersistence::update_store()` is `None`), so those handlers answer
+    /// 1013 rather than fabricating a store. Building it never opens a socket — the
+    /// fetcher only connects when `[update].enabled` and a `check`/`apply` runs.
+    pub updater: Option<Arc<harness_update::Updater>>,
+    /// §11 / §24.1 (M7 B4): the live skill registry the agent loop injects from and
+    /// the `skill/*` RPCs read and mutate. Built at startup from the filesystem scan
+    /// (`[skills]`) plus the plugin-shipped rows re-seeded from [`Self::skill_store`],
+    /// so a restart reproduces the previous set. Shared with the loop (`with_skills`).
+    pub skills: SharedSkillRegistry,
+    /// §11 / §24.1 (M7 B4): the durable plugin-skill queue `skill/install` seeds from
+    /// and `skill/toggle` persists through. `None` when the backend keeps no `skills`
+    /// table, in which case `install` reports it cannot reach a store rather than
+    /// fabricating one.
+    pub skill_store: Option<Arc<dyn SkillStore>>,
 }
 
 impl ServerState {

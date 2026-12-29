@@ -14,8 +14,8 @@ use crate::error::ErrorInfo;
 use crate::gate::{GateKind, GateLevel, TestFailure};
 use crate::ids::{
     ActorId, AgentId, ApprovalId, BranchId, ChangeId, CheckpointId, CompactionId, ContentRef,
-    EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, ReplayId, StepId, TaskId,
-    ToolCallId, TurnId, VerificationId, WorkflowId,
+    EventId, GoalId, IntentId, IntentVersion, MessageId, ModelId, PluginId, ReplayId, SkillId,
+    StepId, TaskId, ToolCallId, TurnId, VerificationId, WorkflowId,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -590,6 +590,12 @@ pub struct FileChangePayload {
     pub intent_version: Option<IntentVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<ChangeId>,
+    /// §11 / M7 B3: the skill that drove this change, when the harness can say
+    /// so confidently. It rides only the append-only `file/change@1` JSON (§17.1),
+    /// never a `change_blocks` column, so `SCHEMA_VERSION` stays 14; a reader
+    /// without the field falls back to correlating `skill/invoked@1` by `turn_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<SkillId>,
 }
 
 /// `gate/result@1` (§17.3, §33): the §33 `verdict` field, which replaced the original
@@ -672,6 +678,155 @@ pub struct BranchPromotedPayload {
     pub superseded: Vec<BranchId>,
 }
 
+/// `plugin/loaded@1` (§17.2, M7 A2): a plugin's tools joined the registry, either at
+/// startup or through a runtime hot-replace. `tools` names the contributed tools so a
+/// reader can see what the load made callable without re-walking the registry; the
+/// record is metadata, not an authorization — the grant stays the authority (§5.3).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct PluginLoadedPayload {
+    pub plugin_id: PluginId,
+    /// The plugin's declared version, when the manifest carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Names of the tools this load installed, sorted for a stable golden comparison.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// True when this load replaced a previously registered plugin of the same id
+    /// (§30 hot-replace), so a reader can tell a fresh install from a swap.
+    #[serde(default)]
+    pub replaced: bool,
+}
+
+/// `plugin/unloaded@1` (§17.2, M7 A2): a plugin's tools were withdrawn from the
+/// registry. Prior events are untouched — the log records the removal, it never
+/// rewrites the history the plugin produced while live (§17.1 append-only).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct PluginUnloadedPayload {
+    pub plugin_id: PluginId,
+    /// Names of the tools withdrawn, sorted for a stable golden comparison.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+/// `skill/loaded@1` (§11 / §17.2, M7 B1): a skill joined the registry, either
+/// from a filesystem scan (B2) or a plugin install (B4). `source` names which so
+/// a reader can tell a hand-authored `SKILL.md` from a shipped one; like its
+/// plugin sibling this is metadata, not an authorization.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct SkillLoadedPayload {
+    pub skill_id: SkillId,
+    pub name: String,
+    /// `"filesystem"` or `"plugin"`, mirroring [`crate::skill::SkillSource`].
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// True when a skill already lived under `name` and this load superseded it
+    /// (project-level overriding a user-level skill of the same name, §11).
+    #[serde(default)]
+    pub replaced: bool,
+}
+
+/// `skill/unloaded@1` (§11 / §17.2, M7 B1): a skill was withdrawn. The log
+/// records the removal; history the skill produced while live is untouched.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct SkillUnloadedPayload {
+    pub skill_id: SkillId,
+    pub name: String,
+}
+
+/// `skill/invoked@1` (§11 / §17.2, M7 B1): a skill was driven in a turn. It
+/// carries the identity of the call so a reader can trace which skill produced
+/// which tool calls. `args_hash` (not the raw arguments) keeps the event small
+/// and free of prompt content; `tool_call_ids` point at the `tool/call@1` events
+/// the skill's `SkillTool` issued through the §23 pipeline (B3).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct SkillInvokedPayload {
+    pub skill_id: SkillId,
+    /// Hex sha-256 of the invocation arguments, for correlation without leaking
+    /// the payload.
+    pub args_hash: String,
+    pub turn_id: TurnId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_call_ids: Vec<ToolCallId>,
+}
+
+/// `skill/toggle@1` (§11 / §17.2, M7 B1): a skill's `enabled` flag flipped. The
+/// toggle is in-memory only, so this event is the sole durable record of it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct SkillTogglePayload {
+    pub skill_id: SkillId,
+    pub name: String,
+    /// The state applied, so a reader replays to the right enabled-ness.
+    pub enabled: bool,
+}
+
+/// `update/check@1` (§11 / §17.2, M7 A3): an update check ran against a release
+/// channel. Records what was asked and what was found, so a reader can tell "no
+/// update" from "a manifest is pending" without re-reading `update_manifests`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct UpdateCheckPayload {
+    /// `"stable"`, `"beta"` or `"canary"`.
+    pub channel: String,
+    /// The version this build is running.
+    pub current_version: String,
+    /// The candidate version the channel offered, when a newer signed manifest was
+    /// fetched and parked as pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_version: Option<String>,
+    /// Identity of the pending manifest, when one was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_id: Option<String>,
+}
+
+/// `update/apply@1` (§11 / §17.2, M7 A3): one pending manifest was applied — the
+/// target binary or unit was atomically replaced. `backup_path` is where the previous
+/// artifact moved, which is what a later `update rollback` restores from (§11 A4).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct UpdateApplyPayload {
+    /// `"core"`, `"plugin"` or `"skill"` (mirrors `Target::kind_label`).
+    pub target: String,
+    pub version: String,
+    pub manifest_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+}
+
+/// `update/abort@1` (§11 / §17.2, M7 A3): the update flow interrupted running work so
+/// the new binary could take over, or abandoned a pending manifest (§15.2 restart
+/// handoff). Turns already committed stay in the log; only live work is named here.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct UpdateAbortPayload {
+    pub manifest_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_ids: Vec<TurnId>,
+    pub reason: String,
+}
+
+/// `update/rollback@1` (§11 / §17.2, M7 A4): a previously applied core update was
+/// undone by restoring the `.old` backup the applier left behind. `manifest_id` names
+/// the apply being reversed; `to_version` is the version that becomes live again when
+/// it can be resolved from the durable queue; `backup_path` is where the swapped-out
+/// (newer) artifact now sits, so a rollback is itself reversible.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct UpdateRollbackPayload {
+    pub target: String,
+    pub manifest_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+}
+
 /// Discriminated union of every event payload, tagged on-wire by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", content = "data")]
@@ -730,6 +885,26 @@ pub enum EventPayload {
     GateResult(GateResultPayload),
     #[serde(rename = "session/branch_promoted@1")]
     BranchPromoted(BranchPromotedPayload),
+    #[serde(rename = "plugin/loaded@1")]
+    PluginLoaded(PluginLoadedPayload),
+    #[serde(rename = "plugin/unloaded@1")]
+    PluginUnloaded(PluginUnloadedPayload),
+    #[serde(rename = "skill/loaded@1")]
+    SkillLoaded(SkillLoadedPayload),
+    #[serde(rename = "skill/unloaded@1")]
+    SkillUnloaded(SkillUnloadedPayload),
+    #[serde(rename = "skill/invoked@1")]
+    SkillInvoked(SkillInvokedPayload),
+    #[serde(rename = "skill/toggle@1")]
+    SkillToggle(SkillTogglePayload),
+    #[serde(rename = "update/check@1")]
+    UpdateCheck(UpdateCheckPayload),
+    #[serde(rename = "update/apply@1")]
+    UpdateApply(UpdateApplyPayload),
+    #[serde(rename = "update/abort@1")]
+    UpdateAbort(UpdateAbortPayload),
+    #[serde(rename = "update/rollback@1")]
+    UpdateRollback(UpdateRollbackPayload),
 }
 
 /// Convenience for `(IntentId, IntentVersion)` stored in envelope when set.
@@ -771,6 +946,16 @@ impl EventPayload {
         "file/change@1",
         "gate/result@1",
         "session/branch_promoted@1",
+        "plugin/loaded@1",
+        "plugin/unloaded@1",
+        "skill/loaded@1",
+        "skill/unloaded@1",
+        "skill/invoked@1",
+        "skill/toggle@1",
+        "update/check@1",
+        "update/apply@1",
+        "update/abort@1",
+        "update/rollback@1",
     ];
 
     /// The stable wire `kind` tag for this payload (§17.2), e.g.
@@ -805,6 +990,16 @@ impl EventPayload {
             EventPayload::FileChange(_) => "file/change@1",
             EventPayload::GateResult(_) => "gate/result@1",
             EventPayload::BranchPromoted(_) => "session/branch_promoted@1",
+            EventPayload::PluginLoaded(_) => "plugin/loaded@1",
+            EventPayload::PluginUnloaded(_) => "plugin/unloaded@1",
+            EventPayload::SkillLoaded(_) => "skill/loaded@1",
+            EventPayload::SkillUnloaded(_) => "skill/unloaded@1",
+            EventPayload::SkillInvoked(_) => "skill/invoked@1",
+            EventPayload::SkillToggle(_) => "skill/toggle@1",
+            EventPayload::UpdateCheck(_) => "update/check@1",
+            EventPayload::UpdateApply(_) => "update/apply@1",
+            EventPayload::UpdateAbort(_) => "update/abort@1",
+            EventPayload::UpdateRollback(_) => "update/rollback@1",
         }
     }
 }
@@ -1023,6 +1218,122 @@ mod tests {
             "an unarchived promotion says nothing about siblings: {v}"
         );
         roundtrip_kind(bare, "session/branch_promoted@1");
+    }
+
+    /// §11 / M7 B1: the four skill kinds carry ids and a couple of optional /
+    /// defaulted fields, so they must survive the wire and drop empty collections.
+    #[test]
+    fn skill_kinds_roundtrip() {
+        roundtrip_kind(
+            EventPayload::SkillLoaded(SkillLoadedPayload {
+                skill_id: SkillId::new(),
+                name: "polish".into(),
+                source: "filesystem".into(),
+                version: Some("1.0.0".into()),
+                replaced: true,
+            }),
+            "skill/loaded@1",
+        );
+        roundtrip_kind(
+            EventPayload::SkillUnloaded(SkillUnloadedPayload {
+                skill_id: SkillId::new(),
+                name: "polish".into(),
+            }),
+            "skill/unloaded@1",
+        );
+        roundtrip_kind(
+            EventPayload::SkillInvoked(SkillInvokedPayload {
+                skill_id: SkillId::new(),
+                args_hash: "a1b2".into(),
+                turn_id: TurnId::new(),
+                tool_call_ids: vec![ToolCallId::new()],
+            }),
+            "skill/invoked@1",
+        );
+        roundtrip_kind(
+            EventPayload::SkillToggle(SkillTogglePayload {
+                skill_id: SkillId::new(),
+                name: "polish".into(),
+                enabled: false,
+            }),
+            "skill/toggle@1",
+        );
+        // An invocation with no tool calls yet omits the empty list on the wire.
+        let bare = EventPayload::SkillInvoked(SkillInvokedPayload {
+            skill_id: SkillId::new(),
+            args_hash: "00".into(),
+            turn_id: TurnId::new(),
+            tool_call_ids: vec![],
+        });
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(
+            v["data"].get("tool_call_ids").is_none(),
+            "an empty tool-call list stays off the wire: {v}"
+        );
+        roundtrip_kind(bare, "skill/invoked@1");
+    }
+
+    /// §11 / M7 A3: the three update kinds carry a mix of required and defaulted
+    /// fields, so they must survive the wire and drop the empty `turn_ids`.
+    #[test]
+    fn update_kinds_roundtrip() {
+        roundtrip_kind(
+            EventPayload::UpdateCheck(UpdateCheckPayload {
+                channel: "stable".into(),
+                current_version: "0.6.0".into(),
+                available_version: Some("0.7.0".into()),
+                manifest_id: Some("m1".into()),
+            }),
+            "update/check@1",
+        );
+        // A check that found nothing omits both optional fields on the wire.
+        let none = EventPayload::UpdateCheck(UpdateCheckPayload {
+            channel: "beta".into(),
+            current_version: "0.6.0".into(),
+            available_version: None,
+            manifest_id: None,
+        });
+        let v = serde_json::to_value(&none).unwrap();
+        assert!(v["data"].get("available_version").is_none(), "{v}");
+        assert!(v["data"].get("manifest_id").is_none(), "{v}");
+        roundtrip_kind(none, "update/check@1");
+        roundtrip_kind(
+            EventPayload::UpdateApply(UpdateApplyPayload {
+                target: "core".into(),
+                version: "0.7.0".into(),
+                manifest_id: "m1".into(),
+                backup_path: Some("/usr/bin/harness.old".into()),
+            }),
+            "update/apply@1",
+        );
+        roundtrip_kind(
+            EventPayload::UpdateAbort(UpdateAbortPayload {
+                manifest_id: "m1".into(),
+                turn_ids: vec![TurnId::new()],
+                reason: "restart for update".into(),
+            }),
+            "update/abort@1",
+        );
+        let bare = EventPayload::UpdateAbort(UpdateAbortPayload {
+            manifest_id: "m2".into(),
+            turn_ids: vec![],
+            reason: "pending manifest superseded".into(),
+        });
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(
+            v["data"].get("turn_ids").is_none(),
+            "empty turn list stays off: {v}"
+        );
+        roundtrip_kind(bare, "update/abort@1");
+        roundtrip_kind(
+            EventPayload::UpdateRollback(UpdateRollbackPayload {
+                target: "core".into(),
+                manifest_id: "m1".into(),
+                to_version: Some("0.6.0".into()),
+                backup_path: Some("/usr/bin/harness.old".into()),
+            }),
+            "update/rollback@1",
+        );
     }
 
     /// `EventPayload::KINDS` is the input to §17.4's migration table, so it has to be

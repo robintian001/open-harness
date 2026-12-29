@@ -109,6 +109,12 @@ pub enum ToolError {
     /// The sandbox itself failed (missing backend, spawn or mount error).
     #[error("sandbox failure: {0}")]
     Sandbox(String),
+    /// A plugin-supplied tool whose owning plugin was unloaded or hot-replaced
+    /// out from under a holder of the old handle (§30, M7 A2). Distinct from an
+    /// execution failure: the tool was withdrawn, not broken, so it is never
+    /// retried and never reaches the plugin's code.
+    #[error("plugin unavailable: {0}")]
+    PluginUnavailable(String),
     #[error("tool execution failed: {0}")]
     Other(String),
 }
@@ -144,6 +150,7 @@ impl ToolError {
             ToolError::Serde(_) => "serde",
             ToolError::TimedOut { .. } => "timed_out",
             ToolError::Sandbox(_) => "sandbox",
+            ToolError::PluginUnavailable(_) => "plugin_unavailable",
             ToolError::Other(_) => "other",
         }
     }

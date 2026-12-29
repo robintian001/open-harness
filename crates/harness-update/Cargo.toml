@@ -1,0 +1,29 @@
+[package]
+name          = "harness-update"
+description   = "OTA / self-update: signed manifest model, ed25519 verify, apply state machine (§11, §25)"
+version       = { workspace = true }
+edition       = { workspace = true }
+rust-version  = { workspace = true }
+license       = { workspace = true }
+authors       = { workspace = true }
+repository    = { workspace = true }
+publish       = { workspace = true }
+
+[dependencies]
+harness-core   = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+thiserror      = { workspace = true }
+tracing        = { workspace = true }
+ed25519-dalek  = { workspace = true }
+sha2           = { workspace = true }
+hex            = { workspace = true }
+# §11 / M7 A3: the fetch channel is HTTP, reusing the reqwest/rustls stack already
+# in the tree (harness-llm, harness-telemetry). async-trait erases the fetcher seam so
+# a test can inject a stub instead of a live server.
+reqwest        = { workspace = true }
+async-trait    = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio    = { workspace = true }

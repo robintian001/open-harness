@@ -8,14 +8,17 @@
 pub mod admin;
 pub mod approval;
 pub mod attribution;
+pub mod audit;
 pub mod checkpoint;
 pub mod event;
 pub mod gate;
 pub mod intent;
 pub mod replay;
 pub mod session;
+pub mod skill;
 pub mod task;
 pub mod tool;
+pub mod update;
 
 use serde_json::{json, Value as Json};
 use tracing::Instrument as _;
@@ -165,6 +168,28 @@ async fn route(
         "task/list" => task::list(state, scope, params).await,
         "task/get" => task::get(state, scope, params).await,
         "task/state/set" => task::state_set(state, scope, params).await,
+        // §24.1 / §11 (M7 A5) update group: the self-update state machine (§11). `check`
+        // consults the caller's scope through the §27 rollout gate; `apply`/`rollback` are
+        // host-level and refuse while `[update].enabled` is off; `status` is a pure read.
+        "update/check" => update::check(state, scope, params).await,
+        "update/apply" => update::apply(state, params).await,
+        "update/rollback" => update::rollback(state, params).await,
+        "update/status" => update::status(state).await,
+        // §24.1 / §11 (M7 B4) skill group: the live `SkillRegistry` over the wire (§11).
+        // `list`/`get` are scope-filtered reads; `toggle` flips `enabled` (persisting a
+        // plugin-sourced skill); `install`/`uninstall` seed/withdraw a plugin's skills from
+        // the durable store. None append events (no session); 1014/1015 are this group's own.
+        "skill/list" => skill::list(state, scope).await,
+        "skill/get" => skill::get(state, scope, params).await,
+        "skill/toggle" => skill::toggle(state, scope, params).await,
+        "skill/install" => skill::install(state, scope, params).await,
+        "skill/uninstall" => skill::uninstall(state, scope, params).await,
+        // §24.1 / §18 (M7 C1) audit group: read the append-only operator chain back
+        // over the wire (§18). Both are reads of a caller-reachable scope (else 1003),
+        // so — like the attribution/gate reads — they are audit-silent unless refused;
+        // they append no events (the audit channel is kept apart from the event log).
+        "audit/list" => audit::list(state, scope, params).await,
+        "audit/verify" => audit::verify(state, scope, params).await,
         "health/ping" => admin::ping().await,
         "config/get" => admin::config(state).await,
         _ => Err(ErrorObject::new(

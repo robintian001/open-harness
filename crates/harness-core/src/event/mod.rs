@@ -15,12 +15,15 @@ pub use payload::{
     CheckpointHitPayload, CheckpointNext, CheckpointTransition, CompactionApplyPayload,
     CompactionStrategy, Content, EndSeedPayload, EndSeedReason, EventPayload, FileChangePayload,
     FinishReason, GateResultPayload, GateVerdict, GoalStatePayload, GoalStatus, IntentSource,
-    IntentVersionPayload, IntentVersionRef, PhaseStatus, RequestContextPayload,
-    RequestHeaderPayload, SeedRef, StepEndPayload, StepStartPayload, StepStatus, SubagentHost,
-    SubagentMode, SubagentResultPayload, SubagentSpawnPayload, SubagentStatus,
-    SystemMessagePayload, SystemMessageReason, TaskStatePayload, TaskStatus, TeamAssignPayload,
-    ToolCallPayload, ToolCallRef, ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload,
-    TurnStartPayload, TurnStatus, UserMessagePayload, WorkflowPhasePayload,
+    IntentVersionPayload, IntentVersionRef, PhaseStatus, PluginLoadedPayload,
+    PluginUnloadedPayload, RequestContextPayload, RequestHeaderPayload, SeedRef,
+    SkillInvokedPayload, SkillLoadedPayload, SkillTogglePayload, SkillUnloadedPayload,
+    StepEndPayload, StepStartPayload, StepStatus, SubagentHost, SubagentMode,
+    SubagentResultPayload, SubagentSpawnPayload, SubagentStatus, SystemMessagePayload,
+    SystemMessageReason, TaskStatePayload, TaskStatus, TeamAssignPayload, ToolCallPayload,
+    ToolCallRef, ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload,
+    TurnStatus, UpdateAbortPayload, UpdateApplyPayload, UpdateCheckPayload, UpdateRollbackPayload,
+    UserMessagePayload, WorkflowPhasePayload,
 };
 
 use crate::ids::{BranchId, EventId, IntentId, IntentVersion, ScopeId, SessionId, TaskId};

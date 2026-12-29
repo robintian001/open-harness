@@ -18,7 +18,7 @@ use harness_core::persist::SessionPersistence;
 use harness_core::session::{history_hash, split_end_seed, Session};
 use harness_llm::MockAdapter;
 use harness_persist::{import_jsonl_file, InMemoryPersistence, SqlitePersistence};
-use harness_tools::{default_registry, RegistryInvoker};
+use harness_tools::{default_registry, shared_registry, RegistryInvoker};
 
 /// Deterministic, in-process equivalent of `harness-cli chat --provider
 /// mock`: runs a scripted two-turn mock (fs.read → final text) against the
@@ -42,7 +42,7 @@ async fn golden_mock_chat_emits_expected_event_sequence() {
         .unwrap();
     let adapter = Arc::new(MockAdapter::fs_read_scenario("README.md", "hi"));
     let invoker = Arc::new(RegistryInvoker::new(
-        Arc::new(default_registry()),
+        shared_registry(default_registry()),
         workspace,
         None,
     ));
@@ -818,7 +818,7 @@ async fn cli_checkpoint_gate_parks_a_run_until_it_is_released() {
     let engine = AgentLoop::new(
         adapter,
         Arc::new(RegistryInvoker::new(
-            Arc::new(default_registry()),
+            shared_registry(default_registry()),
             workspace.clone(),
             None,
         )),

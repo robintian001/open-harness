@@ -38,6 +38,13 @@ pub const APPROVAL_DURATION_MS: &str = "harness.approval.duration_ms";
 pub const APPROVAL_VERDICT_TOTAL: &str = "harness.approval.verdict_total";
 pub const CHECKPOINT_WAITING: &str = "harness.checkpoint.waiting";
 pub const TOOL_CALL_TOTAL: &str = "harness.tool.call_total";
+// §18 / §11 (M7 A5): the self-update flow. `check`/`rollback` count occurrences,
+// `apply` is a duration because moving a binary aside is the slow, irreversible
+// step, and `manifest.invalid` is the reject counter the fetch/verify path feeds.
+pub const UPDATE_CHECK_TOTAL: &str = "harness.update.check.count";
+pub const UPDATE_APPLY_DURATION_MS: &str = "harness.update.apply.duration_ms";
+pub const UPDATE_ROLLBACK_TOTAL: &str = "harness.update.rollback.count";
+pub const UPDATE_MANIFEST_INVALID: &str = "harness.update.manifest.invalid";
 
 /// The instruments of §18, built from one [`Meter`].
 ///
@@ -57,6 +64,10 @@ pub struct Metrics {
     approval_duration: Histogram<u64>,
     approval_verdicts: Counter<u64>,
     checkpoint_waiters: UpDownCounter<i64>,
+    update_checks: Counter<u64>,
+    update_apply_duration: Histogram<u64>,
+    update_rollbacks: Counter<u64>,
+    update_manifest_invalid: Counter<u64>,
     /// Mirror of the last [`Self::set_sessions_active`] reading, so a host can log
     /// what it believes is live without an exporter attached.
     live_sessions: std::sync::Arc<AtomicU64>,
@@ -98,6 +109,16 @@ impl Metrics {
             approval_duration: meter.u64_histogram(APPROVAL_DURATION_MS).build(),
             approval_verdicts: meter.u64_counter(APPROVAL_VERDICT_TOTAL).build(),
             checkpoint_waiters: meter.i64_up_down_counter(CHECKPOINT_WAITING).build(),
+            update_checks: meter.u64_counter(UPDATE_CHECK_TOTAL).build(),
+            update_apply_duration: meter
+                .u64_histogram(UPDATE_APPLY_DURATION_MS)
+                .with_description("ms an apply spent swapping a binary aside")
+                .build(),
+            update_rollbacks: meter.u64_counter(UPDATE_ROLLBACK_TOTAL).build(),
+            update_manifest_invalid: meter
+                .u64_counter(UPDATE_MANIFEST_INVALID)
+                .with_description("manifests refused by signature / digest / expiry")
+                .build(),
             live_sessions: std::sync::Arc::new(AtomicU64::new(0)),
         }
     }
@@ -161,6 +182,24 @@ impl Metrics {
 
     pub fn checkpoint_released(&self) {
         self.checkpoint_waiters.add(-1, &[]);
+    }
+
+    /// §18 / §11 (M7 A5): the update-flow counters the `update/*` handlers feed. Kept as
+    /// four narrow methods so a call site cannot mislabel one instrument as another.
+    pub fn record_update_check(&self) {
+        self.update_checks.add(1, &[]);
+    }
+
+    pub fn record_update_apply(&self, duration_ms: u64) {
+        self.update_apply_duration.record(duration_ms, &[]);
+    }
+
+    pub fn record_update_rollback(&self) {
+        self.update_rollbacks.add(1, &[]);
+    }
+
+    pub fn record_update_manifest_invalid(&self) {
+        self.update_manifest_invalid.add(1, &[]);
     }
 
     /// Fold one appended event into the counters (§18 event throughput).

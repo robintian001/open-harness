@@ -259,9 +259,22 @@ describe("event kind surface (§17.2/§17.3, M6 PR-C + PR-D + PR-E)", () => {
     expect(EVENT_KINDS).toContain("gate/result@1");
     // §34 (M6 PR-F): the promotion is an event, so the log is the only place it is recorded.
     expect(EVENT_KINDS).toContain("session/branch_promoted@1");
+    // §17.2 (M7 A2): a plugin's tools entering/leaving the registry, incl. a hot-replace.
+    expect(EVENT_KINDS).toContain("plugin/loaded@1");
+    expect(EVENT_KINDS).toContain("plugin/unloaded@1");
+    // §11 / §17.2 (M7 B1): the skill lifecycle — loaded/unloaded/invoked/toggle.
+    expect(EVENT_KINDS).toContain("skill/loaded@1");
+    expect(EVENT_KINDS).toContain("skill/unloaded@1");
+    expect(EVENT_KINDS).toContain("skill/invoked@1");
+    expect(EVENT_KINDS).toContain("skill/toggle@1");
+    // §11 / §17.2 (M7 A3/A4): the core self-update flow — check/apply/abort/rollback.
+    expect(EVENT_KINDS).toContain("update/check@1");
+    expect(EVENT_KINDS).toContain("update/apply@1");
+    expect(EVENT_KINDS).toContain("update/abort@1");
+    expect(EVENT_KINDS).toContain("update/rollback@1");
     // The list mirrors `EventPayload::KINDS` in harness-core — §36.4 diffs the two
     // files, and the count is the early warning for a kind added on one side only.
-    expect(EVENT_KINDS).toHaveLength(27);
+    expect(EVENT_KINDS).toHaveLength(37);
     expect(new Set(EVENT_KINDS).size).toBe(EVENT_KINDS.length);
   });
 });
@@ -854,6 +867,219 @@ describe("intent/task surface (§14, M6 PR-G)", () => {
     const err2 = await ahead.then(() => null).catch((e) => e as { code: number });
     expect(err2?.code).toBe(-32602);
     expect(err2?.code).not.toBe(Codes.IntentVersionStale);
+  });
+});
+
+describe("update method surface (§11 / §24.1, M7 A5)", () => {
+  it("updateCheck omits current_version unless given", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const p = client.updateCheck();
+    expect(sock.lastRequest().method).toBe("update/check");
+    expect(sock.lastRequest().params).toEqual({});
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { enabled: true, channel: "stable", current_version: "0.6.0", available_version: "0.7.0", manifest_id: "m1" },
+    });
+    await expect(p).resolves.toMatchObject({ enabled: true, available_version: "0.7.0" });
+
+    const q = client.updateCheck("0.5.0");
+    expect(sock.lastRequest().params).toEqual({ current_version: "0.5.0" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { enabled: false, channel: "stable", current_version: "0.5.0" },
+    });
+    await expect(q).resolves.toMatchObject({ enabled: false });
+  });
+
+  it("updateApply / updateRollback forward target only when set", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const a = client.updateApply();
+    expect(sock.lastRequest().method).toBe("update/apply");
+    expect(sock.lastRequest().params).toEqual({});
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { target: "/usr/bin/harness", duration_ms: 3, applied: [] },
+    });
+    await expect(a).resolves.toMatchObject({ duration_ms: 3 });
+
+    const r = client.updateRollback("/usr/bin/harness");
+    expect(sock.lastRequest().method).toBe("update/rollback");
+    expect(sock.lastRequest().params).toEqual({ target: "/usr/bin/harness" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { target: "/usr/bin/harness", rollback: { target: "core", manifest_id: "m1", backup_path: "/x.old" } },
+    });
+    await expect(r).resolves.toMatchObject({ rollback: { manifest_id: "m1" } });
+  });
+
+  it("updateStatus reads the queue and 1013 surfaces as UpdateUnavailable", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    expect(Codes.UpdateUnavailable).toBe(1013);
+
+    const s = client.updateStatus();
+    expect(sock.lastRequest().method).toBe("update/status");
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { manifests: [{ manifest_id: "m1", target: "core", version: "0.7.0", channel: "stable", status: "pending", created_at: 1 }] },
+    });
+    await expect(s).resolves.toMatchObject({ manifests: [{ manifest_id: "m1", status: "pending" }] });
+
+    const off = client.updateApply();
+    const req = sock.lastRequest();
+    sock.receive({
+      jsonrpc: "2.0",
+      id: req.id,
+      error: { code: Codes.UpdateUnavailable, message: "self-update is off" },
+    });
+    const err = await off.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.UpdateUnavailable);
+  });
+});
+
+describe("skill method surface (§11 / §24.1, M7 B4)", () => {
+  it("skillList / skillGet carry the right params and codes", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    expect(Codes.SkillNotFound).toBe(1014);
+    expect(Codes.SkillDenied).toBe(1015);
+
+    const l = client.skillList();
+    expect(sock.lastRequest().method).toBe("skill/list");
+    expect(sock.lastRequest().params).toEqual({});
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { skills: [{ id: "s1", name: "writer", enabled: true, scope: "local/default", source: { kind: "plugin", plugin_id: "p1" } }] },
+    });
+    await expect(l).resolves.toMatchObject({ skills: [{ id: "s1", name: "writer" }] });
+
+    const g = client.skillGet("s1");
+    expect(sock.lastRequest().method).toBe("skill/get");
+    expect(sock.lastRequest().params).toEqual({ skill_id: "s1" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      error: { code: Codes.SkillNotFound, message: "no skill s1" },
+    });
+    const err = await g.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.SkillNotFound);
+  });
+
+  it("skillToggle sends enabled only when given", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const flip = client.skillToggle("s1");
+    expect(sock.lastRequest().method).toBe("skill/toggle");
+    expect(sock.lastRequest().params).toEqual({ skill_id: "s1" });
+    sock.receive({ jsonrpc: "2.0", id: sock.lastRequest().id, result: { skill_id: "s1", enabled: false } });
+    await expect(flip).resolves.toMatchObject({ enabled: false });
+
+    const off = client.skillToggle("s1", false);
+    expect(sock.lastRequest().params).toEqual({ skill_id: "s1", enabled: false });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      error: { code: Codes.SkillDenied, message: "skill denied" },
+    });
+    const err = await off.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.SkillDenied);
+  });
+
+  it("skillInstall / skillUninstall address a plugin by id", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const inst = client.skillInstall("p1");
+    expect(sock.lastRequest().method).toBe("skill/install");
+    expect(sock.lastRequest().params).toEqual({ plugin_id: "p1" });
+    sock.receive({ jsonrpc: "2.0", id: sock.lastRequest().id, result: { plugin_id: "p1", installed: 2 } });
+    await expect(inst).resolves.toMatchObject({ installed: 2 });
+
+    const un = client.skillUninstall("p1");
+    expect(sock.lastRequest().method).toBe("skill/uninstall");
+    expect(sock.lastRequest().params).toEqual({ plugin_id: "p1" });
+    sock.receive({ jsonrpc: "2.0", id: sock.lastRequest().id, result: { plugin_id: "p1", removed: 2 } });
+    await expect(un).resolves.toMatchObject({ removed: 2 });
+  });
+});
+
+describe("audit method surface (§18 / §24.1, M7 C1)", () => {
+  it("auditList omits absent filters and echoes the durable chain", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const all = client.auditList();
+    expect(sock.lastRequest().method).toBe("audit/list");
+    expect(sock.lastRequest().params).toEqual({});
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: {
+        available: true,
+        scope: "local/default",
+        count: 1,
+        entries: [
+          { audit_id: "a1", ts: 1, scope: "local/default", actor: "u", kind: "session/start", target: "s1", payload: {}, prev_hash: "0", hash: "h1" },
+        ],
+      },
+    });
+    await expect(all).resolves.toMatchObject({ available: true, count: 1, entries: [{ kind: "session/start" }] });
+
+    const filtered = client.auditList({ scope: "org/x", kind: "tools/call", limit: 10 });
+    expect(sock.lastRequest().params).toEqual({ scope: "org/x", kind: "tools/call", limit: 10 });
+    // A cross-tenant read is refused 1003 (the shared code, no new kind needed).
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      error: { code: Codes.ScopeDenied, message: "scope not reachable (§27)" },
+    });
+    const err = await filtered.then(() => null).catch((e) => e as { code: number });
+    expect(err?.code).toBe(Codes.ScopeDenied);
+  });
+
+  it("auditVerify sends scope only when given and reports the chain status", async () => {
+    const client = makeClient();
+    await client.connect();
+    const sock = socketOf(client);
+
+    const own = client.auditVerify();
+    expect(sock.lastRequest().method).toBe("audit/verify");
+    expect(sock.lastRequest().params).toEqual({});
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { available: true, scope: "local/default", ok: true, rows: 3, broken_at: null, reason: null },
+    });
+    await expect(own).resolves.toMatchObject({ available: true, ok: true, rows: 3 });
+
+    const named = client.auditVerify("org/x");
+    expect(sock.lastRequest().params).toEqual({ scope: "org/x" });
+    sock.receive({
+      jsonrpc: "2.0",
+      id: sock.lastRequest().id,
+      result: { available: false, ok: true, rows: 0, reason: "this backend keeps no audit table (§18)" },
+    });
+    await expect(named).resolves.toMatchObject({ available: false, ok: true });
   });
 });
 

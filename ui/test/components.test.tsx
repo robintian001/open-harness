@@ -13,11 +13,12 @@ import {
   OnboardingStrip,
   ReplayPanel,
   SessionListPanel,
+  SkillsPanel,
   Tabs,
   ToolsPanel,
   renderMarkdown,
 } from "../src/components";
-import type { BranchDiff, IntentView, ReplayRecord, SessionEvent, SessionMeta, TaskView } from "@open-harness/sdk";
+import type { BranchDiff, IntentView, ReplayRecord, SessionEvent, SessionMeta, SkillSummary, SkillView, TaskView } from "@open-harness/sdk";
 
 describe("LoginPanel", () => {
   it("sends the typed subject and url when fetching a token", () => {
@@ -1054,3 +1055,141 @@ describe("ApprovalPanel (rich card)", () => {
     expect(screen.getByTestId("approval-empty")).toHaveTextContent("auto_allow");
   });
 });
+
+describe("SkillsPanel (§11, M7 C2)", () => {
+  const writer: SkillSummary = {
+    id: "skill_11111111-1111-4111-8111-111111111111",
+    name: "writer",
+    description: "writes prose",
+    enabled: true,
+    scope: "local/default",
+    source: { kind: "filesystem" },
+  };
+  const ghost: SkillSummary = {
+    ...writer,
+    id: "skill_22222222-2222-4222-8222-222222222222",
+    name: "ghost",
+    enabled: false,
+    source: { kind: "plugin", plugin_id: "plug_aaaa" },
+  };
+  const view: SkillView = {
+    ...writer,
+    body: "# writer body",
+    frontmatter: { name: "writer", allowed_tools: ["fs.read"] },
+  };
+
+  it("explains the empty registry and offers a refresh", () => {
+    render(
+      <SkillsPanel
+        list={[]}
+        active={null}
+        invoked={[]}
+        onList={vi.fn()}
+        onSelect={vi.fn()}
+        onToggle={vi.fn()}
+        onInstall={vi.fn()}
+        onUninstall={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("skills-empty")).toHaveTextContent("skill/install");
+    fireEvent.click(screen.getByTestId("skills-refresh"));
+  });
+
+  it("lists each skill with its source badge and enabled switch", () => {
+    render(
+      <SkillsPanel
+        list={[writer, ghost]}
+        active={null}
+        invoked={[]}
+        onList={vi.fn()}
+        onSelect={vi.fn()}
+        onToggle={vi.fn()}
+        onInstall={vi.fn()}
+        onUninstall={vi.fn()}
+      />,
+    );
+    const rows = screen.getAllByTestId("skill-row");
+    expect(rows).toHaveLength(2);
+    expect(screen.getByText("writer")).toBeInTheDocument();
+    expect(screen.getByText("filesystem")).toBeInTheDocument();
+    expect(screen.getByText("plugin")).toBeInTheDocument();
+  });
+
+  it("routes toggle, select and install/uninstall to their handlers", () => {
+    const onToggle = vi.fn();
+    const onSelect = vi.fn();
+    const onInstall = vi.fn();
+    const onUninstall = vi.fn();
+    render(
+      <SkillsPanel
+        list={[writer]}
+        active={null}
+        invoked={[]}
+        onList={vi.fn()}
+        onSelect={onSelect}
+        onToggle={onToggle}
+        onInstall={onInstall}
+        onUninstall={onUninstall}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("skill-toggle"));
+    expect(onToggle).toHaveBeenCalledWith(writer.id, false);
+    fireEvent.click(screen.getByTestId("skill-select"));
+    expect(onSelect).toHaveBeenCalledWith(writer.id);
+    // Install/uninstall are gated on a typed plugin ref; empty must not fire.
+    fireEvent.click(screen.getByTestId("skill-install"));
+    expect(onInstall).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText(/skill-plugin-ref/i), {
+      target: { value: "plug_aaaa" },
+    });
+    fireEvent.click(screen.getByTestId("skill-install"));
+    expect(onInstall).toHaveBeenCalledWith("plug_aaaa");
+    fireEvent.click(screen.getByTestId("skill-uninstall"));
+    expect(onUninstall).toHaveBeenCalledWith("plug_aaaa");
+  });
+
+  it("previews the active body and its allowed tools", () => {
+    render(
+      <SkillsPanel
+        list={[writer]}
+        active={view}
+        invoked={[]}
+        onList={vi.fn()}
+        onSelect={vi.fn()}
+        onToggle={vi.fn()}
+        onInstall={vi.fn()}
+        onUninstall={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("skill-detail")).toBeInTheDocument();
+    expect(screen.getByText("# writer body")).toBeInTheDocument();
+    expect(screen.getByText(/tools: fs.read/)).toBeInTheDocument();
+  });
+
+  it("renders the stream-derived invoked strip newest first", () => {
+    render(
+      <SkillsPanel
+        list={[writer]}
+        active={null}
+        invoked={[
+          { skillId: writer.id, argsHash: "a".repeat(64), turnId: "turn_1", toolCallIds: [], seq: 1 },
+          { skillId: ghost.id, argsHash: "b".repeat(64), turnId: "turn_2", toolCallIds: [], seq: 2 },
+        ]}
+        onList={vi.fn()}
+        onSelect={vi.fn()}
+        onToggle={vi.fn()}
+        onInstall={vi.fn()}
+        onUninstall={vi.fn()}
+      />,
+    );
+    const strip = screen.getByTestId("skill-invoked");
+    const items = strip.querySelectorAll("li");
+    expect(items).toHaveLength(2);
+    // reverse() puts the higher seq (ghost) first.
+    expect(items[0]).toHaveTextContent(shortOf(ghost.id));
+  });
+});
+
+function shortOf(id: string): string {
+  return id.replace(/^skill_/, "").slice(0, 8);
+}

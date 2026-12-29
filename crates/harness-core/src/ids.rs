@@ -133,6 +133,10 @@ newtype_uuid_id!(VerificationId, "ver");
 // `session/branch_promoted@1` plus the `replays` row, so `replay/status` and `replay/promote`
 // can name a branch that was created by an earlier request (or an earlier process).
 newtype_uuid_id!(ReplayId, "rpl");
+// §11 / M7 Skills: one skill's identity. Minted when a skill is discovered or installed
+// and carried by `skill/*` events plus the `skills` row, so an update manifest can name the
+// skill it targets (`Target::Skill`) before the skill subsystem is fully wired.
+newtype_uuid_id!(SkillId, "skill");
 
 newtype_str_id!(ModelId);
 newtype_str_id!(BranchId);

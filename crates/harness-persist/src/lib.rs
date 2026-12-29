@@ -14,6 +14,7 @@
 //!   * `audit` — §18 append-only, hash-chained audit channel
 //!   * `gate` — §33 `verification_runs`, the durable projection of `gate/result@1`
 //!   * `replay` — §15.3 `replay_snapshots` and §34 `replays`
+//!   * `update` — §11 `update_manifests`, the durable pending/applied OTA queue
 
 /// §32 change-block table: the durable projection of `file/change@1`.
 pub mod attribution;
@@ -25,7 +26,11 @@ pub mod memory;
 /// §15.3 / §34: the snapshot cache and the replay registry, both over the log's database.
 pub mod replay;
 pub mod schema;
+/// §11 / M7 B4: the durable plugin-shipped skill table.
+pub mod skill;
 pub mod sqlite;
+/// §11 / M7 A3: the durable pending/applied manifest queue.
+pub mod update;
 
 pub use attribution::SqliteAttributionStore;
 pub use audit::{AuditChainStatus, AuditLog, AuditRecord, GENESIS_HASH};
@@ -39,7 +44,9 @@ pub use jsonl::{
 pub use memory::InMemoryPersistence;
 pub use replay::{SqliteReplayStore, SqliteSnapshotStore};
 pub use schema::{migrate, MIGRATIONS, SCHEMA_VERSION};
+pub use skill::SqliteSkillStore;
 pub use sqlite::{SqliteCheckpointStore, SqliteOptions, SqlitePersistence};
+pub use update::SqliteUpdateStore;
 
 /// Open the default store for a session directory: SQLite at
 /// `<dir>/sessions.db` (§5.4).

@@ -856,3 +856,92 @@ button.link {
   color: #ff9aa2;
 }
 
+/* §11 (M7 C2): the skills panel. A skill is first-class, so it reads like the tools list but
+   carries its own authority switch (enabled) and a body preview, plus a stream-fed invoked strip. */
+.panel.skills {
+  border-color: #2f7d6a;
+}
+.skills-head {
+  align-items: center;
+  justify-content: space-between;
+}
+.skills-install {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.skills-install input {
+  flex: 1 1 160px;
+  min-width: 120px;
+}
+.skill-list {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+.skill-row {
+  border-top: 1px solid #22303c;
+  padding: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.skill-name {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+}
+.skill-source {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: #17202a;
+  color: #9db2ff;
+}
+.skill-source-plugin {
+  color: #f0c674;
+}
+.skill-desc {
+  margin: 0;
+  font-size: 12px;
+}
+.skill-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #b9c7d6;
+}
+.skill-detail {
+  margin-top: 12px;
+  border-top: 1px solid #22303c;
+  padding-top: 8px;
+}
+.skill-body {
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #0f1720;
+  padding: 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.skill-invoked {
+  margin-top: 12px;
+  border-top: 1px solid #22303c;
+  padding-top: 8px;
+  font-size: 12px;
+}
+.skill-invoked ul {
+  margin: 4px 0 0;
+  padding-left: 4px;
+  list-style: none;
+}
+

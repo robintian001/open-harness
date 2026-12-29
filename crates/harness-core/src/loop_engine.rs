@@ -60,9 +60,10 @@ use crate::error::ErrorInfo;
 use crate::event::payload::{
     AssistantAttemptPayload, AssistantMessagePayload, AttemptStatus, CheckpointHitPayload,
     CheckpointNext, CheckpointTransition, CompactionApplyPayload, Content, EventPayload,
-    FinishReason, RequestContextPayload, RequestHeaderPayload, StepStartPayload, StepStatus,
-    SystemMessagePayload, SystemMessageReason, ToolCallPayload, ToolCallRef, ToolResultPayload,
-    ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload, TurnStatus, UserMessagePayload,
+    FinishReason, RequestContextPayload, RequestHeaderPayload, SkillInvokedPayload,
+    StepStartPayload, StepStatus, SystemMessagePayload, SystemMessageReason, ToolCallPayload,
+    ToolCallRef, ToolResultPayload, ToolResultStatus, TurnCause, TurnEndPayload, TurnStartPayload,
+    TurnStatus, UserMessagePayload,
 };
 use crate::event::SessionEvent;
 use crate::hooks::{HookOutcome, HookPoint, HookRegistry};
@@ -72,6 +73,7 @@ use crate::ids::{
 use crate::llm::{ChatChunk, ChatRequest, LlmAdapter, LlmError, ToolSpec};
 use crate::persist::EventDraft;
 use crate::session::Session;
+use sha2::{Digest as _, Sha256};
 
 /// Loop-facing abstraction over the tool registry so `harness-core` does not
 /// have to depend on `harness-tools`. Implemented by the CLI bridge.
@@ -284,6 +286,12 @@ pub struct AgentLoop {
     /// Hands the turn's token accounting to the host's metrics (§18). `None` is a
     /// loop that measures nothing, which is what a bare `AgentLoop` is.
     pub usage_sink: Option<Arc<dyn crate::observability::UsageSink>>,
+    /// §11 / M7 B3: the skills this session may invoke. `None` runs the loop with
+    /// no skill context at all (unchanged behaviour). When set, the enabled set is
+    /// summarised into the system prompt and a completed `SkillTool` call appends
+    /// `skill/invoked@1`. The registry is `Sync` (a `std::sync::RwLock`), read only
+    /// under a short lock with the guard dropped before any `await`.
+    pub skills: Option<crate::skill::SharedSkillRegistry>,
 }
 
 /// The event identities of the current turn that §17.1 parents are chosen from.
@@ -803,6 +811,7 @@ impl AgentLoop {
             compaction: None,
             hooks: None,
             usage_sink: None,
+            skills: None,
         }
     }
 
@@ -851,6 +860,14 @@ impl AgentLoop {
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// §11 / M7 B3: attach the skill registry so the loop summarises enabled skills
+    /// into the prompt and tags their invocations. The host hands a registry that
+    /// is already scope-filtered (§27); the loop only reads the `enabled` flag.
+    pub fn with_skills(mut self, skills: crate::skill::SharedSkillRegistry) -> Self {
+        self.skills = Some(skills);
         self
     }
 
@@ -1227,6 +1244,9 @@ impl AgentLoop {
             let mut pre_reject: HashMap<ToolCallId, String> = HashMap::new();
             let mut pre_args: HashMap<ToolCallId, JsonValue> = HashMap::new();
             let mut names: HashMap<ToolCallId, String> = HashMap::new();
+            // §11 / M7 B3: the arguments actually handed to each call, so a
+            // `skill/invoked@1` can carry their hash without re-deriving them.
+            let mut sent_args: HashMap<ToolCallId, JsonValue> = HashMap::new();
             for tr in &tool_refs {
                 names.insert(tr.tool_call_id, tr.name.clone());
                 if let Some(reg) = &self.hooks {
@@ -1265,6 +1285,7 @@ impl AgentLoop {
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| tr.arguments.clone());
+                sent_args.insert(id, arguments.clone());
                 let tools = self.tools.clone();
                 let permits = permits.clone();
                 let session_id = session.id();
@@ -1380,6 +1401,33 @@ impl AgentLoop {
                         // so "who changed this line" resolves through the same event
                         // chain the tool call is already part of.
                         rec.record_changes(&outcome).await?;
+                        // §11 / M7 B3: a completed call whose name is an enabled skill's
+                        // `SkillTool` is a skill invocation. Tag it so a reader attributes
+                        // the turn's later `fs.write` changes back to the skill through
+                        // the shared `turn_id`, without a `change_blocks` column (§32).
+                        if outcome.status == InvokeStatus::Ok {
+                            let skill_id = self.skills.as_ref().and_then(|reg| {
+                                let name = names.get(&tool_call_id).map(|n| n.as_str())?;
+                                let g = reg.read().ok()?;
+                                g.enabled_by_name(name).map(|s| s.id)
+                            });
+                            if let Some(skill_id) = skill_id {
+                                let args = sent_args
+                                    .get(&tool_call_id)
+                                    .cloned()
+                                    .unwrap_or(JsonValue::Null);
+                                let mut hasher = Sha256::new();
+                                hasher.update(args.to_string().as_bytes());
+                                let args_hash = hex::encode(hasher.finalize());
+                                rec.emit(EventPayload::SkillInvoked(SkillInvokedPayload {
+                                    skill_id,
+                                    args_hash,
+                                    turn_id,
+                                    tool_call_ids: vec![tool_call_id],
+                                }))
+                                .await?;
+                            }
+                        }
                     }
                 }
             }
@@ -1576,9 +1624,20 @@ impl AgentLoop {
     }
 
     fn build_messages(&self, history: &[ChatMessage]) -> Vec<ChatMessage> {
-        let mut out = Vec::with_capacity(history.len() + 1);
+        let mut out = Vec::with_capacity(history.len() + 2);
         if let Some(sp) = &self.system_prompt {
             out.push(ChatMessage::system(sp.clone()));
+        }
+        // §11 / M7 B3: append the enabled-skill summaries as their own system turn,
+        // after the host's prompt so they read as standing context. The short read
+        // lock is dropped at the end of the statement, before any `await` (there are
+        // none here) and before `history` is cloned.
+        if let Some(section) = self
+            .skills
+            .as_ref()
+            .and_then(|reg| reg.read().ok().and_then(|g| g.prompt_section()))
+        {
+            out.push(ChatMessage::system(section));
         }
         out.extend(history.iter().cloned());
         out
@@ -1885,6 +1944,7 @@ mod tests {
     use crate::checkpoint::Checkpoint;
     use crate::config::RetryConfig;
     use crate::ids::{ContentRef, SessionId};
+    use crate::skill::SkillRegistry;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -2054,6 +2114,182 @@ mod tests {
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_results.len(), 1);
         assert_eq!(out.steps, 2);
+    }
+
+    /// §11 / M7 B3: an invoker that serves a tool named after a skill, standing in
+    /// for the `harness-tools` `SkillTool` (which core cannot depend on).
+    struct SkillNamedTools;
+    #[async_trait]
+    impl ToolInvoker for SkillNamedTools {
+        fn tool_specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "polish".into(),
+                description: "polish skill".into(),
+                parameters: JsonValue::Object(JsonMap::new()),
+            }]
+        }
+        fn has_tool(&self, name: &str) -> bool {
+            name == "polish"
+        }
+        async fn invoke(&self, _name: &str, _args: JsonValue) -> InvokeOutcome {
+            InvokeOutcome {
+                status: InvokeStatus::Ok,
+                content: "POLISH BODY".into(),
+                truncated: false,
+                duration_ms: 1,
+                error: None,
+                changes: Vec::new(),
+            }
+        }
+    }
+
+    fn skill_named(name: &str, desc: &str, enabled: bool) -> crate::skill::Skill {
+        let mut s = crate::skill::Skill::from_filesystem(
+            crate::skill::SkillMeta {
+                name: name.into(),
+                description: desc.into(),
+                ..Default::default()
+            },
+            "SECRET BODY",
+            std::path::PathBuf::from("/p"),
+            crate::ids::ScopeId::default_local(),
+        );
+        s.enabled = enabled;
+        s
+    }
+
+    /// §11 / M7 B3: the enabled-skill summaries ride a dedicated system turn; a
+    /// disabled skill and the skill body stay out, and a loop with no skills is
+    /// byte-for-byte the pre-B3 prompt.
+    #[test]
+    fn build_messages_injects_enabled_skill_summaries_as_a_system_turn() {
+        let mut reg = SkillRegistry::new();
+        reg.insert(skill_named("polish", "refine prose", true));
+        reg.insert(skill_named("hidden", "d", false));
+        let engine = AgentLoop::new(
+            Arc::new(ScriptedLlm {
+                turns: Mutex::new(vec![]),
+            }),
+            Arc::new(FixedTools),
+            &LlmConfig::default(),
+        )
+        .with_system_prompt("BASE")
+        .with_skills(crate::skill::shared_skill_registry(reg));
+        let msgs = engine.build_messages(&[ChatMessage::user("hi")]);
+        // base system + skills system + user
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(msgs[0].role, crate::chat::Role::System));
+        assert_eq!(msgs[0].content.as_text(), Some("BASE"));
+        assert!(matches!(msgs[1].role, crate::chat::Role::System));
+        let injected = msgs[1].content.as_text().unwrap();
+        assert!(injected.contains("polish: refine prose"));
+        assert!(
+            !injected.contains("SECRET BODY"),
+            "only the summary is always-present"
+        );
+        assert!(
+            !injected.contains("hidden"),
+            "a disabled skill is not advertised"
+        );
+        assert!(matches!(msgs[2].role, crate::chat::Role::User));
+
+        // No skills wired: the pre-B3 shape is untouched (system + user only).
+        let bare = AgentLoop::new(
+            Arc::new(ScriptedLlm {
+                turns: Mutex::new(vec![]),
+            }),
+            Arc::new(FixedTools),
+            &LlmConfig::default(),
+        )
+        .with_system_prompt("BASE");
+        assert_eq!(bare.build_messages(&[ChatMessage::user("hi")]).len(), 2);
+    }
+
+    /// §11 / M7 B3: a completed `SkillTool` call appends `skill/invoked@1` under the
+    /// turn, carrying the skill id, the hashing of the arguments and the call id, so a
+    /// reader attributes the turn's later changes back to the skill (§32).
+    #[tokio::test]
+    async fn a_skill_tool_call_appends_skill_invoked_under_the_turn() {
+        let session = session().await;
+        let tcid = ToolCallId::new();
+        let mut reg = SkillRegistry::new();
+        let skill = skill_named("polish", "refine", true);
+        let sid = skill.id;
+        reg.insert(skill);
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![
+                vec![
+                    ChatChunk::ToolCallStart {
+                        tool_call_id: tcid,
+                        name: "polish".into(),
+                    },
+                    ChatChunk::ToolCallArgsDelta {
+                        tool_call_id: tcid,
+                        delta: "{}".into(),
+                    },
+                    ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                    ChatChunk::Done,
+                ],
+                vec![ChatChunk::TextDelta("done".into()), ChatChunk::Done],
+            ]),
+        });
+        let engine = AgentLoop::new(llm, Arc::new(SkillNamedTools), &LlmConfig::default())
+            .with_skills(crate::skill::shared_skill_registry(reg));
+        let out = engine.run_turn(&session, "polish this").await.unwrap();
+        assert_eq!(out.status, TurnStatus::Completed);
+
+        let invoked: Vec<_> = out
+            .events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EventPayload::SkillInvoked(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invoked.len(), 1, "one skill/invoked per skill tool call");
+        assert_eq!(invoked[0].skill_id, sid);
+        assert_eq!(invoked[0].tool_call_ids, vec![tcid]);
+        assert_eq!(invoked[0].turn_id, out.turn_id, "tagged to this turn");
+        assert_eq!(invoked[0].args_hash.len(), 64, "hex sha-256");
+        // It lands after the tool/result it annotates, not before the call.
+        let kinds = kinds(&out.events);
+        let ri = kinds.iter().position(|k| *k == "tool/result@1").unwrap();
+        let si = kinds.iter().position(|k| *k == "skill/invoked@1").unwrap();
+        assert!(si > ri, "skill/invoked follows the tool/result");
+    }
+
+    /// §11 / M7 B3: a disabled skill is never recognised as an invocation target, so a
+    /// call to it yields no `skill/invoked@1` even if the model somehow asks.
+    #[tokio::test]
+    async fn a_disabled_skill_call_emits_no_invoked_event() {
+        let session = session().await;
+        let tcid = ToolCallId::new();
+        let mut reg = SkillRegistry::new();
+        reg.insert(skill_named("polish", "refine", false));
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![
+                vec![
+                    ChatChunk::ToolCallStart {
+                        tool_call_id: tcid,
+                        name: "polish".into(),
+                    },
+                    ChatChunk::ToolCallArgsDelta {
+                        tool_call_id: tcid,
+                        delta: "{}".into(),
+                    },
+                    ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                    ChatChunk::Done,
+                ],
+                vec![ChatChunk::TextDelta("done".into()), ChatChunk::Done],
+            ]),
+        });
+        let engine = AgentLoop::new(llm, Arc::new(SkillNamedTools), &LlmConfig::default())
+            .with_skills(crate::skill::shared_skill_registry(reg));
+        let out = engine.run_turn(&session, "polish this").await.unwrap();
+        assert!(
+            !kinds(&out.events).contains(&"skill/invoked@1"),
+            "a disabled skill must not be tagged as invoked"
+        );
     }
 
     fn kinds(ev: &[SessionEvent]) -> Vec<&'static str> {
