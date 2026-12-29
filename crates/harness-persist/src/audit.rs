@@ -119,7 +119,18 @@ impl AuditLog {
     /// `prev_hash`, which would silently fork the chain.
     pub async fn append(&self, entry: &AuditEntry) -> Result<AuditRecord> {
         let scope = entry.scope.as_str().to_string();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // `BEGIN IMMEDIATE` (not a deferred `BEGIN`) reserves the write lock up
+        // front. A deferred transaction reads `head_hash` under a shared lock and
+        // only promotes to a write on the INSERT; SQLite returns SQLITE_BUSY
+        // *immediately* on that promotion conflict and skips the busy handler, so
+        // the pool's `busy_timeout` never applies and concurrent writers racing a
+        // live turn would drop audit rows. Taking the lock here makes them wait
+        // (and, per the note above, serializes the head read against a fork).
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
         let prev_hash = head_hash(&mut *tx, &scope).await?;
         let audit_id = AuditId::new();
         let ts = now_ms();
