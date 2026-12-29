@@ -61,10 +61,19 @@ async fn connection(socket: WebSocket, state: Arc<ServerState>, header_token: Op
         }
     };
 
-    // Normal request loop.
-    while let Some(msg) = stream.next().await {
+    // Normal request loop. It also exits when the server begins closing connections
+    // (§P0-2): the in-flight turn was spawned off this path, so breaking here does
+    // not abort it — the writer below keeps the socket open until that turn stops
+    // pushing deltas, which is the per-connection half of the graceful drain.
+    let mut shutdown_rx = state.shutdown.subscribe();
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            next = stream.next() => next,
+        };
         match msg {
-            Ok(Message::Text(text)) => {
+            Some(Ok(Message::Text(text))) => {
                 let req = match rpc::parse(&text) {
                     Ok(r) => r,
                     Err((rid, err)) => {
@@ -81,8 +90,8 @@ async fn connection(socket: WebSocket, state: Arc<ServerState>, header_token: Op
                     dispatch(&state, &notifier, &principal, &req.method, req.params).await;
                 push(&tx, rpc::reply(req.id, outcome)).await;
             }
-            Ok(Message::Close(_)) | Err(_) => break,
-            Ok(_) => {} // Ping/Pong/Binary handled by axum or ignored for M3.
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+            Some(Ok(_)) => {} // Ping/Pong/Binary handled by axum or ignored for M3.
         }
     }
 

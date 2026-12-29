@@ -6,11 +6,12 @@
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 
 use harness_core::config::HarnessConfig;
-use harness_server::{bind, ServerBuilder};
+use harness_server::{bind, ServerBuilder, ServerState};
 
 #[derive(Parser)]
 #[command(
@@ -84,11 +85,23 @@ async fn main() -> ExitCode {
         }
     };
 
-    match bind(state, addr).await {
-        Ok((local, _handle)) => {
+    match bind(state.clone(), addr).await {
+        Ok((local, serve_handle)) => {
             println!("harness-server listening on ws://{local}/ws");
-            // Park until Ctrl-C; the accept loop runs on the spawned task.
-            let _ = tokio::signal::ctrl_c().await;
+            // §P0-2: park until Ctrl-C or SIGTERM, then drain gracefully rather than
+            // cutting off in-flight turns, un-flushed audit and open tools.
+            wait_for_shutdown().await;
+            tracing::info!("shutdown signal received; draining gracefully");
+            // Soft drain first: /readyz drops to 503 and session/send refuses, so an
+            // orchestrator routes new work away while turns already running continue.
+            state.start_draining();
+            drain_inflight(&state).await;
+            // Then close: the watch flips, so the accept loop stops taking
+            // connections and every WS loop breaks after its turn finishes streaming.
+            state.close_connections();
+            // Give the accept-loop task a bounded moment to return; a turn that
+            // outlived the grace window must not hang the process forever.
+            let _ = tokio::time::timeout(Duration::from_secs(5), serve_handle).await;
             // Push whatever the last turns buffered before exiting (§18).
             if let Some(t) = telemetry {
                 if let Err(e) = t.shutdown() {
@@ -101,5 +114,55 @@ async fn main() -> ExitCode {
             eprintln!("error: failed to bind {addr}: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// §P0-2: resolve on Ctrl-C or (unix) SIGTERM, whichever arrives first. systemd and
+/// container runtimes stop with SIGTERM, so honouring it is what makes a rolling
+/// restart drain instead of hard-kill.
+async fn wait_for_shutdown() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            // No SIGTERM handler (not under a unix signal-capable runtime): still
+            // respond to Ctrl-C rather than never shutting down cleanly.
+            Err(_) => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
+}
+
+/// §P0-2: wait for in-flight turns to reach zero, bounded by
+/// `[server].shutdown_grace_secs`. A grace of 0 (or one already elapsed) stops the
+/// wait immediately so an operator can trade drain completeness for shutdown speed.
+async fn drain_inflight(state: &ServerState) {
+    let grace = Duration::from_secs(state.config.server.shutdown_grace_secs);
+    if grace.is_zero() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    while state.active_turn_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let remaining = state.active_turn_count();
+    if remaining > 0 {
+        tracing::warn!(
+            remaining,
+            grace_secs = grace.as_secs(),
+            "grace window elapsed with turns still running; closing anyway"
+        );
     }
 }

@@ -77,6 +77,13 @@ pub async fn send(
     notifier: &Notifier,
     params: Json,
 ) -> Result<Json, ErrorObject> {
+    // §P0-2: during a graceful drain this instance stops accepting new turns. Its
+    // `/readyz` already answers 503 so a load balancer routes away, but a direct
+    // send is refused with BUSY (1007) rather than starting a turn that could be cut
+    // off mid-flight before it finishes persisting.
+    if state.is_draining() {
+        return Err(ErrorObject::new(codes::BUSY, "server is shutting down"));
+    }
     let id = required_session_id(&params)?;
     let text = params
         .get("text")
@@ -131,9 +138,14 @@ pub async fn send(
     let note = notifier.clone();
     let registry = state.checkpoints.clone();
     let session_id = id.to_string();
+    // §P0-2: count this turn as in-flight for the duration of the spawned task. The
+    // guard is moved in and released when the task ends (delta stream closed and the
+    // turn joined), which is the signal the drain waits on before closing sockets.
+    let turn_guard = state.turn_guard();
     // Run the turn off the request path; deltas stream until the channel closes,
     // then the turn is joined so its outcome (and cancellation) is reaped.
     tokio::spawn(async move {
+        let _turn = turn_guard;
         while let Some(update) = handle.updates.recv().await {
             match update {
                 TurnUpdate::TextDelta { delta, .. } => {

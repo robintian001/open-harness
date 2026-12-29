@@ -229,6 +229,14 @@ pub trait SessionPersistence: Send + Sync {
             .map(|ev| ev.seq))
     }
 
+    /// §P0-2: a cheap liveness probe backing `/readyz`. The default answers `Ok` for
+    /// backends with no external dependency (the in-memory store); a durable store
+    /// overrides it to prove its connection pool is reachable, so a wedged database
+    /// surfaces as *not ready* rather than silently accepting turns it cannot persist.
+    async fn ping(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// The §14.3 checkpoint registry sharing this backend, so a server needs one
     /// store rather than two databases. `None` = this backend keeps no checkpoint
     /// table, and the caller falls back to a process-local registry (§22.1).

@@ -711,6 +711,26 @@ impl Default for SkillsConfig {
     }
 }
 
+/// §P0-2: server runtime lifecycle knobs. These shape how the process stops, not
+/// how a session behaves, so they live apart from `[session]`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", default)]
+pub struct ServerConfig {
+    /// How long a SIGTERM/Ctrl-C drain waits for in-flight turns to finish before
+    /// the process exits anyway. `0` stops immediately (no drain). During the
+    /// window `/readyz` already answers 503 and `session/send` refuses, so an
+    /// orchestrator stops routing new work here.
+    pub shutdown_grace_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            shutdown_grace_secs: 10,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct HarnessConfig {
@@ -757,6 +777,10 @@ pub struct HarnessConfig {
     /// discovery yields nothing until a `SKILL.md` is actually placed on disk.
     #[serde(default)]
     pub skills: SkillsConfig,
+    /// §P0-2: graceful-shutdown knobs. Absent in a pre-P0-2 TOML, which is the
+    /// documented default: a 10 s drain window on SIGTERM before the process exits.
+    #[serde(default)]
+    pub server: ServerConfig,
 }
 
 /// §34 / §29: the branch replay engine's own settings.
@@ -1054,6 +1078,7 @@ impl Default for HarnessConfig {
             replay: ReplayConfig::default(),
             update: UpdateConfig::default(),
             skills: SkillsConfig::default(),
+            server: ServerConfig::default(),
         }
     }
 }

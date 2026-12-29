@@ -237,6 +237,18 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionEvent> {
 
 #[async_trait]
 impl SessionPersistence for SqlitePersistence {
+    /// §P0-2: prove the pool answers before `/readyz` reports ready. A `SELECT 1`
+    /// checks out a connection and runs one statement, so an exhausted pool or a
+    /// database that stopped responding shows up as not-ready instead of a turn that
+    /// is accepted and then fails to persist.
+    async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn ensure_session(&self, session: SessionId, scope: ScopeId) -> Result<()> {
         sqlx::query(
             "INSERT INTO session_meta(session_id, scope, created_at, last_flush_seq, status, input_tokens, output_tokens)

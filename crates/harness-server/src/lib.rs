@@ -302,6 +302,12 @@ impl ServerBuilder {
             updater,
             skills,
             skill_store,
+            // §P0-2: lifecycle state. Fresh instance is neither draining nor busy;
+            // the shutdown watch starts `false` and `bind`'s graceful-shutdown
+            // future resolves when it flips.
+            draining: std::sync::atomic::AtomicBool::new(false),
+            active_turns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shutdown: tokio::sync::watch::Sender::new(false),
         }))
         .await)
     }
@@ -440,18 +446,33 @@ async fn warm_pending_checkpoints(state: Arc<ServerState>) -> Arc<ServerState> {
     state
 }
 
-/// The axum router: a single WebSocket upgrade endpoint, a JWT mint route, and a
-/// plain health route so a load balancer can probe without speaking JSON-RPC.
+/// The axum router: a single WebSocket upgrade endpoint, a JWT mint route, a
+/// plain liveness route (`/health`, `/healthz`) a load balancer can probe without
+/// speaking JSON-RPC, and a readiness route (`/readyz`) that drops the instance out
+/// of rotation while draining or when the backing store is unreachable (§P0-2).
 pub fn router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/ws", get(ws::route))
         .route("/auth/token", post(issue_token_http))
         .route("/health", get(health_http))
+        .route("/healthz", get(health_http))
+        .route("/readyz", get(ready_http))
         .with_state(state)
 }
 
 async fn health_http() -> &'static str {
     "ok"
+}
+
+/// §P0-2: readiness probe. 200 while not draining and the store answers its ping;
+/// 503 otherwise, so an orchestrator stops sending new work to a draining or
+/// wedged instance rather than opening a turn that cannot persist.
+async fn ready_http(State(state): State<Arc<ServerState>>) -> (StatusCode, &'static str) {
+    if state.ready().await {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+    }
 }
 
 /// Mint a signed access token (§24.3, M5). The request is guarded by the
@@ -495,14 +516,26 @@ async fn issue_token_http(
 
 /// Bind the router on `addr` and spawn the accept loop, returning the resolved
 /// local address (useful with port 0 in tests) and the server task handle.
+///
+/// §P0-2: the accept loop runs under `with_graceful_shutdown` wired to the state's
+/// shutdown watch, so `state.close_connections()` stops new connections and lets
+/// in-flight request and WebSocket futures wind down before the task returns.
 pub async fn bind(
     state: Arc<ServerState>,
     addr: SocketAddr,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
+    let mut shutdown_rx = state.shutdown.subscribe();
     let handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router(state)).await {
+        let graceful = async move {
+            // Resolves when close_connections() flips the watch to true.
+            let _ = shutdown_rx.changed().await;
+        };
+        if let Err(e) = axum::serve(listener, router(state))
+            .with_graceful_shutdown(graceful)
+            .await
+        {
             tracing::error!(error = %e, "harness-server stopped");
         }
     });
@@ -596,5 +629,63 @@ mod tests {
         assert!(state.approval.pending().is_empty());
         // Router builds without a listener.
         let _ = router(state);
+    }
+
+    /// §P0-2: an in-memory, mock-adapter state for the lifecycle tests. The in-memory
+    /// store answers `ping` with the trait default, so readiness tracks only the
+    /// draining flag here — which is exactly what these tests drive.
+    async fn lifecycle_state() -> Arc<ServerState> {
+        ServerBuilder::new(HarnessConfig::default())
+            .store(Arc::new(InMemoryPersistence::new()))
+            .adapter(harness_llm::mock_fs_read("README.md", "hi"))
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn readyz_is_ok_then_503_once_draining() {
+        let state = lifecycle_state().await;
+        let (code, _) = ready_http(State(state.clone())).await;
+        assert_eq!(code, StatusCode::OK, "a fresh, reachable instance is ready");
+        // Soft drain flips readiness so a load balancer routes away (§P0-2).
+        state.start_draining();
+        let (code, _) = ready_http(State(state.clone())).await;
+        assert_eq!(
+            code,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a draining instance leaves rotation"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_guard_tracks_active_turns() {
+        let state = lifecycle_state().await;
+        assert_eq!(state.active_turn_count(), 0);
+        let guard = state.turn_guard();
+        assert_eq!(state.active_turn_count(), 1, "a held guard counts one turn");
+        drop(guard);
+        assert_eq!(
+            state.active_turn_count(),
+            0,
+            "dropping the guard releases the count (RAII)"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_refuses_while_draining() {
+        let state = lifecycle_state().await;
+        state.start_draining();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let notifier = handlers::Notifier::new(tx);
+        let res = handlers::session::send(
+            &state,
+            &state.default_scope,
+            &notifier,
+            json!({"session_id": "irrelevant", "text": "hi"}),
+        )
+        .await;
+        let err = res.expect_err("a draining server refuses a new turn before any work");
+        assert_eq!(err.code, harness_core::error::codes::BUSY);
     }
 }

@@ -5,7 +5,10 @@
 //! reach the runtime without locks beyond what the runtime already uses.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use tokio::sync::watch;
 
 use harness_core::audit::{AuditReader, AuditSink, NullAuditSink};
 use harness_core::checkpoint::{CheckpointStore, CheckpointWatch};
@@ -101,6 +104,18 @@ pub struct ServerState {
     /// table, in which case `install` reports it cannot reach a store rather than
     /// fabricating one.
     pub skill_store: Option<Arc<dyn SkillStore>>,
+    /// §P0-2: soft drain flag. Set when a shutdown signal arrives; `/readyz` then
+    /// answers 503 and `session/send` refuses, so an orchestrator stops routing new
+    /// work here while turns already running get their grace window to finish.
+    pub draining: AtomicBool,
+    /// Turns currently executing in this process. The drain waits for this to reach
+    /// zero (bounded by `[server].shutdown_grace_secs`) before closing sockets.
+    pub active_turns: Arc<AtomicUsize>,
+    /// Hard-close notifier, fired once the drain window ends (or immediately when the
+    /// grace is 0). The WS connection loops select on it to tear down, and `bind`'
+    /// `axum::serve` uses it as the graceful-shutdown signal so the accept loop stops
+    /// taking new connections too.
+    pub shutdown: watch::Sender<bool>,
 }
 
 impl ServerState {
@@ -136,5 +151,54 @@ impl ServerState {
             map.entry(id)
                 .or_insert_with(|| Arc::new(Orchestrator::new(session, AgentId::new(), scope))),
         )
+    }
+
+    /// §P0-2: whether a drain has begun. Read by `session/send` (to refuse) and
+    /// `/readyz` (to report 503).
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// §P0-2: begin the soft drain — refuse new turns and go not-ready — without
+    /// yet closing sockets, so in-flight work keeps its connection.
+    pub fn start_draining(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    /// §P0-2: end the drain and wind everything down. Marks draining (idempotent) and
+    /// signals the accept loop and every WS connection to close. Called once the
+    /// grace window has elapsed or the process is stopping with no drain.
+    pub fn close_connections(&self) {
+        self.start_draining();
+        let _ = self.shutdown.send(true);
+    }
+
+    /// §P0-2: readiness for `/readyz` — not draining and the store answers its ping.
+    /// A wedged pool therefore drops this instance out of rotation instead of
+    /// accepting a turn it cannot persist.
+    pub async fn ready(&self) -> bool {
+        !self.is_draining() && self.manager.store().ping().await.is_ok()
+    }
+
+    /// How many turns are in flight right now; the drain polls this to quiescence.
+    pub fn active_turn_count(&self) -> usize {
+        self.active_turns.load(Ordering::Acquire)
+    }
+
+    /// §P0-2: take a guard counting one in-flight turn. The spawned turn moves it in;
+    /// dropping it (normal end, early return or panic) releases the count, which is
+    /// what lets the drain observe quiescence rather than guessing on a timer alone.
+    pub fn turn_guard(&self) -> TurnGuard {
+        self.active_turns.fetch_add(1, Ordering::AcqRel);
+        TurnGuard(self.active_turns.clone())
+    }
+}
+
+/// §P0-2: RAII decrement for [`ServerState::active_turns`].
+pub struct TurnGuard(Arc<AtomicUsize>);
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }

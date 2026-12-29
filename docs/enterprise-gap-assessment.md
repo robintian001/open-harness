@@ -44,11 +44,15 @@ if let Err(e) = state.audit.record(&entry).await {
 
 **补法**：加 HTTP `/healthz`（进程存活）和 `/readyz`（DB / 审计 / 依赖就绪），ready 失败要能进入"拒绝新 turn"状态。
 
+> **状态（2026-12-29）**：✅ 已落地。`GET /healthz` 返回存活 `ok`；`GET /readyz` 在「未 drain 且 store 的 `SELECT 1` 探活成功」时 200，否则 503（`SessionPersistence::ping`，`harness-server/src/lib.rs::ready_http`）。既有 `/health` 保留兼容。审计 sink / LLM 连通性 / 磁盘水位尚未纳入 ready 探测。
+
 ### 4. 没有 graceful shutdown / 会话 drain
 
 `crates/harness-server/src/main.rs`：Ctrl-C 后直接 `telemetry.shutdown()` 退出。**进行中的 turn、未刷盘的审计、未完成的工具执行会被直接切断**。§15 的崩溃恢复协议能兜底（重启后标 `interrupted`），但企业服务要求"排空再停"。
 
 **补法**：SIGTERM → 停止接受新连接 → 等待进行中 turn 完成（带超时）→ 刷审计 → 关 DB → 退出；配合 systemd / supervisor 的 stop 超时。
+
+> **状态（2026-12-29）**：✅ 已落地。`main.rs` 监听 Ctrl-C / SIGTERM → `start_draining`（`/readyz`→503、`session/send`→1007 BUSY）→ 在 `[server].shutdown_grace_secs`（默认 10s）内等 `active_turns` 归零 → `close_connections`（`axum::serve` 的 graceful shutdown + WS 循环退出）→ `telemetry.shutdown` 刷盘 → 有界退出。见 `harness-server/src/{main,lib,state,ws}.rs`。
 
 ---
 
@@ -143,7 +147,7 @@ CI 有 fmt / clippy / msrv / 三平台 test / deny / wasm / perf / product-neutr
 | 优先级 | 动作 | 工作量 |
 |---|---|---|
 | **P0-1** | 审计 fail-closed + 审计队列（保最终一致） | M |
-| **P0-2** | `/healthz` `/readyz` + graceful shutdown drain | S |
+| **P0-2** | ~~`/healthz` `/readyz` + graceful shutdown drain~~ ✅ 已落地（2026-12-29） | S |
 | **P0-3** | OIDC 接入 + RBAC（角色 / 权限矩阵 + 高危方法二次鉴权） | L |
 | **P1-1** | 凭据 KeyProvider 抽象（KMS / Vault + 密钥版本） | M |
 | **P1-2** | 审计按租户分链 + 工具按 scope 过滤视图 | M |

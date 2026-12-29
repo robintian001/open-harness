@@ -59,6 +59,17 @@ async fn sqlite() -> Arc<SqlitePersistence> {
     Arc::new(store)
 }
 
+/// §P0-2: the SQLite `ping` override runs a `SELECT 1` against the pool, so `/readyz`
+/// reflects a genuinely reachable database rather than a fixed "ok".
+#[tokio::test]
+async fn sqlite_ping_proves_the_pool_is_reachable() {
+    let store = sqlite().await;
+    store
+        .ping()
+        .await
+        .expect("a freshly opened SQLite pool answers ping");
+}
+
 /// Every appended event is addressable, ids never repeat, and `resolve_event` turns
 /// an id back into the seq the DAG needs (§14.3 `at_event_id`, §15.3 replay anchors).
 #[tokio::test]
