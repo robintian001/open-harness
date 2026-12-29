@@ -591,8 +591,8 @@ mod tests {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            3
-        ); // fs.read/write/list
+            4
+        ); // fs.read/write/list/grep
         assert!(state.approval.pending().is_empty());
         // Router builds without a listener.
         let _ = router(state);
