@@ -1490,6 +1490,7 @@ dependencies = [
  "harness-sandbox",
  "harness-security",
  "insta",
+ "regex-lite",
  "schemars",
  "serde",
  "serde_json",

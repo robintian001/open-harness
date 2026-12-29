@@ -15,7 +15,7 @@ pub mod registry;
 pub mod skill;
 pub mod tool;
 
-pub use builtin::{BashTool, FsListTool, FsReadTool, FsWriteTool};
+pub use builtin::{BashTool, FsGrepTool, FsListTool, FsReadTool, FsWriteTool};
 pub use diff::{diff_snapshots, hunks_between, DiffLimits, Watch};
 pub use gate::{
     parse_failures, tail, MissingGateRunner, ShellGateRunner, FAILURE_OUTPUT_TAIL, MAX_FAILURES,
@@ -45,6 +45,8 @@ pub fn default_registry() -> ToolRegistry {
         .expect("fs.write registers cleanly");
     r.register(Arc::new(FsListTool::new()))
         .expect("fs.list registers cleanly");
+    r.register(Arc::new(FsGrepTool::new()))
+        .expect("fs.grep registers cleanly");
     r
 }
 
@@ -70,7 +72,7 @@ mod tests {
             .into_iter()
             .map(|s| s.name.to_string())
             .collect();
-        assert_eq!(names, vec!["fs.list", "fs.read", "fs.write"]);
+        assert_eq!(names, vec!["fs.grep", "fs.list", "fs.read", "fs.write"]);
         // Nothing enabled by default can execute a command.
         assert!(default_registry()
             .schemas()

@@ -24,6 +24,8 @@ thiserror    = { workspace = true }
 tracing      = { workspace = true }
 # §32: line diffing for the `post_process` attribution pass.
 similar      = { workspace = true }
+# `fs.grep` regular-expression search; already reviewed via harness-security.
+regex-lite   = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

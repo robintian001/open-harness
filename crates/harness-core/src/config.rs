@@ -1027,6 +1027,11 @@ impl Default for HarnessConfig {
                     enabled: true,
                     max_concurrency: DEFAULT_TOOL_CONCURRENCY,
                 },
+                ToolConfig {
+                    name: "fs.grep".into(),
+                    enabled: true,
+                    max_concurrency: DEFAULT_TOOL_CONCURRENCY,
+                },
                 // §5.2/§13: a shell is only reachable when the operator opts in,
                 // so the entry exists but stays disabled by default.
                 ToolConfig {
@@ -1381,7 +1386,7 @@ mod tests {
     fn bash_is_registered_but_off_until_the_environment_enables_it() {
         let cfg = HarnessConfig::default();
         // The file tools ship enabled; the shell does not (§13 lands in M3).
-        for name in ["fs.read", "fs.write", "fs.list"] {
+        for name in ["fs.read", "fs.write", "fs.list", "fs.grep"] {
             assert!(
                 cfg.tool(name).is_some_and(|t| t.enabled),
                 "{name} should be enabled by default"
@@ -1394,7 +1399,7 @@ mod tests {
     fn tool_concurrency_widest_wins_and_zero_inherits() {
         let mut cfg = HarnessConfig::default();
         // Every built-in carries its own bound; the loop only has one semaphore.
-        assert_eq!(cfg.tools.len(), 4);
+        assert_eq!(cfg.tools.len(), 5);
         assert_eq!(cfg.max_tool_concurrency(), DEFAULT_TOOL_CONCURRENCY);
         for t in cfg.tools.iter_mut() {
             t.max_concurrency = 2;
