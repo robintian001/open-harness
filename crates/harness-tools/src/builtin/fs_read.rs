@@ -42,19 +42,19 @@ impl Tool for FsReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: ToolName::new("fs.read"),
-            description: "Read a UTF-8 text file from the workspace".into(),
+            description: "Read a UTF-8 text file from the workspace. Paths are workspace-relative; bound large files with max_bytes.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path relative to the workspace root."
+                        "description": "Path relative to the workspace root. Absolute paths and '..' segments are rejected."
                     },
                     "max_bytes": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_OUTPUT_BYTES,
-                        "description": "Optional byte cap (default 1 MiB)."
+                        "description": "Byte cap to read (default 1 MiB, hard max 1 MiB). For a large file you only need the start of, set a small value (e.g. 4096) to read just the head and save context; anything past the cap is returned flagged as truncated, so raise it only when you truly need more."
                     }
                 },
                 "required": ["path"],

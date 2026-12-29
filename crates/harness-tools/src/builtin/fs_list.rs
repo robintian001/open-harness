@@ -49,22 +49,22 @@ impl Tool for FsListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: ToolName::new("fs.list"),
-            description: "List files and directories inside the workspace".into(),
+            description: "List files and directories inside the workspace. Use this instead of guessing paths; set recursive=true to locate a file by name across the tree.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Directory relative to the workspace root (default: the root)."
+                        "description": "Directory relative to the workspace root (default: the root). Narrow it to a subfolder to avoid truncation."
                     },
                     "recursive": {
                         "type": "boolean",
-                        "description": "Include subdirectories (bounded depth)."
+                        "description": "Walk subdirectories too (bounded to 4 levels deep). Turn it on to find a file whose path you do not know, instead of reading candidates one by one."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Maximum entries to return (default 300)."
+                        "description": "Max entries to return (default 300; no hard ceiling). If the output ends with '(truncated at N entries)', raise this or narrow 'path' to see the rest."
                     }
                 },
                 "additionalProperties": false
