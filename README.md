@@ -52,12 +52,12 @@ markers mean *specified*, not *implemented*. Current workspace (14 crates):
 |-----------------------|-------------------------------------------------------------|
 | `harness-core`        | event model, session, agent loop, persistence/context traits |
 | `harness-llm`         | `LlmAdapter` backends — OpenAI-compatible + mock             |
-| `harness-tools`       | registry + 7-stage pipeline + `fs.read/write/list`, `bash`  |
+| `harness-tools`       | registry + 7-stage pipeline + `fs.read/write/list/grep`, `bash`  |
 | `harness-persist`     | SQLite (WAL) source of truth + JSONL export/import          |
 | `harness-sandbox`     | `Sandbox` backends — `local` and `bwrap`                    |
 | `harness-context`     | token metering, window budget, compaction, spill store      |
 | `harness-security`    | credential vault + approval policy engine + secret redaction |
-| `harness-server`      | axum JSON-RPC 2.0 over WebSocket (§24, L2 access) + JWT auth (`POST /auth/token`) |
+| `harness-server`      | axum JSON-RPC 2.0 over WebSocket (§24, L2 access) + JWT auth (`POST /auth/token`) + health probes (`/healthz`, `/readyz`) + SIGTERM graceful drain |
 | `harness-mcp`         | HTTP/SSE Model Context Protocol server (§26, `initialize`/`tools/list`/`tools/call`) |
 | `harness-plugin`      | plugin host — static registry + capability checks; wasmtime component host behind `wasm` (§5.3, §30) |
 | `harness-orchestration` | sub-agents, agent teams, workflow DAG, goal state machine, Intent/Task (§14) |
@@ -519,6 +519,7 @@ Environment overrides (see `harness_core::config`):
 - `HARNESS_STORAGE_BACKEND=sqlite|memory`
 - `HARNESS_SANDBOX_BACKEND=auto|local|bwrap`
 - `HARNESS_ENABLE_BASH=1` — register and enable the `bash` tool
+- `HARNESS_SERVER__SHUTDOWN_GRACE_SECS=<n>` — `[server]` graceful-shutdown drain window on SIGTERM/Ctrl-C (default `10`): refuse new turns (`session/send`→1007, `/readyz`→503), wait for in-flight turns, then close connections
 - `HARNESS_TOOL_CONCURRENCY=<n>` — parallel tool calls per turn
 - `HARNESS_WINDOW_TOKENS=<n>` — context window the budget is measured against
 - `HARNESS_COMPACTION=basic|off`
