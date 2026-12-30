@@ -32,28 +32,42 @@ pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolResult, ToolSchema}
 // Re-export the harness-core ids that appear in tool-facing types.
 pub use harness_core::ids::ToolCallId;
 
-/// The tools that ship enabled: read, write and list inside the workspace.
+/// The tools that ship enabled: read, write, list and grep inside the workspace.
 ///
 /// `bash` is deliberately absent — it needs both an opt-in and a sandbox
 /// backend, so it arrives through [`ToolRegistry::register_bash`] or
 /// [`registry_for`] when the configuration enables it (§5.2, §13).
+///
+/// The public entry point builds a protected registry (`protect_sensitive =
+/// true`), so any caller that constructs tools directly still gets the §13
+/// sensitive-path guard by default.
 pub fn default_registry() -> ToolRegistry {
+    registry_with_protection(true)
+}
+
+/// The built-in file tools, with the §13 sensitive-path guard on or off.
+fn registry_with_protection(protect_sensitive: bool) -> ToolRegistry {
     let mut r = ToolRegistry::new();
-    r.register(Arc::new(FsReadTool::new()))
-        .expect("fs.read registers cleanly");
+    r.register(Arc::new(FsReadTool::with_sensitive_protection(
+        protect_sensitive,
+    )))
+    .expect("fs.read registers cleanly");
     r.register(Arc::new(FsWriteTool::new()))
         .expect("fs.write registers cleanly");
-    r.register(Arc::new(FsListTool::new()))
-        .expect("fs.list registers cleanly");
+    r.register(Arc::new(FsListTool::with_sensitive_protection(
+        protect_sensitive,
+    )))
+    .expect("fs.list registers cleanly");
     r.register(Arc::new(FsGrepTool::new()))
         .expect("fs.grep registers cleanly");
     r
 }
 
-/// A registry shaped by the configuration: the built-ins, plus `bash` when the
-/// operator enabled it (§29).
+/// A registry shaped by the configuration: the built-ins (honouring
+/// `[security] protect_sensitive_paths`), plus `bash` when the operator enabled
+/// it (§29).
 pub fn registry_for(cfg: &HarnessConfig) -> ToolRegistry {
-    let mut r = default_registry();
+    let mut r = registry_with_protection(cfg.security.protect_sensitive_paths);
     if cfg.tool("bash").is_some_and(|t| t.enabled) {
         r.register_bash().expect("bash registers cleanly");
     }

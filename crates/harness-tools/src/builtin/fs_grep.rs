@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
 use crate::builtin::fs_read::resolve_within;
+use crate::builtin::is_noise_dir;
 use crate::registry::ToolName;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput, ToolResult, ToolSchema};
 
@@ -30,11 +31,6 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 240;
 /// Bytes inspected at the head of a file to decide whether it is binary.
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
-
-/// Directory names never worth searching: version-control metadata, build
-/// output, and dependency/vendor trees. Matching a bare component name keeps
-/// the walk off the paths that dominate a repository's size.
-const EXCLUDED_DIRS: &[&str] = &[".git", "target", "node_modules", "dist", ".harness"];
 
 #[derive(Debug, Deserialize)]
 struct Args {
@@ -99,7 +95,7 @@ impl FsGrepTool {
                         continue;
                     }
                     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if EXCLUDED_DIRS.contains(&name) {
+                    if is_noise_dir(name) {
                         continue;
                     }
                     stack.push((path, depth + 1));

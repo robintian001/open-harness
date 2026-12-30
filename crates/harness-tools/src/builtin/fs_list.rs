@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
 use crate::builtin::fs_read::resolve_within;
+use crate::builtin::{is_noise_dir, is_sensitive_name};
 use crate::registry::ToolName;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput, ToolResult, ToolSchema};
 
@@ -30,11 +31,23 @@ struct Args {
     limit: Option<usize>,
 }
 
-pub struct FsListTool;
+pub struct FsListTool {
+    /// When true, a recursive walk hides likely-secret files (§13 best-effort).
+    protect_sensitive: bool,
+}
 
 impl FsListTool {
     pub fn new() -> Self {
-        Self
+        Self {
+            protect_sensitive: true,
+        }
+    }
+    /// Build with the sensitive-path guard on or off, mirroring
+    /// `SecurityConfig.protect_sensitive_paths`.
+    pub fn with_sensitive_protection(protect: bool) -> Self {
+        Self {
+            protect_sensitive: protect,
+        }
     }
 }
 
@@ -59,7 +72,7 @@ impl Tool for FsListTool {
                     },
                     "recursive": {
                         "type": "boolean",
-                        "description": "Walk subdirectories too (bounded to 4 levels deep). Turn it on to find a file whose path you do not know, instead of reading candidates one by one."
+                        "description": "Walk subdirectories too (bounded to 4 levels deep). Turn it on to find a file whose path you do not know, instead of reading candidates one by one. A recursive walk skips '.git', 'target', 'node_modules', 'dist' and '.harness' to keep build/vendor noise out of context; list a directory non-recursively to see its entries verbatim."
                     },
                     "limit": {
                         "type": "integer",
@@ -127,6 +140,18 @@ impl Tool for FsListTool {
                 if entries.len() >= limit {
                     overflowed = true;
                     break;
+                }
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if parsed.recursive {
+                    // Recursion is where a tree walk drowns in build/vendor
+                    // output, so it is also where the noise and secret guards
+                    // apply. A targeted (non-recursive) list stays verbatim.
+                    if is_dir && is_noise_dir(name) {
+                        continue;
+                    }
+                    if self.protect_sensitive && is_sensitive_name(name) {
+                        continue;
+                    }
                 }
                 let shown = match path.strip_prefix(ctx.workspace_root) {
                     Ok(rel) => rel.display().to_string(),
@@ -240,5 +265,62 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArguments(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_recursive_walk_skips_noise_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        std::fs::write(dir.path().join("node_modules/dep.js"), b"y").unwrap();
+        std::fs::create_dir(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/build.o"), b"z").unwrap();
+
+        let out = FsListTool::new()
+            .run(&ToolContext::new(dir.path()), json!({"recursive": true}))
+            .await
+            .unwrap();
+        let listed = out.as_str();
+        assert!(listed.contains("keep.txt"), "{listed}");
+        assert!(!listed.contains("node_modules"), "{listed}");
+        assert!(!listed.contains("target"), "{listed}");
+        assert!(!listed.contains("dep.js"), "{listed}");
+
+        // A targeted non-recursive list stays verbatim: the guard is only for
+        // tree walks, so listing the noise dir directly still shows its files.
+        let direct = FsListTool::new()
+            .run(
+                &ToolContext::new(dir.path()),
+                json!({"path": "node_modules"}),
+            )
+            .await
+            .unwrap();
+        assert!(direct.as_str().contains("dep.js"), "{}", direct.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_recursive_walk_hides_sensitive_files_unless_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/.env.local"), b"SECRET=1").unwrap();
+
+        let guarded = FsListTool::new()
+            .run(&ToolContext::new(dir.path()), json!({"recursive": true}))
+            .await
+            .unwrap();
+        assert!(guarded.as_str().contains("main.rs"), "{}", guarded.as_str());
+        assert!(
+            !guarded.as_str().contains(".env.local"),
+            "{}",
+            guarded.as_str()
+        );
+
+        // With the guard off (operator opted out) the same file is visible.
+        let open = FsListTool::with_sensitive_protection(false)
+            .run(&ToolContext::new(dir.path()), json!({"recursive": true}))
+            .await
+            .unwrap();
+        assert!(open.as_str().contains(".env.local"), "{}", open.as_str());
     }
 }

@@ -344,6 +344,18 @@ pub struct SecurityConfig {
     pub approval: ApprovalPolicy,
     /// Timeout for pending approvals; after this, default is Deny.
     pub approval_timeout_secs: u64,
+    /// §13 defense-in-depth (not a hard boundary): hide likely-secret files
+    /// (`.env*`, key/cert material, ssh private keys, credential stores) from a
+    /// recursive `fs.list` and refuse to `fs.read` them. A bare-name heuristic
+    /// that is deliberately narrow to avoid refusing legitimate source reads; an
+    /// operator who wants the model to see these files turns it off. On by
+    /// default so the shipped posture does not silently expose gitignored secrets.
+    #[serde(default = "default_protect_sensitive_paths")]
+    pub protect_sensitive_paths: bool,
+}
+
+fn default_protect_sensitive_paths() -> bool {
+    true
 }
 
 impl Default for SecurityConfig {
@@ -351,6 +363,7 @@ impl Default for SecurityConfig {
         Self {
             approval: ApprovalPolicy::default(),
             approval_timeout_secs: 300,
+            protect_sensitive_paths: true,
         }
     }
 }
@@ -1560,6 +1573,17 @@ mod tests {
         let cfg = HarnessConfig::load_from(dir.path(), Some("locked"), &[]);
         assert_eq!(cfg.security.approval, ApprovalPolicy::Deny);
         assert_eq!(cfg.security.approval_timeout_secs, 42);
+        // A `[security]` table that predates the field must still land on the
+        // safe default (protection on), proving the serde/figment default wiring.
+        assert!(cfg.security.protect_sensitive_paths);
+        // It can be turned off explicitly.
+        write(
+            dir.path(),
+            "profiles/open.toml",
+            "[security]\nprotect_sensitive_paths = false\n",
+        );
+        let off = HarnessConfig::load_from(dir.path(), Some("open"), &[]);
+        assert!(!off.security.protect_sensitive_paths);
     }
 
     #[test]

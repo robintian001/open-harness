@@ -530,6 +530,7 @@ async fn approval_gate_blocks_until_resolved() {
         security: harness_core::config::SecurityConfig {
             approval: ApprovalPolicy::RequireConfirm,
             approval_timeout_secs: 30,
+            ..Default::default()
         },
         // §18: the gate is the one place that knows how long a confirmation waited,
         // so this test also proves `harness.approval.duration_ms` has a producer.
@@ -624,6 +625,7 @@ async fn session_turn_approval_request_reaches_the_subscriber() {
         security: harness_core::config::SecurityConfig {
             approval: ApprovalPolicy::RequireConfirm,
             approval_timeout_secs: 30,
+            ..Default::default()
         },
         ..HarnessConfig::default()
     };

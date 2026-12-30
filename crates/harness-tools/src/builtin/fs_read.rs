@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
+use crate::builtin::is_sensitive_name;
 use crate::registry::ToolName;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput, ToolResult, ToolSchema};
 
@@ -23,11 +24,23 @@ struct Args {
     max_bytes: Option<usize>,
 }
 
-pub struct FsReadTool;
+pub struct FsReadTool {
+    /// When true, refuse to read likely-secret files (§13 best-effort).
+    protect_sensitive: bool,
+}
 
 impl FsReadTool {
     pub fn new() -> Self {
-        Self
+        Self {
+            protect_sensitive: true,
+        }
+    }
+    /// Build with the sensitive-path guard on or off, mirroring
+    /// `SecurityConfig.protect_sensitive_paths`.
+    pub fn with_sensitive_protection(protect: bool) -> Self {
+        Self {
+            protect_sensitive: protect,
+        }
     }
 }
 
@@ -42,7 +55,7 @@ impl Tool for FsReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: ToolName::new("fs.read"),
-            description: "Read a UTF-8 text file from the workspace. Paths are workspace-relative; bound large files with max_bytes.".into(),
+            description: "Read a UTF-8 text file from the workspace. Paths are workspace-relative; bound large files with max_bytes. Likely-secret files (.env*, *.pem, *.key, ssh private keys, credential stores) are refused unless the operator disables [security] protect_sensitive_paths.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -70,6 +83,18 @@ impl Tool for FsReadTool {
         let parsed: Args =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
         let requested = parsed.path.clone();
+        if self.protect_sensitive
+            && is_sensitive_name(
+                Path::new(&requested)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&requested),
+            )
+        {
+            return Err(ToolError::Other(format!(
+                "path is protected (may hold secrets): {requested}"
+            )));
+        }
         let resolved = resolve_within(ctx.workspace_root, Path::new(&parsed.path))?;
         let cap = parsed
             .max_bytes
@@ -213,5 +238,39 @@ mod tests {
         let tool = FsReadTool::new();
         let err = tool.run(&ctx(dir.path()), json!({})).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
+
+    #[tokio::test]
+    async fn a_sensitive_file_is_refused_by_default() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join(".env.local"), b"OPENAI_API_KEY=sk-secret").unwrap();
+        let err = FsReadTool::new()
+            .run(&ctx(dir.path()), json!({"path": ".env.local"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Other(_)), "{err}");
+        assert!(err.to_string().contains("protected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_sensitive_file_reads_when_the_guard_is_off() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("server.pem"), b"CERT").unwrap();
+        let out = FsReadTool::with_sensitive_protection(false)
+            .run(&ctx(dir.path()), json!({"path": "server.pem"}))
+            .await
+            .unwrap();
+        assert_eq!(out.as_str(), "CERT");
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_source_file_is_never_blocked() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("token.rs"), b"pub struct Token;").unwrap();
+        let out = FsReadTool::new()
+            .run(&ctx(dir.path()), json!({"path": "token.rs"}))
+            .await
+            .unwrap();
+        assert_eq!(out.as_str(), "pub struct Token;");
     }
 }
