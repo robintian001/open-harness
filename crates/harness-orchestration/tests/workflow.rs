@@ -21,7 +21,7 @@ use harness_core::session::manager::SessionManager;
 use harness_llm::MockAdapter;
 use harness_orchestration::goal::{can_transition, GoalStore, GoalTracker};
 use harness_orchestration::workflow::{
-    Phase, PhaseKind, PhaseRunner, SubAgentPhaseRunner, Workflow, WorkflowSpec,
+    Phase, PhaseKind, PhaseRunner, SubAgentPhaseRunner, UnitContext, Workflow, WorkflowSpec,
 };
 use harness_orchestration::SubAgentCoordinator;
 use harness_tools::{shared_registry, RegistryInvoker, ToolRegistry};
@@ -364,4 +364,233 @@ fn workflow_execution_does_not_require_the_spawn_tool() {
         !names.iter().any(|n| n == "agent.spawn"),
         "an empty registry must not advertise spawn: {names:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M8-B: pipeline relay (upstream unit outputs reach downstream phases)
+// ---------------------------------------------------------------------------
+
+/// A runner that (a) returns a deterministic output per unit and (b) records
+/// which upstream keys it was handed, so the relay can be asserted from both
+/// sides.
+type SeenLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+struct RelayRunner {
+    seen: SeenLog,
+}
+
+#[async_trait]
+impl PhaseRunner for RelayRunner {
+    async fn run_unit(&self, _phase: &str, _unit: &str) -> std::result::Result<(), String> {
+        // Unused: this runner exercises the context-aware path.
+        Ok(())
+    }
+    async fn run_unit_with_context(
+        &self,
+        phase: &str,
+        unit: &str,
+        ctx: &UnitContext<'_>,
+    ) -> std::result::Result<String, String> {
+        let keys: Vec<String> = ctx.upstream.keys().cloned().collect();
+        self.seen
+            .lock()
+            .await
+            .push((format!("{phase}/{unit}"), keys));
+        // Output is deterministic and clearly attributable to the unit.
+        Ok(format!("{phase}::{unit}-output"))
+    }
+}
+
+#[tokio::test]
+async fn downstream_phase_receives_upstream_outputs() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("collect", PhaseKind::Pipeline).with_units(["u1", "u2"]));
+    spec.phase(Phase::new("compose", PhaseKind::Pipeline).with_units(["c1"]));
+    spec.edge("collect", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let (completed, outputs) = wf
+        .run_and_collect(&sess, Arc::new(RelayRunner { seen: seen.clone() }))
+        .await
+        .unwrap();
+    assert_eq!(completed, vec!["collect".to_string(), "compose".into()]);
+
+    // Every unit's output was captured under "{phase}/{unit}".
+    assert_eq!(
+        outputs.get("collect/u1").map(String::as_str),
+        Some("collect::u1-output")
+    );
+    assert_eq!(
+        outputs.get("collect/u2").map(String::as_str),
+        Some("collect::u2-output")
+    );
+    assert_eq!(
+        outputs.get("compose/c1").map(String::as_str),
+        Some("compose::c1-output")
+    );
+
+    // collect (root) saw nothing; compose saw both collect units.
+    let seen = seen.lock().await;
+    let upstream_of = |needle: &str| -> Vec<String> {
+        seen.iter()
+            .find(|(k, _)| k == needle)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    assert!(
+        upstream_of("collect/u1").is_empty(),
+        "root phase has no upstream"
+    );
+    assert!(upstream_of("collect/u2").is_empty());
+    let compose_up = upstream_of("compose/c1");
+    assert!(
+        compose_up.contains(&"collect/u1".to_string()),
+        "{compose_up:?}"
+    );
+    assert!(
+        compose_up.contains(&"collect/u2".to_string()),
+        "{compose_up:?}"
+    );
+}
+
+#[tokio::test]
+async fn relay_only_flows_to_transitive_ancestors_not_parallel_siblings() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    // P1 and P2 are independent roots; P3 depends only on P1.
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("P1", PhaseKind::Pipeline).with_units(["a"]));
+    spec.phase(Phase::new("P2", PhaseKind::Pipeline).with_units(["b"]));
+    spec.phase(Phase::new("P3", PhaseKind::Pipeline).with_units(["c"]));
+    spec.edge("P1", "P3");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    wf.run_and_collect(&sess, Arc::new(RelayRunner { seen: seen.clone() }))
+        .await
+        .unwrap();
+
+    let seen = seen.lock().await;
+    let p3_up = seen
+        .iter()
+        .find(|(k, _)| k == "P3/c")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert!(
+        p3_up.contains(&"P1/a".to_string()),
+        "P3 must see its ancestor P1: {p3_up:?}"
+    );
+    assert!(
+        !p3_up.contains(&"P2/b".to_string()),
+        "P3 must NOT see sibling P2: {p3_up:?}"
+    );
+}
+
+#[tokio::test]
+async fn barrier_upstream_units_all_reach_the_dependent_phase() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("fan", PhaseKind::Barrier).with_units(["x", "y"]));
+    spec.phase(Phase::new("join", PhaseKind::Pipeline).with_units(["j"]));
+    spec.edge("fan", "join");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let (_, outputs) = wf
+        .run_and_collect(&sess, Arc::new(RelayRunner { seen: seen.clone() }))
+        .await
+        .unwrap();
+
+    // Both barrier units produced output, and join saw both.
+    assert!(outputs.contains_key("fan/x") && outputs.contains_key("fan/y"));
+    let seen = seen.lock().await;
+    let join_up = seen
+        .iter()
+        .find(|(k, _)| k == "join/j")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert!(join_up.contains(&"fan/x".to_string()) && join_up.contains(&"fan/y".to_string()));
+}
+
+/// The relay is only useful if it actually reaches a *real* sub-agent prompt.
+/// Here the compose child's own `user/message@1` must carry the collect answer,
+/// proving the data flow is durable on the existing event (no new kind).
+#[tokio::test]
+async fn subagent_phase_runner_embeds_upstream_in_child_prompt() {
+    let mock = Arc::new(MockAdapter::new(vec![
+        vec![
+            ChatChunk::TextDelta("COLLECT-REPORT-DATA".into()),
+            ChatChunk::Done,
+        ],
+        vec![ChatChunk::TextDelta("final report".into()), ChatChunk::Done],
+    ]));
+    let manager = Arc::new(SessionManager::new(Arc::new(InMemoryPersistence::new())));
+    let invoker = Arc::new(RegistryInvoker::new(
+        shared_registry(ToolRegistry::new()),
+        std::path::Path::new("."),
+        None,
+    ));
+    let engine = Arc::new(AgentLoop::new(
+        mock as Arc<dyn harness_core::llm::LlmAdapter>,
+        invoker as Arc<dyn ToolInvoker>,
+        &LlmConfig::default(),
+    ));
+    let coordinator = Arc::new(SubAgentCoordinator::new(
+        manager.clone(),
+        engine.clone(),
+        OrchestrationConfig {
+            max_subagent_depth: 2,
+            max_concurrent_agents: 4,
+            ..Default::default()
+        },
+    ));
+    let sess = manager.create().await.unwrap();
+
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("collect", PhaseKind::Pipeline).with_units(["draft"]));
+    spec.phase(Phase::new("compose", PhaseKind::Pipeline).with_units(["write"]));
+    spec.edge("collect", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+    let runner = Arc::new(SubAgentPhaseRunner::new(
+        coordinator.clone(),
+        CancellationToken::new(),
+    ));
+
+    let (done, outputs) = wf.run_and_collect(&sess, runner).await.unwrap();
+    assert_eq!(done, vec!["collect".to_string(), "compose".into()]);
+    // The collect child's answer became the relayed output.
+    assert!(
+        outputs
+            .get("collect/draft")
+            .map(|t| t.contains("COLLECT-REPORT-DATA"))
+            .unwrap_or(false),
+        "collect output should be captured: {outputs:?}"
+    );
+
+    // Find the compose child (its prompt is [compose] write ...) and assert the
+    // upstream heading + collect text were embedded into its user/message.
+    let mut found_compose_prompt = false;
+    for m in manager.list().await.unwrap() {
+        if m.session_id == sess.id() {
+            continue;
+        }
+        let child = manager.get(m.session_id).await.unwrap().unwrap();
+        for ev in child.read_all().await.unwrap() {
+            if let EventPayload::UserMessage(p) = &ev.payload {
+                if p.content
+                    .as_text()
+                    .is_some_and(|t| t.contains("[compose] write"))
+                {
+                    let body = p.content.as_text().unwrap();
+                    assert!(
+                        body.contains("上游阶段产出") && body.contains("COLLECT-REPORT-DATA"),
+                        "compose prompt must embed upstream, got: {body}"
+                    );
+                    found_compose_prompt = true;
+                }
+            }
+        }
+    }
+    assert!(found_compose_prompt, "compose child prompt not found");
 }

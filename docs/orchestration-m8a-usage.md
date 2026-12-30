@@ -73,13 +73,23 @@ Phase 2 加了个 Option 字段：loop 的 tool dispatch 走 `Some(sid)`，`invo
 - **step 预算可配**：`OrchestrationConfig` 新增 `max_steps_per_subagent_turn`（默认仍为 8，与 `AgentLoop::new` 一致，所以行为不变），CLI 的 `orchestration_stack` 通过 `.with_max_steps(cfg.orchestration.max_steps_per_subagent_turn)` 把它接到编排专用引擎上。因为 server 的 engine 同时服务普通 `session/send`，这里刻意只在 CLI 的编排栈生效、不动 server 共享引擎，避免误伤对话预算。验证：`--set orchestration.max_steps_per_subagent_turn=0 workflow run --live` 会让每个 child 第一步即 `1006`（且因在调 LLM 前就中断，不消耗真实往返）。`weekly-report.toml` 的 unit 也已改写成自洽、可直接作答的指令，默认预算下 4 个 child 全部 `Completed`（≈ 24 s）。
 - **失败错误透传**：`subagent.rs` 的 `TurnStatus::Error` 分支不再填空的 `o.final_text`，而是优先取 `o.error`（`turn/end@1` 携带的 `ErrorInfo`）格式化成 `error {code}: {message}[, retryable]`，有残留正文时再附 `(partial output: …)`。因为下游 `tools::render_result` 和 `workflow::SubAgentPhaseRunner::run_unit` 都是 `subagent {id} failed: {output}` 一处格式化，这一改动让两条路径同时受益，无需改签名。验证：上面 `budget=0` 的 CLI 失败输出现在是 `error: config error: subagent agent_… failed: error 1006: step budget (0) exhausted`（此前是空串），并有单测 `subagent.rs::failed_child_turn_surfaces_the_real_error_in_output` 固定该契约。这类"错误在跨 session 边界被吞掉"的坑，靠 mock 永远发现不了，是真实模型跑出来的价值。
 
-**7. 阶段间只传"调度依赖"，不传"上游 unit 的输出"**
+**7. 阶段间只传"调度依赖"，不传"上游 unit 的输出"（已由 M8-B pipeline relay 补齐）**
 
-compose 子 agent 的回答里明确写了"我没有前面几轮输出的上下文……直接照抄会变成编造"——这是对的。`Workflow::run` 的 DAG edge 只决定 phase 的先后（拓扑 + barrier 汇合），`SubAgentPhaseRunner` 给每个 unit 的 prompt 是 `[{phase}] {unit字符串}`，**不含上游 child 的实际产出文本**。要做真正的"流水线接力"（collect 的结果喂给 analyze 再喂给 compose），需要 caller 把上游 `SubAgentResult.output` 拼进下游 unit 提示——而这要求 `run_unit` 能看到同/前序 phase 的结果，当前 `PhaseRunner` trait 签名（只给 `phase` / `unit` 两个字符串）不支持。这是 M8-A 之后接真实多阶段编排最先会撞到的设计缺口，建议 M8-B 评估给 `PhaseRunner` 传入一个只读的"已完成 unit 产出"上下文。
+M8-A 当时的现状：compose 子 agent 会老实回答"我没有前面几轮输出的上下文……直接照抄会变成编造"——这对旧行为是对的，因为 `Workflow::run` 的 DAG edge 只决定 phase 先后（拓扑 + barrier 汇合），`SubAgentPhaseRunner` 给每个 unit 的 prompt 只有 `[{phase}] {unit字符串}`，不含上游 child 的实际产出。`PhaseRunner` trait 签名（只给两个字符串、返回 `()`）也拿不到、传不出产出。
+
+这条缺口在随后的 **M8-B pipeline relay** 里按数据流契约补上了：
+
+- **trait 非破坏性扩展**：`PhaseRunner` 保留必需方法 `run_unit`，新增带默认实现的 `run_unit_with_context(phase, unit, &UnitContext) -> Result<String, String>`；默认实现委托回 `run_unit` 并返回空串。于是 CLI 的 `EchoRunner`、测试的 `Recorder` 一行都不用改（遵循仓库既有的"公共 trait 用默认方法注入上下文"决策）。只有 `SubAgentPhaseRunner` 覆写了它：把上游产出读进来、把子 agent 正文回传。
+- **只读、按祖先注入**：`UnitContext { upstream: &BTreeMap<String,String> }` 只暴露该 phase **传递祖先**（`WorkflowSpec::ancestors` 沿 edges 反向可达）的 unit 产出，key 为 `"{phase}/{unit}"`。并行的、无依赖的 sibling 一律看不到，分支天然隔离。
+- **零新事件**：上游文本被拼进下游子 agent 的 prompt（`# 上游阶段产出` 标题下），于是 child 自己的 `user/message@1` 就成了数据流的权威留痕——不加 event kind、不动 SCHEMA_VERSION。证据见 [`examples/fixtures/weekly-report-child-compose.jsonl`](../examples/fixtures/weekly-report-child-compose.jsonl)（真实 DeepSeek-V4-Flash：compose child 2201 字符的 prompt 里含 `上游阶段产出` 且引用了 collect 的正文）。
+- **回传给 caller**：新增 `Workflow::run_and_collect` 返回 `Vec<String>` 完成序 + `BTreeMap<String,String>` 全部 unit 产出，`run` 变为它的薄封装（行为不变）。CLI `workflow run --live` 结尾会打印这段 relayed outputs。
+
+实测（默认预算，真实模型）：`collect → [分析 ‖ 安全] barrier → compose` 四个 child 全 `Completed`，compose 正文真正综合了 collect 的主题清单与 analyze 的风险点（"依赖升级已完成兼容性验证、安全补丁已覆盖，但…存在回归与多版本并存"），不再出现"我没有上下文"。单测覆盖：`downstream_phase_receives_upstream_outputs` / `relay_only_flows_to_transitive_ancestors_not_parallel_siblings` / `barrier_upstream_units_all_reach_the_dependent_phase` / `subagent_phase_runner_embeds_upstream_in_child_prompt`。
 
 ## 结论
 
 - 编排三件套（SubAgent / Orchestrator / Workflow）到 tool 层的粘合走通了，四个 Phase 严格按计划收口，无临时 hack、无 breaking schema 变更。
 - 最有价值的一步是 Phase 1 里把 `harness-tools` 从 dev-dep 提升成 prod-dep 并让 `harness-orchestration::tools` 直接实现 `harness_tools::Tool`——这个依赖方向（orchestration → tools → core）从架构上就没错，只是以前没打通。
-- Phase 3 的 `SubAgentPhaseRunner` 让 workflow 从"能演示"升级到"能干活"；Phase 4 端到端跑通"代码仓库周报"的场景（虽然用的是 mock adapter，但整条 child turn 走的是真实 `AgentLoop::run_turn_with`）证明这个 runner 的抽象选得对。
-- 下一步自然延伸：把 workflow spec 变成一等公民的 server resource（`workflow/create` / `workflow/run` RPC），或者补 §33 gate 到 workflow 的默认 phase→task 映射层——但那些超出 M8-A 范围。
+- Phase 3 的 `SubAgentPhaseRunner` 让 workflow 从"能演示"升级到"能干活"；Phase 4 端到端跑通"代码仓库周报"的场景（真实模型下整条 child turn 走的是 `AgentLoop::run_turn_with`）证明这个 runner 的抽象选得对。
+- 真实模型跑出来的三个真问题（子 agent 失败吞错误、step 预算写死、阶段间不传上游产出）已全部修复：错误透传、`max_steps_per_subagent_turn` 配置化、M8-B pipeline relay（`UnitContext` + `run_unit_with_context` + `run_and_collect`），都是非破坏性扩展（0 新 RPC / 0 新 event kind / SCHEMA_VERSION 不变），且都配了单测 + 真实模型端到端复现。
+- 下一步自然延伸：把 workflow spec 变成一等公民的 server resource（`workflow/create` / `workflow/run` RPC）、把 relay 的 `outputs` 也落成事件（如 `workflow/unit-output@1`）以便跨进程 replay、补 §33 gate 到 workflow 的默认 phase→task 映射层——但那些超出 M8-A/M8-B 当前范围。

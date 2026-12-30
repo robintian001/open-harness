@@ -16,8 +16,8 @@
 //! predicate before scheduling a downstream phase, and any [`Workflow::run`]
 //! variant without a check keeps the previous, ungated semantics.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use harness_core::event::payload::{
@@ -170,15 +170,90 @@ impl WorkflowSpec {
         }
         Ok(waves)
     }
+
+    /// Transitive upstream phases of `phase` (everything reachable by walking
+    /// `edges` backwards). Used to decide which accumulated unit outputs a
+    /// phase is allowed to see — a phase never reads a sibling it does not
+    /// depend on, so parallel branches stay isolated (M8-B data flow).
+    pub fn ancestors(&self, phase: &str) -> HashSet<String> {
+        // Reverse adjacency: `to` -> its `from`s.
+        let mut preds: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (from, to) in &self.edges {
+            preds.entry(to.as_str()).or_default().push(from.as_str());
+        }
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&str> = preds.get(phase).cloned().unwrap_or_default();
+        while let Some(p) = stack.pop() {
+            if seen.insert(p.to_string()) {
+                if let Some(next) = preds.get(p) {
+                    stack.extend(next.iter().copied());
+                }
+            }
+        }
+        seen
+    }
 }
 
 /// Supplies the actual work for a phase unit. Implementations fan sub-agents or
 /// run tasks; the graph engine only sequences and records them.
+///
+/// M8-B (pipeline relay): a runner may override
+/// [`PhaseRunner::run_unit_with_context`] to (a) read the *outputs of the phases
+/// it depends on* — handed in as a read-only [`UnitContext`] — and (b) return
+/// its own textual output, which the engine accumulates and feeds to downstream
+/// phases. The default implementation delegates to [`PhaseRunner::run_unit`] and
+/// returns an empty string, so a runner that only sequences (the CLI echo
+/// printer, test recorders) keeps the classic signature untouched.
 #[async_trait]
 pub trait PhaseRunner: Send + Sync {
+    /// Run one unit of a phase; `Err(msg)` fails the workflow. Default
+    /// implementation ignores upstream context and returns no output — override
+    /// [`Self::run_unit_with_context`] for real data flow between phases.
+    async fn run_unit_with_context(
+        &self,
+        phase: &str,
+        unit: &str,
+        ctx: &UnitContext<'_>,
+    ) -> std::result::Result<String, String> {
+        let _ = ctx;
+        self.run_unit(phase, unit).await.map(|()| String::new())
+    }
+
     /// Run one unit of a phase; `Err(msg)` fails the workflow.
     async fn run_unit(&self, phase: &str, unit: &str) -> std::result::Result<(), String>;
 }
+
+/// Read-only view handed to [`PhaseRunner::run_unit_with_context`]: the textual
+/// outputs of units in the phases the current phase transitively depends on,
+/// keyed `"{phase}/{unit}"`. A root phase (no incoming edges) sees none. This is
+/// the §14 phase→phase data-flow channel; it carries no identity of its own and
+/// writes nothing — the durable trace of what a sub-agent saw is the
+/// `user/message@1` on its own child session (the runner embeds these outputs in
+/// the prompt it sends).
+#[derive(Debug, Clone, Copy)]
+pub struct UnitContext<'a> {
+    pub upstream: &'a BTreeMap<String, String>,
+}
+
+impl<'a> UnitContext<'a> {
+    /// A context with no upstream (used by the `run_unit` convenience path).
+    pub fn empty() -> UnitContext<'static> {
+        static NONE: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+        UnitContext {
+            upstream: NONE.get_or_init(BTreeMap::new),
+        }
+    }
+
+    /// True when this phase has no upstream outputs to build on.
+    pub fn is_empty(&self) -> bool {
+        self.upstream.is_empty()
+    }
+}
+
+/// Per-run accumulator of unit outputs, shared across the tasks of one wave and
+/// read by later waves. `std::sync::Mutex` is enough: it is only ever held for
+/// the O(1) snapshot / insert, never across an `.await`.
+type SharedOutputs = Arc<Mutex<BTreeMap<String, String>>>;
 
 /// Runs a [`WorkflowSpec`] against a session, emitting the phase lifecycle events.
 pub struct Workflow {
@@ -193,79 +268,38 @@ impl Workflow {
 
     /// Execute the graph; returns completed phase names in finishing order. A
     /// failing unit aborts the run (the wave's remaining tasks are cancelled).
+    ///
+    /// Behaves exactly as before M8-B for runners that ignore context; to also
+    /// read the accumulated per-unit outputs (the pipeline relay product), call
+    /// [`Self::run_and_collect`].
     pub async fn run(
         &self,
         session: &Arc<Session>,
         runner: Arc<dyn PhaseRunner>,
     ) -> Result<Vec<String>> {
+        self.run_and_collect(session, runner).await.map(|(c, _)| c)
+    }
+
+    /// Execute the graph and additionally return the per-unit outputs the runner
+    /// produced, keyed `"{phase}/{unit}"`. Downstream phases receive a phase's
+    /// transitive-upstream slice of this map through [`UnitContext`], so the
+    /// final stage's product (e.g. a `compose` phase's report) is readable here.
+    pub async fn run_and_collect(
+        &self,
+        session: &Arc<Session>,
+        runner: Arc<dyn PhaseRunner>,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
         let waves = self.spec.waves()?;
+        let outputs: SharedOutputs = Arc::new(Mutex::new(BTreeMap::new()));
         let mut completed = Vec::new();
         for wave in waves {
-            let mut set = JoinSet::new();
-            for name in wave {
-                let phase = self
-                    .spec
-                    .get(&name)
-                    .expect("wave phases come from spec")
-                    .clone();
-                let session = session.clone();
-                let runner = runner.clone();
-                let wf = self.id;
-                set.spawn(async move {
-                    Self::record(&session, wf, &phase.name, PhaseStatus::Start).await?;
-                    let res = match phase.kind {
-                        PhaseKind::Pipeline => {
-                            let mut r = Ok(());
-                            for u in &phase.units {
-                                if let Err(e) = runner.run_unit(&phase.name, u).await {
-                                    r = Err(e);
-                                    break;
-                                }
-                            }
-                            r
-                        }
-                        PhaseKind::Barrier => {
-                            let mut inner = JoinSet::new();
-                            for u in phase.units.clone() {
-                                let runner = runner.clone();
-                                let pn = phase.name.clone();
-                                inner.spawn(async move { runner.run_unit(&pn, &u).await });
-                            }
-                            let mut r = Ok(());
-                            while let Some(j) = inner.join_next().await {
-                                match j {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(e)) => {
-                                        if r.is_ok() {
-                                            r = Err(e);
-                                        }
-                                        // Abort remaining barrier units.
-                                        inner.shutdown().await;
-                                        break;
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            r
-                        }
-                    };
-                    // Record the end even on failure, then surface the error.
-                    Self::record(&session, wf, &phase.name, PhaseStatus::End).await?;
-                    res.map(|_| phase.name)
-                });
-            }
-            while let Some(j) = set.join_next().await {
-                match j {
-                    Ok(Ok(name)) => completed.push(name),
-                    Ok(Err(e)) => {
-                        set.shutdown().await;
-                        return Err(OrchestrationError::Other(e));
-                    }
-                    Err(_) => {}
-                }
-            }
+            let done = self
+                .run_wave(session, &wave, runner.clone(), &outputs)
+                .await?;
+            completed.extend(done);
         }
-        Ok(completed)
+        let snapshot = outputs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok((completed, snapshot))
     }
 
     async fn record(
@@ -313,6 +347,7 @@ impl Workflow {
         gate_check: GateCheck,
     ) -> Result<Vec<String>> {
         let waves = self.spec.waves()?;
+        let outputs: SharedOutputs = Arc::new(Mutex::new(BTreeMap::new()));
         let mut completed: HashSet<String> = HashSet::new();
         let mut order = Vec::new();
         for wave in waves {
@@ -340,7 +375,9 @@ impl Workflow {
                     }
                 }
             }
-            let done = self.run_wave(session, &wave, runner.clone()).await?;
+            let done = self
+                .run_wave(session, &wave, runner.clone(), &outputs)
+                .await?;
             for d in &done {
                 completed.insert(d.clone());
                 order.push(d.clone());
@@ -350,13 +387,21 @@ impl Workflow {
     }
 
     /// One wave: every listed phase runs concurrently, each phase runs its
-    /// units per its kind. Factored out so `run` and `run_with_gate_check`
-    /// share the exact scheduling semantics.
+    /// units per its kind. Factored out so `run_and_collect` and
+    /// `run_with_gate_check` share the exact scheduling semantics.
+    ///
+    /// M8-B (pipeline relay): before a phase dispatches its units it snapshots
+    /// the accumulated outputs of its *transitive-upstream* phases and hands
+    /// them to [`PhaseRunner::run_unit_with_context`]; each unit's returned text
+    /// is recorded under `"{phase}/{unit}"` for downstream phases. A runner that
+    /// ignores context returns `""`, so nothing is relayed and behaviour matches
+    /// pre-M8-B exactly.
     async fn run_wave(
         &self,
         session: &Arc<Session>,
         wave: &[String],
         runner: Arc<dyn PhaseRunner>,
+        outputs: &SharedOutputs,
     ) -> Result<Vec<String>> {
         let mut set = JoinSet::new();
         for name in wave {
@@ -368,15 +413,40 @@ impl Workflow {
             let session = session.clone();
             let runner = runner.clone();
             let wf = self.id;
+            let outputs = outputs.clone();
+            // Ancestors are fixed for the whole run; resolve them once here so
+            // the phase only ever sees a branch it actually depends on.
+            let ancestors = self.spec.ancestors(&phase.name);
             set.spawn(async move {
                 Self::record(&session, wf, &phase.name, PhaseStatus::Start).await?;
+                // Snapshot upstream outputs (all from earlier waves, already
+                // settled). Hold the shared lock only for the copy, never across
+                // an await.
+                let upstream: BTreeMap<String, String> = {
+                    let all = outputs.lock().unwrap_or_else(|e| e.into_inner());
+                    all.iter()
+                        .filter(|(k, _)| {
+                            k.split('/')
+                                .next()
+                                .map(|p| ancestors.contains(p))
+                                .unwrap_or(false)
+                        })
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                };
+                let ctx = UnitContext {
+                    upstream: &upstream,
+                };
                 let res = match phase.kind {
                     PhaseKind::Pipeline => {
                         let mut r = Ok(());
                         for u in &phase.units {
-                            if let Err(e) = runner.run_unit(&phase.name, u).await {
-                                r = Err(e);
-                                break;
+                            match runner.run_unit_with_context(&phase.name, u, &ctx).await {
+                                Ok(text) => record_output(&outputs, &phase.name, u, text),
+                                Err(e) => {
+                                    r = Err(e);
+                                    break;
+                                }
                             }
                         }
                         r
@@ -386,7 +456,16 @@ impl Workflow {
                         for u in phase.units.clone() {
                             let runner = runner.clone();
                             let pn = phase.name.clone();
-                            inner.spawn(async move { runner.run_unit(&pn, &u).await });
+                            let outputs = outputs.clone();
+                            let upstream = upstream.clone();
+                            inner.spawn(async move {
+                                let ctx = UnitContext {
+                                    upstream: &upstream,
+                                };
+                                let text = runner.run_unit_with_context(&pn, &u, &ctx).await?;
+                                record_output(&outputs, &pn, &u, text);
+                                Ok(())
+                            });
                         }
                         let mut r = Ok(());
                         while let Some(j) = inner.join_next().await {
@@ -424,13 +503,31 @@ impl Workflow {
     }
 }
 
+/// Record one unit's output under `"{phase}/{unit}"`. The lock is held only for
+/// the insert (never across an await); a poisoned mutex falls back to its inner
+/// map so one panicking unit cannot wedge the rest of the run.
+fn record_output(outputs: &SharedOutputs, phase: &str, unit: &str, text: String) {
+    outputs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(format!("{phase}/{unit}"), text);
+}
+
 /// A [`PhaseRunner`] whose unit execution *is* a sub-agent turn. The unit
-/// string is fed verbatim as the sub-agent's task prompt; the phase name is
-/// prefixed so the child's `user_message` shows which stage dispatched it.
+/// string is fed as the sub-agent's task prompt with the phase name prefixed
+/// (`[{phase}] {unit}`) so the child's `user/message@1` shows which stage
+/// dispatched it.
 ///
-/// The `subagent/result@1` event written by the coordinator is the durable
-/// record; on `Failed` / `Cancelled` the runner returns `Err(msg)` so
-/// `Workflow::run` aborts the wave rather than pretending the phase passed.
+/// M8-B (pipeline relay): when a phase depends on earlier phases, their
+/// accumulated unit outputs are appended under a `# 上游阶段产出` heading, so a
+/// downstream sub-agent answers *from* the upstream work rather than guessing
+/// (the gap that surfaced in `docs/orchestration-m8a-usage.md` §卡了的地方.7).
+/// Embedding them in the prompt keeps the data flow durable for free: the
+/// child's own `user/message@1` event now records exactly what it was fed — no
+/// new event kind. On `Completed` the runner returns the child's output text so
+/// the engine can relay it onward; on `Failed` / `Cancelled` it returns
+/// `Err(msg)` so `Workflow::run` aborts the wave rather than pretending the
+/// phase passed.
 pub struct SubAgentPhaseRunner {
     coordinator: Arc<SubAgentCoordinator>,
     cancel: CancellationToken,
@@ -445,17 +542,44 @@ impl SubAgentPhaseRunner {
     }
 }
 
+/// Compose a sub-agent prompt: the phase-prefixed unit brief, plus (when this
+/// phase has upstream dependencies) their recorded outputs under a factual
+/// "do not fabricate" heading. Keys sort deterministically (BTreeMap).
+fn build_prompt(phase: &str, unit: &str, ctx: &UnitContext<'_>) -> String {
+    let mut prompt = format!("[{phase}] {unit}");
+    if !ctx.upstream.is_empty() {
+        prompt.push_str("\n\n# 上游阶段产出（仅作事实依据，缺失处不要编造）");
+        for (key, text) in ctx.upstream.iter() {
+            prompt.push_str(&format!("\n\n## {key}\n{text}"));
+        }
+    }
+    prompt
+}
+
 #[async_trait]
 impl PhaseRunner for SubAgentPhaseRunner {
     async fn run_unit(&self, phase: &str, unit: &str) -> std::result::Result<(), String> {
-        let prompt = format!("[{phase}] {unit}");
+        // Convenience path: no upstream. Delegates to the context-aware method
+        // so a caller that invokes `run_unit` directly still runs a real turn.
+        self.run_unit_with_context(phase, unit, &UnitContext::empty())
+            .await
+            .map(|_| ())
+    }
+
+    async fn run_unit_with_context(
+        &self,
+        phase: &str,
+        unit: &str,
+        ctx: &UnitContext<'_>,
+    ) -> std::result::Result<String, String> {
+        let prompt = build_prompt(phase, unit, ctx);
         let result = self
             .coordinator
             .spawn(AgentId::new(), &prompt, &self.cancel)
             .await
             .map_err(|e| e.to_string())?;
         match result.status {
-            SubagentStatus::Completed => Ok(()),
+            SubagentStatus::Completed => Ok(result.output),
             SubagentStatus::Failed => Err(format!(
                 "subagent {} failed: {}",
                 result.subagent_id, result.output

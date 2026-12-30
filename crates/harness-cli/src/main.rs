@@ -1078,8 +1078,8 @@ async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
     } else {
         Arc::new(EchoRunner)
     };
-    let completed = wf
-        .run(&session, runner)
+    let (completed, outputs) = wf
+        .run_and_collect(&session, runner)
         .await
         .map_err(|e| CoreError::Config(e.to_string()))?;
     println!("workflow completed phases: {completed:?}");
@@ -1087,6 +1087,18 @@ async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
     for ev in session.read_all().await? {
         if let harness_core::EventPayload::WorkflowPhase(p) = &ev.payload {
             println!("  parent {} {} {:?}", ev.payload.kind(), p.phase, p.status);
+        }
+    }
+    // M8-B --live: `run_and_collect` hands back each unit's captured output, and
+    // the engine already fed a phase's transitive-upstream slice into its
+    // sub-agents' prompts (see `SubAgentPhaseRunner`). Printing the map shows
+    // the pipeline relay end-to-end — e.g. the `compose` report built on the
+    // `collect` output, not invented from the unit label alone.
+    if live && !outputs.is_empty() {
+        println!("  relayed unit outputs (phase/unit → text):");
+        for (k, v) in &outputs {
+            let preview: String = v.chars().take(120).collect::<String>().replace('\n', " ");
+            println!("    {k} → {} chars: {preview}", v.chars().count());
         }
     }
     // M8-A --live: children are opened against the same manager; walking
