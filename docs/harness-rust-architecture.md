@@ -1196,6 +1196,12 @@ pub struct HarnessConfig {
     //   8，现改为由此配置驱动（`--set llm.max_steps_per_turn=N` 或
     //   HARNESS_LLM__MAX_STEPS_PER_TURN），默认值不变故对现网零影响。编排内子 agent
     //   另用 [orchestration] max_steps_per_subagent_turn（见 7/16）。
+    //   末轮强制收口（见 4/22）：AgentLoop 不再把「撞预算＝空手 1006」。到达本回合
+    //   允许的最后一步时，引擎改为发起一次「不带任何工具」的 LLM 调用并追加一条
+    //   user 指令（FINAL_SYNTHESIS_DIRECTIVE），模型无工具可调，只能基于已看到的
+    //   工具结果写出正文，turn 遂以 Completed 收场——把「整仓 review 一路探查、撞
+    //   1006 却 0 报告」变成「尽力交出一份报告」。指令只进临时请求 messages，
+    //   不进 history/事件，故 0 新 kind / 0 新 RPC / 0 DDL；未撞上限的正常回合不受影响。
     pub sandbox: SandboxConfig,        // 后端选择（见 5.2）
     pub plugins: Vec<PluginConfig>,    // 插件包 + 能力声明（见 5.3、30）
     pub update: UpdateConfig,          // 见 11

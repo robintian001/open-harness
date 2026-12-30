@@ -160,6 +160,25 @@ pub enum TurnUpdate {
 /// rather than growing memory without bound.
 const UPDATE_BUFFER: usize = 256;
 
+/// Directive handed to the model on the *last* budgeted step, when the loop
+/// switches to a tool-less call. A bare ReAct loop with a weak model otherwise
+/// burns the whole step budget exploring and ends on `BUDGET_EXCEEDED` (1006)
+/// without ever writing a reply — observed in a real `chat … "review the whole
+/// project"` run that produced zero report. Reserving the final step for a
+/// forced synthesis turns that failure into a best-effort answer: with no tools
+/// to call, the only way the loop can end that step is by emitting text.
+///
+/// This changes no wire surface: no new event kind / RPC / schema. The directive
+/// rides only on the transient LLM request (`messages`), never on `history`, so
+/// `request/context` records and replay are unaffected.
+const FINAL_SYNTHESIS_DIRECTIVE: &str = concat!(
+    "[step budget reached] You have used every tool step allowed for this turn and ",
+    "no tools are available now. Do NOT request any further tool calls. Using only ",
+    "what you have already gathered above, write your complete final answer for the ",
+    "user right now. If your findings are incomplete, state what is missing and ",
+    "still give your best assessment. Answer in the user's language.",
+);
+
 /// How [`AgentLoop::run_turn_with`] should drive one turn.
 ///
 /// Every field is optional: the default is a silent, uncancellable turn with no
@@ -1077,6 +1096,11 @@ impl AgentLoop {
                 break;
             }
 
+            // This is the last step the budget allows: reserve it for a forced,
+            // tool-less synthesis so the turn closes on a written answer rather
+            // than an empty `BUDGET_EXCEEDED` (see [`FINAL_SYNTHESIS_DIRECTIVE`]).
+            let final_step = step_count == self.max_steps_per_turn;
+
             if !compacted {
                 // §18: the compaction segment is its own span, so a fold that ate
                 // 8k tokens is visible next to the step it shortened.
@@ -1159,8 +1183,16 @@ impl AgentLoop {
             // cancellation request (§7-2). Every attempt that did not yield the
             // answer is recorded as `assistant/attempt@1`, so a retry or a
             // crash leaves a trace instead of an invented message.
-            let messages = self.build_messages(&history);
-            let tools = self.tools.tool_specs();
+            // On the final step, withhold every tool and append the synthesis
+            // directive: with no tools offered, the model can only answer in text,
+            // and the empty `tool_refs` below ends the turn on `final_text`.
+            let (messages, tools) = if final_step {
+                let mut m = self.build_messages(&history);
+                m.push(ChatMessage::user(FINAL_SYNTHESIS_DIRECTIVE));
+                (m, Vec::new())
+            } else {
+                (self.build_messages(&history), self.tools.tool_specs())
+            };
             let mut req = ChatRequest::new(self.model.clone(), messages, tools);
             req.max_tokens = self.max_tokens;
 
@@ -2505,6 +2537,84 @@ mod tests {
         assert!(
             err.map(|e| e.message.contains("(1)")).unwrap_or(false),
             "the configured cap shows up in the message"
+        );
+    }
+
+    /// An adapter that keeps calling tools for as long as any are offered, and
+    /// only writes a text answer once the request carries no tools — a stand-in
+    /// for the weak model that, in the real `review the whole project` run,
+    /// explored until `BUDGET_EXCEEDED` and never produced a report. It lets us
+    /// prove the reserved-final-step synthesis: the loop must withhold tools on
+    /// the last step, so the model's only move is to answer, and the turn closes
+    /// on that answer instead of the budget error.
+    struct ObedientUntilToolless;
+    #[async_trait]
+    impl LlmAdapter for ObedientUntilToolless {
+        fn name(&self) -> &'static str {
+            "obedient"
+        }
+        async fn chat_stream(
+            &self,
+            req: ChatRequest,
+        ) -> Result<crate::llm::ChunkStream<'static>, LlmError> {
+            let turn = if req.tools.is_empty() {
+                assert!(
+                    req.messages.last().is_some_and(|m| m
+                        .content
+                        .as_text()
+                        .unwrap_or_default()
+                        .contains("step budget reached")),
+                    "the tool-less final request must carry the synthesis directive"
+                );
+                vec![
+                    ChatChunk::TextDelta("SYNTHESIZED REPORT".into()),
+                    ChatChunk::Done,
+                ]
+            } else {
+                let id = ToolCallId::new();
+                vec![
+                    ChatChunk::ToolCallStart {
+                        tool_call_id: id,
+                        name: "fs.read".into(),
+                    },
+                    ChatChunk::ToolCallArgsDelta {
+                        tool_call_id: id,
+                        delta: "{\"path\":\"x.txt\"}".into(),
+                    },
+                    ChatChunk::ToolCallEnd { tool_call_id: id },
+                    ChatChunk::Done,
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(turn.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reserved_final_step_forces_a_report_instead_of_the_budget_error() {
+        let session = session().await;
+        let llm = Arc::new(ObedientUntilToolless);
+        let cfg = LlmConfig {
+            max_steps_per_turn: 3,
+            ..LlmConfig::default()
+        };
+        let loop_engine = AgentLoop::new(llm, Arc::new(FixedTools), &cfg);
+        let out = loop_engine
+            .run_turn(&session, "review the whole project")
+            .await
+            .unwrap();
+        // Steps 1-2 offered tools (the model explored); step 3 was reserved as a
+        // tool-less synthesis, so the model answered and the turn completed on a
+        // report — the outcome the bare loop failed to reach at 1006.
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.final_text, "SYNTHESIZED REPORT");
+        assert!(
+            !out.events.iter().any(|e| matches!(
+                &e.payload,
+                EventPayload::TurnEnd(p)
+                    if p.error.as_ref().map(|x| x.code)
+                        == Some(crate::error::codes::BUDGET_EXCEEDED)
+            )),
+            "the budget error must not fire once the final step forces synthesis"
         );
     }
 
