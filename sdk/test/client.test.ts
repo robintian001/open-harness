@@ -272,9 +272,12 @@ describe("event kind surface (§17.2/§17.3, M6 PR-C + PR-D + PR-E)", () => {
     expect(EVENT_KINDS).toContain("update/apply@1");
     expect(EVENT_KINDS).toContain("update/abort@1");
     expect(EVENT_KINDS).toContain("update/rollback@1");
+    // §17.3 (M8-B): a workflow unit's relayed output — the durable copy of the
+    // in-memory `{phase}/{unit}` map a downstream phase consumes.
+    expect(EVENT_KINDS).toContain("workflow/unit-output@1");
     // The list mirrors `EventPayload::KINDS` in harness-core — §36.4 diffs the two
     // files, and the count is the early warning for a kind added on one side only.
-    expect(EVENT_KINDS).toHaveLength(37);
+    expect(EVENT_KINDS).toHaveLength(38);
     expect(new Set(EVENT_KINDS).size).toBe(EVENT_KINDS.length);
   });
 });

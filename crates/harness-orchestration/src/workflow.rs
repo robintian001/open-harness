@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use harness_core::event::payload::{
-    EventPayload, PhaseStatus, SubagentStatus, WorkflowPhasePayload,
+    EventPayload, PhaseStatus, SubagentStatus, UnitOutputPayload, WorkflowPhasePayload,
 };
 use harness_core::gate::GateLevel;
 use harness_core::ids::{AgentId, WorkflowId};
@@ -555,7 +555,15 @@ impl Workflow {
                         let mut r = Ok(());
                         for u in &phase.units {
                             match runner.run_unit_with_context(&phase.name, u, &ctx).await {
-                                Ok(text) => record_output(&outputs, &phase.name, u, text),
+                                Ok(text) => {
+                                    if let Err(e) =
+                                        record_output(&session, wf, &outputs, &phase.name, u, text)
+                                            .await
+                                    {
+                                        r = Err(e);
+                                        break;
+                                    }
+                                }
                                 Err(e) => {
                                     r = Err(e);
                                     break;
@@ -571,12 +579,13 @@ impl Workflow {
                             let pn = phase.name.clone();
                             let outputs = outputs.clone();
                             let upstream = upstream.clone();
+                            let session = session.clone();
                             inner.spawn(async move {
                                 let ctx = UnitContext {
                                     upstream: &upstream,
                                 };
                                 let text = runner.run_unit_with_context(&pn, &u, &ctx).await?;
-                                record_output(&outputs, &pn, &u, text);
+                                record_output(&session, wf, &outputs, &pn, &u, text).await?;
                                 Ok(())
                             });
                         }
@@ -616,14 +625,38 @@ impl Workflow {
     }
 }
 
-/// Record one unit's output under `"{phase}/{unit}"`. The lock is held only for
-/// the insert (never across an await); a poisoned mutex falls back to its inner
-/// map so one panicking unit cannot wedge the rest of the run.
-fn record_output(outputs: &SharedOutputs, phase: &str, unit: &str, text: String) {
+/// Record one unit's output under `"{phase}/{unit}"` and, when the text is
+/// non-empty, persist it as a `workflow/unit-output@1` event so the M8-B relay
+/// survives beyond this process (§17.3): the in-memory map is per-run, the event
+/// is the durable copy a replay or another host can rebuild the relay from. A
+/// sequencing-only runner returns `""`, so nothing is written and its log stays
+/// exactly as sparse as before. The session append happens *before* taking the
+/// shared lock, so no lock is ever held across an await; a poisoned mutex falls
+/// back to its inner map so one panicking unit cannot wedge the rest of the run.
+async fn record_output(
+    session: &Arc<Session>,
+    wf: WorkflowId,
+    outputs: &SharedOutputs,
+    phase: &str,
+    unit: &str,
+    text: String,
+) -> std::result::Result<(), String> {
+    if !text.is_empty() {
+        session
+            .append(EventPayload::UnitOutput(UnitOutputPayload {
+                workflow_id: wf,
+                phase: phase.to_string(),
+                unit: unit.to_string(),
+                text: text.clone(),
+            }))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     outputs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(format!("{phase}/{unit}"), text);
+    Ok(())
 }
 
 /// A [`PhaseRunner`] whose unit execution *is* a sub-agent turn. The unit

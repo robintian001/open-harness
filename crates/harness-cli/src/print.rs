@@ -171,6 +171,13 @@ fn summarize(payload: &EventPayload) -> String {
             "workflow/phase@1    wf={} phase={} {:?}",
             p.workflow_id, p.phase, p.status
         ),
+        EventPayload::UnitOutput(p) => format!(
+            "workflow/unit-output@1 wf={} {}/{} chars={}",
+            p.workflow_id,
+            p.phase,
+            p.unit,
+            p.text.chars().count()
+        ),
         EventPayload::TaskState(p) => format!(
             "task/state@1        task={} {:?}->{:?}",
             p.task_id, p.from, p.to

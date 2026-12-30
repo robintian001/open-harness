@@ -22,7 +22,7 @@ four event kinds, filesystem discoverer, AgentLoop injection + `SkillTool`, the
 `skill/*` RPC group + SDK + CLI + install channel), and C wrapped up (`audit/*`
 wire read surface, the Web UI Skills panel, the version settlement). See the
 "What M7 added" section below and §36 in `docs/harness-rust-architecture.md`
-for the code-as-truth ledger (42 registered RPC methods, 37 event kinds,
+for the code-as-truth ledger (42 registered RPC methods, 38 event kinds,
 `SCHEMA_VERSION` 14, 14 crates).
 
 The prior milestone **M6** (protocol-surface close-out, `0.6.0`).
@@ -579,10 +579,19 @@ in this repo on top of `0.7.0`:
   [`examples/fixtures/`](examples/fixtures/); design notes and API feel are in
   [`docs/orchestration-m8a-usage.md`](docs/orchestration-m8a-usage.md).
 
-The event-sourcing invariants stay intact — no new RPC method, no new
-`EventPayload` kind, `SCHEMA_VERSION` unchanged. Every new capability reuses the
-already-shipped `workflow/phase@1`, `subagent/spawn@1`, `subagent/result@1`,
-`task/state@1`, `tool/call@1` / `tool/result@1` frames.
+M8-A kept the event-sourcing invariants intact — no new RPC method, no new
+`EventPayload` kind, `SCHEMA_VERSION` unchanged — reusing the already-shipped
+`workflow/phase@1`, `subagent/spawn@1`, `subagent/result@1`, `task/state@1`,
+`tool/call@1` / `tool/result@1` frames.
+
+M8-B (pipeline relay) still adds no RPC method and no DDL, so `SCHEMA_VERSION`
+stays 14, but it introduces exactly one new event kind, `workflow/unit-output@1`:
+the durable copy of the per-unit relay text a downstream phase consumes (the
+in-memory `{phase}/{unit}` output map, written as an event only when a unit's
+output is non-empty). It is a plain append on the existing `events` table (the
+`kind` column is free-form text), so replay/export hosts read it without a
+migration — the §17.4 chain derives its row automatically from
+`EventPayload::KINDS`.
 
 ## What comes next (M8+)
 

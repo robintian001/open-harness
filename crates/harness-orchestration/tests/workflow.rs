@@ -456,6 +456,96 @@ async fn downstream_phase_receives_upstream_outputs() {
     );
 }
 
+/// M8-B: every non-empty unit output is *also* written as a
+/// `workflow/unit-output@1` event on the workflow session, so the relay survives
+/// beyond the per-process map (a replay or another host can rebuild it). The
+/// event text is the full output and matches what the collected map holds.
+#[tokio::test]
+async fn unit_output_events_persist_relay_on_workflow_session() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("collect", PhaseKind::Pipeline).with_units(["u1", "u2"]));
+    spec.phase(Phase::new("compose", PhaseKind::Barrier).with_units(["c1"]));
+    spec.edge("collect", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let (completed, outputs) = wf
+        .run_and_collect(&sess, Arc::new(RelayRunner { seen }))
+        .await
+        .unwrap();
+    assert_eq!(completed, vec!["collect".to_string(), "compose".into()]);
+
+    let events = sess.read_all().await.unwrap();
+    let mut written: Vec<(String, String, String)> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::UnitOutput(p) => {
+                assert_eq!(p.workflow_id, wf.id, "event names its workflow");
+                Some((p.phase.clone(), p.unit.clone(), p.text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    written.sort();
+    assert_eq!(
+        written,
+        vec![
+            (
+                "collect".to_string(),
+                "u1".into(),
+                "collect::u1-output".into()
+            ),
+            ("collect".into(), "u2".into(), "collect::u2-output".into()),
+            ("compose".into(), "c1".into(), "compose::c1-output".into()),
+        ],
+        "every non-empty unit output (pipeline + barrier) is persisted"
+    );
+
+    // The durable event text equals the in-memory relay text — same full string.
+    for (phase, unit, text) in &written {
+        assert_eq!(
+            outputs.get(&format!("{phase}/{unit}")).map(String::as_str),
+            Some(text.as_str()),
+            "event and map agree"
+        );
+    }
+}
+
+/// A runner that only sequences (the classic `run_unit` path returning empty
+/// text) writes no `workflow/unit-output@1`: the log stays as sparse as it was
+/// before the durable relay, so pure-sequencing hosts see no new frames.
+#[tokio::test]
+async fn sequencing_only_runner_writes_no_unit_output_event() {
+    let sess = session().await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("a", PhaseKind::Pipeline).with_units(["x"]));
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let done = wf
+        .run(&sess, Arc::new(Recorder { log: log.clone() }))
+        .await
+        .unwrap();
+    assert_eq!(done, vec!["a".to_string()]);
+
+    let events = sess.read_all().await.unwrap();
+    let unit_events = events
+        .iter()
+        .filter(|e| matches!(&e.payload, EventPayload::UnitOutput(_)))
+        .count();
+    assert_eq!(
+        unit_events, 0,
+        "an empty-output runner must not write relay events"
+    );
+    // The phase start/end pair is still recorded, unchanged.
+    let phase_events = events
+        .iter()
+        .filter(|e| matches!(&e.payload, EventPayload::WorkflowPhase(_)))
+        .count();
+    assert_eq!(phase_events, 2);
+}
+
 #[tokio::test]
 async fn relay_only_flows_to_transitive_ancestors_not_parallel_siblings() {
     let sess = session().await;

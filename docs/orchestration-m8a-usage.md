@@ -21,6 +21,8 @@
 
 M8-A 引入了三个新工具 + 一个 `SubAgentPhaseRunner`，但 42 RPC / 37 event kind / `SCHEMA_VERSION`（`MIGRATIONS.len()` 动态）三个不变量一条没改——`workflow/phase@1` / `subagent/spawn@1` / `subagent/result@1` / `task/state@1` / `tool/call@1` 早就存在。这意味着任何已经在做事件回放的 host（`session export` / `replay` / snapshot）不需要跟进。
 
+（后续 M8-B 的 pipeline relay 落盘打破了「0 新 kind」这一条，但只加**一个** `workflow/unit-output@1`，且不动 DDL：`events.kind` 是自由文本列，`SCHEMA_VERSION` 仍是 14、RPC 仍 42；§17.4 迁移表按 `EventPayload::KINDS` 派生，新 kind 自动获得 `pending:None` 的行。旧 host 仍能读该日志——未识别的 kind 不致命。kind 计数 37 → 38。）
+
 写代码时的具体感受：Phase 1 的 `SpawnAgentTool` 从头到尾只有 ~50 行胶水，`#[async_trait] impl Tool for ...` 直接把 `SubAgentCoordinator::spawn` 的结果 `ToolOutput::text` 出来，不用设计 wire format、不用加 handler。
 
 **2. `Tool` trait 是"薄适配器"的最佳抽象**

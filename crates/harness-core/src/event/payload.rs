@@ -429,6 +429,22 @@ pub struct WorkflowPhasePayload {
     pub status: PhaseStatus,
 }
 
+/// `workflow/unit-output@1` (§17.3, M8-B): one workflow unit produced the relay
+/// text a downstream phase consumes. The in-memory `{phase}/{unit}` output map
+/// the engine relays through is per-run and process-local; writing each non-empty
+/// unit output as an event makes that same data durable, so a replay or a
+/// different host can rebuild the relay instead of only seeing the phase
+/// `start`/`end` bookkeeping. `text` is the full output (the prompt-side budget
+/// in `build_prompt` trims only what a child is fed, never what is recorded).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct UnitOutputPayload {
+    pub workflow_id: WorkflowId,
+    pub phase: String,
+    pub unit: String,
+    pub text: String,
+}
+
 /// Task lifecycle states (§14.2). `snake_case` on the wire.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -867,6 +883,8 @@ pub enum EventPayload {
     TeamAssign(TeamAssignPayload),
     #[serde(rename = "workflow/phase@1")]
     WorkflowPhase(WorkflowPhasePayload),
+    #[serde(rename = "workflow/unit-output@1")]
+    UnitOutput(UnitOutputPayload),
     #[serde(rename = "task/state@1")]
     TaskState(TaskStatePayload),
     #[serde(rename = "intent/version@1")]
@@ -937,6 +955,7 @@ impl EventPayload {
         "subagent/result@1",
         "team/assign@1",
         "workflow/phase@1",
+        "workflow/unit-output@1",
         "task/state@1",
         "intent/version@1",
         "checkpoint/hit@1",
@@ -981,6 +1000,7 @@ impl EventPayload {
             EventPayload::SubagentResult(_) => "subagent/result@1",
             EventPayload::TeamAssign(_) => "team/assign@1",
             EventPayload::WorkflowPhase(_) => "workflow/phase@1",
+            EventPayload::UnitOutput(_) => "workflow/unit-output@1",
             EventPayload::TaskState(_) => "task/state@1",
             EventPayload::IntentVersioned(_) => "intent/version@1",
             EventPayload::CheckpointHit(_) => "checkpoint/hit@1",
@@ -1071,6 +1091,19 @@ mod tests {
                 status: PhaseStatus::Start,
             }),
             "workflow/phase@1",
+        );
+    }
+
+    #[test]
+    fn unit_output_roundtrips() {
+        roundtrip_kind(
+            EventPayload::UnitOutput(UnitOutputPayload {
+                workflow_id: WorkflowId::new(),
+                phase: "collect".into(),
+                unit: "fetch".into(),
+                text: "weekly notes".into(),
+            }),
+            "workflow/unit-output@1",
         );
     }
 

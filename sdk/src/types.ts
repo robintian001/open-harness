@@ -121,6 +121,9 @@ export const EVENT_KINDS = [
   "subagent/result@1",
   "team/assign@1",
   "workflow/phase@1",
+  // §17.3 (M8-B): a workflow unit's relayed output, the durable copy of the
+  // in-memory `{phase}/{unit}` map a downstream phase consumes.
+  "workflow/unit-output@1",
   "task/state@1",
   "intent/version@1",
   "checkpoint/hit@1",
