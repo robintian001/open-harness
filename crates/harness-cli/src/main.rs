@@ -49,6 +49,43 @@ use tokio_util::sync::CancellationToken;
 
 mod print;
 
+/// §7 chat-path behavioral scaffold.
+///
+/// The agent loop runs bare unless a host hands it a prompt (`AgentLoop::new`
+/// leaves `system_prompt: None`). A real `chat … "review the whole project"`
+/// run showed the cost: with no standing instructions the model dumped the repo
+/// root recursively, wandered into `.git`, and read whole files instead of
+/// grepping — inflating a single turn past 700k input tokens.
+///
+/// This prompt is a soft nudge toward better tool economy (prefer grep + a
+/// bounded `max_bytes`, stay out of vcs/runtime internals, don't run recursive
+/// `fs.list` on the root). It is guidance only: no new tool / RPC / event kind /
+/// schema surface, and it does not alter the scripted `Mock` turns. Note it does
+/// NOT guarantee the model stops to write — a weak model can still ignore the
+/// wording. The hard "always end on a report" guarantee lives in the loop
+/// itself (`AgentLoop`'s reserved final step, `FINAL_SYNTHESIS_DIRECTIVE` in
+/// harness-core), not in this text. Promoting it to config, or extending it to
+/// the `harness-server` path, is a separate call once it earns its keep.
+const CHAT_SYSTEM_PROMPT: &str = concat!(
+    "You are an autonomous coding agent working on a local workspace through a ",
+    "small set of file tools: fs.read, fs.write, fs.list, fs.grep.\n\n",
+    "Work efficiently:\n",
+    "- Prefer fs.grep and targeted fs.read (pass a small max_bytes) over reading ",
+    "whole files or dumping entire trees. Do not run recursive fs.list on the repo ",
+    "root.\n",
+    "- Stay out of version-control and runtime internals (.git, target, ",
+    "node_modules, dist, .harness, logs) unless the task is explicitly about them.\n\n",
+    "Manage your step budget:\n",
+    "- You have only a limited number of tool steps this turn. Gather just what ",
+    "you need, then STOP exploring and write the real answer in this same turn. ",
+    "Never spend the whole budget reading and finish without producing the reply.\n\n",
+    "Deliver quality:\n",
+    "- Synthesize and prioritize; a report must judge and connect findings, not ",
+    "just list file names.\n",
+    "- Be concrete and cite specific paths and symbols.\n",
+    "- Answer in the user's language.",
+);
+
 #[derive(Parser)]
 #[command(
     name = "harness-cli",
@@ -588,6 +625,12 @@ async fn run(cli: Cli, cfg: HarnessConfig, registry: SharedRegistry) -> Result<(
             let loop_engine = Arc::new(
                 wiring
                     .apply_to(AgentLoop::new(adapter, invoker, &cfg.llm))
+                    // §7: give the otherwise-bare chat loop a behavioral scaffold
+                    // nudging better tool economy (grep over tree dumps, bounded
+                    // reads, stay out of vcs/runtime internals). The hard
+                    // "end on a report" guarantee is the loop's reserved final
+                    // step, not this text — see FINAL_SYNTHESIS_DIRECTIVE.
+                    .with_system_prompt(CHAT_SYSTEM_PROMPT)
                     .with_tool_concurrency(cfg.max_tool_concurrency())
                     .with_retry(cfg.retry.clone())
                     // §18: token meters, bound to the pipeline this process installed
@@ -1762,5 +1805,30 @@ fn emit_json<W: std::io::Write>(ev: &SessionEvent, w: &mut W) {
             let _ = w.write_all(json);
             let _ = w.write_all(b"\n");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CHAT_SYSTEM_PROMPT;
+
+    /// The chat scaffold exists to break the two failure modes seen in a real
+    /// run: dumping whole trees, and never stopping to synthesize. Lock those
+    /// directives so the prompt cannot be gutted back to nothing.
+    #[test]
+    fn chat_system_prompt_carries_the_exploration_and_synthesis_brakes() {
+        let lower = CHAT_SYSTEM_PROMPT.to_ascii_lowercase();
+        assert!(
+            lower.contains("stop exploring") && lower.contains("same turn"),
+            "must force a stop-and-synthesize before the budget runs out: {CHAT_SYSTEM_PROMPT}"
+        );
+        assert!(
+            lower.contains("fs.grep") && lower.contains("max_bytes"),
+            "must steer toward targeted reads over tree dumps: {CHAT_SYSTEM_PROMPT}"
+        );
+        assert!(
+            lower.contains(".git") && lower.contains("node_modules"),
+            "must keep the agent out of vcs/runtime internals: {CHAT_SYSTEM_PROMPT}"
+        );
     }
 }
