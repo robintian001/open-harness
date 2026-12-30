@@ -179,6 +179,25 @@ const FINAL_SYNTHESIS_DIRECTIVE: &str = concat!(
     "still give your best assessment. Answer in the user's language.",
 );
 
+/// Mirror of [`FINAL_SYNTHESIS_DIRECTIVE`] at the other end of the turn. When
+/// `planner_enabled` is on, the very first step withholds every tool and asks
+/// the model to commit to a short plan before it explores. This is the loop-level
+/// structural brake against unbounded exploration: the model cannot dump the repo
+/// on step one because step one has no tools — it must decide what to read first.
+///
+/// Same wire discipline as the synthesis directive: it rides only on the transient
+/// request, adding 0 new event kind / RPC / schema. The plan the model writes is
+/// recorded as a normal `assistant/message@1`, so it lives in the log and every
+/// later step sees it through `derive_history` — no extra context plumbing.
+const PLANNER_DIRECTIVE: &str = concat!(
+    "[planning step] Before you use any tool, write a short plan for this request in the ",
+    "user's language: (1) the concrete sub-questions you must answer, (2) the small set of ",
+    "files or searches you will inspect for each, and (3) how you will know you are done. ",
+    "Be selective — name only the highest-value locations, not the whole repo. No tools are ",
+    "available on this step; output ONLY this plan as text now, then start executing it on ",
+    "the next step.",
+);
+
 /// How [`AgentLoop::run_turn_with`] should drive one turn.
 ///
 /// Every field is optional: the default is a silent, uncancellable turn with no
@@ -288,6 +307,9 @@ pub struct AgentLoop {
     /// (see [`FINAL_SYNTHESIS_DIRECTIVE`]); when false the turn overrunning the
     /// budget ends on `BUDGET_EXCEEDED` exactly as before 4/22.
     pub final_step_synthesis: bool,
+    /// Force the first step of a turn to be a tool-less planning step (see
+    /// [`PLANNER_DIRECTIVE`]). Off by default; a dogfooding experiment.
+    pub planner_enabled: bool,
     /// Optional system prompt prepended to every request.
     pub system_prompt: Option<String>,
     /// Upper bound on tool calls executing at once inside one turn (§23).
@@ -827,6 +849,7 @@ impl AgentLoop {
             max_tokens: llm_cfg.max_tokens,
             max_steps_per_turn: llm_cfg.max_steps_per_turn,
             final_step_synthesis: llm_cfg.final_step_synthesis,
+            planner_enabled: llm_cfg.planner_enabled,
             system_prompt: None,
             max_tool_concurrency: crate::config::DEFAULT_TOOL_CONCURRENCY,
             retry: RetryConfig::default(),
@@ -905,6 +928,13 @@ impl AgentLoop {
     /// where every budgeted step may call tools and overrunning ends on 1006.
     pub fn with_final_step_synthesis(mut self, on: bool) -> Self {
         self.final_step_synthesis = on;
+        self
+    }
+
+    /// Force the first step of every turn to be a tool-less planning step (see
+    /// [`PLANNER_DIRECTIVE`]). Off by default.
+    pub fn with_planner_enabled(mut self, on: bool) -> Self {
+        self.planner_enabled = on;
         self
     }
 
@@ -1076,6 +1106,10 @@ impl AgentLoop {
         // One fold per turn: a basic compaction frees most of the window, and
         // re-compacting inside the same turn would only churn the log (§12).
         let mut compacted = false;
+        // The planner, when on, spends one tool-less step up front to write a plan.
+        // This latch makes it fire at most once per turn, and the step it costs is
+        // refunded below so planning does not eat an exploration step.
+        let mut plan_pending = self.planner_enabled;
 
         loop {
             // §22.1: a checkpoint that parked on `user/message@1`, `turn/start@1`
@@ -1115,6 +1149,11 @@ impl AgentLoop {
             // When the operator disables the reserve, the step runs normal (tools
             // offered) and the next iteration trips the budget error as before.
             let final_step = self.final_step_synthesis && step_count == self.max_steps_per_turn;
+            // The mirror brake at the other end: when the planner is on and the
+            // budget still leaves room to act, spend this step writing a plan.
+            // Suppressed on the last step so a `max_steps_per_turn == 1` turn still
+            // reserves its only step for a report rather than a plan it cannot act on.
+            let plan_step = plan_pending && !final_step;
 
             if !compacted {
                 // §18: the compaction segment is its own span, so a fold that ate
@@ -1205,6 +1244,15 @@ impl AgentLoop {
                 let mut m = self.build_messages(&history);
                 m.push(ChatMessage::user(FINAL_SYNTHESIS_DIRECTIVE));
                 (m, Vec::new())
+            } else if plan_step {
+                // Tool-less first step carrying the planning directive: the model
+                // can only answer with a plan, which the log keeps as an ordinary
+                // `assistant/message@1` so later steps see it via replay. The latch
+                // is cleared here so a stray tool call cannot re-trigger planning.
+                let mut m = self.build_messages(&history);
+                m.push(ChatMessage::user(PLANNER_DIRECTIVE));
+                plan_pending = false;
+                (m, Vec::new())
             } else {
                 (self.build_messages(&history), self.tools.tool_specs())
             };
@@ -1263,6 +1311,18 @@ impl AgentLoop {
 
             // 6. no tool calls → step/end + turn/end
             if tool_refs.is_empty() {
+                // The planning step is tool-less by design, so an empty tool list is
+                // its expected result, not a final answer. Keep the plan (already on
+                // the log), re-derive history so the next step sees it, refund the
+                // step so planning costs no exploration budget, and continue. The
+                // latch guarantees this path runs at most once per turn.
+                if plan_step {
+                    step_count = step_count.saturating_sub(1);
+                    rec.emit(step_end(step_id, 0, StepStatus::Completed))
+                        .await?;
+                    history = session.derive_history().await?;
+                    continue;
+                }
                 final_text = text;
                 rec.emit(step_end(step_id, 0, StepStatus::Completed))
                     .await?;
@@ -2661,6 +2721,141 @@ mod tests {
             )),
             "disabling the reserve must let BUDGET_EXCEEDED fire again"
         );
+    }
+
+    /// A model that obeys the loop's structural brakes so the planner's wiring can
+    /// be proven without a real provider: a tool-less request carrying the planning
+    /// directive answers with a plan, one carrying the synthesis directive answers
+    /// with a report, and any request that offers tools acts on the plan (here by
+    /// answering once). Each request's shape is recorded so a test can assert the
+    /// plan was forced first and then carried into the acting step through the log.
+    struct ObeyingPlanner {
+        requests: Mutex<Vec<PlannerRequest>>,
+    }
+    struct PlannerRequest {
+        tools_offered: bool,
+        texts: Vec<String>,
+    }
+    #[async_trait]
+    impl LlmAdapter for ObeyingPlanner {
+        fn name(&self) -> &'static str {
+            "obeying-planner"
+        }
+        async fn chat_stream(
+            &self,
+            req: ChatRequest,
+        ) -> Result<crate::llm::ChunkStream<'static>, LlmError> {
+            let tools_offered = !req.tools.is_empty();
+            let texts: Vec<String> = req
+                .messages
+                .iter()
+                .map(|m| m.content.as_text().unwrap_or_default().to_string())
+                .collect();
+            let last = texts.last().cloned().unwrap_or_default();
+            self.requests.lock().unwrap().push(PlannerRequest {
+                tools_offered,
+                texts,
+            });
+            let chunks = if last.contains("[planning step]") {
+                assert!(!tools_offered, "the planning step must withhold every tool");
+                vec![
+                    ChatChunk::TextDelta("PLAN: read main.rs then report".into()),
+                    ChatChunk::Done,
+                ]
+            } else if last.contains("step budget reached") {
+                vec![ChatChunk::TextDelta("REPORT".into()), ChatChunk::Done]
+            } else {
+                vec![
+                    ChatChunk::TextDelta("ACTED: per the plan I read main.rs".into()),
+                    ChatChunk::Done,
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_step_is_asked_for_a_plan_when_planner_enabled() {
+        let session = session().await;
+        let llm = Arc::new(ObeyingPlanner {
+            requests: Mutex::new(vec![]),
+        });
+        let cfg = LlmConfig {
+            max_steps_per_turn: 4,
+            planner_enabled: true,
+            ..LlmConfig::default()
+        };
+        let loop_engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &cfg);
+        let out = loop_engine
+            .run_turn(&session, "review the project")
+            .await
+            .unwrap();
+        let reqs = llm.requests.lock().unwrap();
+        // Step one was the forced planning step: no tools, carrying the directive.
+        assert!(
+            !reqs[0].tools_offered,
+            "the first step must withhold tools to force a plan"
+        );
+        assert!(
+            reqs[0].texts.last().unwrap().contains("[planning step]"),
+            "the first request must carry the planning directive"
+        );
+        // The plan did not end the turn: an acting step followed, tools were offered
+        // again, and it could see the plan the previous step wrote (carried through
+        // the event log, not hidden state).
+        assert_eq!(
+            reqs.len(),
+            2,
+            "planning must be followed by an acting step, not a turn end"
+        );
+        assert!(
+            reqs[1].tools_offered,
+            "the acting step may use tools again after planning"
+        );
+        assert!(
+            reqs[1]
+                .texts
+                .iter()
+                .any(|t| t.contains("PLAN: read main.rs")),
+            "the plan written on step one must reach the acting step"
+        );
+        drop(reqs);
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.final_text, "ACTED: per the plan I read main.rs");
+    }
+
+    #[tokio::test]
+    async fn disabling_the_planner_leaves_step_one_unchanged() {
+        let session = session().await;
+        let llm = Arc::new(ObeyingPlanner {
+            requests: Mutex::new(vec![]),
+        });
+        // planner_enabled defaults to false.
+        let cfg = LlmConfig {
+            max_steps_per_turn: 4,
+            ..LlmConfig::default()
+        };
+        let loop_engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &cfg);
+        let out = loop_engine
+            .run_turn(&session, "review the project")
+            .await
+            .unwrap();
+        let reqs = llm.requests.lock().unwrap();
+        // No forced planning: the very first step already offers tools and carries no
+        // planning directive — the pre-planner behaviour, unchanged.
+        assert_eq!(reqs.len(), 1, "the turn should not gain a planning step");
+        assert!(
+            reqs[0].tools_offered,
+            "step one must still offer tools when the planner is off"
+        );
+        assert!(
+            reqs[0].texts.iter().all(|t| !t.contains("[planning step]")),
+            "no planning directive may appear when the planner is off"
+        );
+        drop(reqs);
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(out.final_text, "ACTED: per the plan I read main.rs");
+        assert_eq!(out.steps, 1);
     }
 
     /// The nth event of one kind, by wire name (§17.2).

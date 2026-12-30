@@ -390,6 +390,8 @@ stateDiagram-v2
 - **溢出通道（spill）**：超窗内容导出到外部存储（文件/知识库），日志仍是真源，回放时从外部取回或按引用重建。
 - **压缩是派生视图上的操作**：压缩结果以 `compaction/apply` 事件追加，模型历史仍可从同一组事件回放——不破坏"唯一真源"。
 
+> **planner 设计注（4/23 补，含今日 compaction A/B 负结果）**：为定位整仓 review 那次 in≈70 万 token 的爆点是否为「compaction 没生效」，做了一次同 prompt、同 HEAD 的受控 A/B（唯一变量＝`context.window_tokens`）：A 默认 128K → `Completed steps=14`、`compactions=0`、in≈64.4 万；B 压到 8000 逼触发 → `Completed steps=16`、`compactions=1`、in≈**109.8 万**（不降反升）。**两条硬结论**：①即使阈值低到几乎每步都 over，loop 里「每回合只折一次」的 latch（`compacted` 标志）也让它折完首次就不再管，历史随后照样涨回去——「让现有 compaction 触发」≠「让历史保持紧凑」；②那唯一一次折叠没省下 token，因为成本大头是**旧的大块工具结果被逐步回灌**（一次 `fs.read` 就 30 KB×N），而非早期对话。**据此修正**：治「无界探查」应从源头减少探查（先规划要读哪几处），而非事后压缩——**planner 优先于 tool_result_prune**。故落地 `LlmConfig.planner_enabled`（见 §29 首步强制规划注，默认关）作为 agent 认知层第一块砖，复刻末步收口的低风险纪律（结构强制、临态注入、0 新 kind/RPC/DDL）。`tool_result_prune` 策略（`CompactionPolicy` 现仅 `Off|Basic`，从未实现）列为平行待办，排在 planner 之后按需启动；完整方案与证伪门见 `docs/agent-planner-plan.md`。
+
 ## 13. 凭据、审批与认证（v0.5 必补）
 
 > 缺口的理由：只有"签名/沙箱"没有凭据与审批，安全缺两条腿；平台化对外服务时接入认证是硬前提。DSH 标配 `dsh-credentials`、`dsh-user-approval`、`dsh-authorization`、`secret-mask`。
@@ -1207,6 +1209,15 @@ pub struct HarnessConfig {
     //   历史语义（每步都可调工具、超步即 1006）。代价是关掉后彻底失去「撞预算也
     //   出一份正文」的保障，仅供确要 fail-fast 的下游使用。经 AgentLoop::new 读入，
     //   故 CLI/server/replay/子 agent 全路径共用同一分支，无需各接入点单独配置。
+    //   首步强制规划（见 4/23 补）：LlmConfig.planner_enabled: bool（默认 false，
+    //   是末轮收口的镜像——收口治「开头一路探查不收尾」，规划治「开头没有章法」）。
+    //   开时引擎把回合第一步改为「不带任何工具」并追加 PLANNER_DIRECTIVE，模型只能
+    //   先写一份简短计划（打算查哪几处、每处为何、如何算完成），计划以普通
+    //   assistant/message@1 落日志、后续步经 derive_history 看见；该计划步不计入
+    //   探查预算（撞 max 前退一步），与末步收口对称。与收口同款纪律：指令只进临时
+    //   请求 messages，0 新 kind / 0 新 RPC / 0 DDL；经 AgentLoop::new 读入全路径共用。
+    //   默认关＝现网零影响；`--set llm.planner_enabled=true` 仅在 dogfooding 验证。
+    //   设计依据与今日 compaction A/B 负结果见 §12 的 planner 注与 docs/agent-planner-plan.md。
     pub sandbox: SandboxConfig,        // 后端选择（见 5.2）
     pub plugins: Vec<PluginConfig>,    // 插件包 + 能力声明（见 5.3、30）
     pub update: UpdateConfig,          // 见 11

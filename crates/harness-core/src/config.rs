@@ -51,6 +51,16 @@ pub struct LlmConfig {
     /// turn trades a step of reach for a guaranteed answer.
     #[serde(default = "default_final_step_synthesis")]
     pub final_step_synthesis: bool,
+    /// Force the first step of a turn to be a tool-less planning step: the loop
+    /// withholds every tool and appends a short directive ([`PLANNER_DIRECTIVE`])
+    /// so the model must write a plan before it may explore. Off by default (a
+    /// dogfooding experiment, not yet a shipped default): enable with
+    /// `--set llm.planner_enabled=true`. Like the final-step reserve, the
+    /// directive rides only on the transient request, so it adds 0 new event
+    /// kind / RPC / schema, and the plan survives as an ordinary
+    /// `assistant/message@1` in the log (later steps see it via replay).
+    #[serde(default = "default_planner_enabled")]
+    pub planner_enabled: bool,
     /// Demo/test-only knob: when the provider is `Mock`, drive the scripted
     /// turn through `fs.write` instead of `fs.read` so the §32 attribution
     /// path produces a real `file/change@1`. Defaults to `false`, which keeps
@@ -66,6 +76,10 @@ fn default_final_step_synthesis() -> bool {
     true
 }
 
+fn default_planner_enabled() -> bool {
+    false
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -76,6 +90,7 @@ impl Default for LlmConfig {
             max_tokens: 4096,
             max_steps_per_turn: 8,
             final_step_synthesis: true,
+            planner_enabled: false,
             mock_write: false,
         }
     }
@@ -1588,6 +1603,25 @@ mod tests {
         let cli = vec![("llm.final_step_synthesis".to_string(), "true".to_string())];
         let cfg = HarnessConfig::load_from(dir.path(), Some("off"), &cli);
         assert!(cfg.llm.final_step_synthesis);
+    }
+
+    #[test]
+    fn llm_planner_enabled_defaults_off_and_layers() {
+        // A dogfooding experiment: off by default so a default config is the
+        // untouched bare loop; an operator opts in via profile or `--set`.
+        assert!(!HarnessConfig::default().llm.planner_enabled);
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/planner.toml",
+            "[llm]\nplanner_enabled = true\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("planner"), &[]);
+        assert!(cfg.llm.planner_enabled);
+        // And a CLI `--set` outranks the profile.
+        let cli = vec![("llm.planner_enabled".to_string(), "false".to_string())];
+        let cfg = HarnessConfig::load_from(dir.path(), Some("planner"), &cli);
+        assert!(!cfg.llm.planner_enabled);
     }
 
     #[test]
