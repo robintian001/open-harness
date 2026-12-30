@@ -40,6 +40,17 @@ pub struct LlmConfig {
     /// `[orchestration] max_steps_per_subagent_turn`.
     #[serde(default = "default_max_steps_per_turn")]
     pub max_steps_per_turn: u32,
+    /// On the last step the budget allows, withhold every tool and force a
+    /// text-only synthesis so the turn closes on a written answer instead of
+    /// `BUDGET_EXCEEDED` (1006) — the reserved-final-step behaviour added on
+    /// 4/22, on by default so a default config is unchanged. Set to `false`
+    /// (`--set llm.final_step_synthesis=false`) to restore the historical
+    /// semantics: every budgeted step may call tools and overrunning ends on
+    /// 1006. The trade-off is one tool-free LLM call and one of the
+    /// `max_steps_per_turn` steps reserved for writing, so an exploration-heavy
+    /// turn trades a step of reach for a guaranteed answer.
+    #[serde(default = "default_final_step_synthesis")]
+    pub final_step_synthesis: bool,
     /// Demo/test-only knob: when the provider is `Mock`, drive the scripted
     /// turn through `fs.write` instead of `fs.read` so the §32 attribution
     /// path produces a real `file/change@1`. Defaults to `false`, which keeps
@@ -51,6 +62,10 @@ fn default_max_steps_per_turn() -> u32 {
     8
 }
 
+fn default_final_step_synthesis() -> bool {
+    true
+}
+
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
@@ -60,6 +75,7 @@ impl Default for LlmConfig {
             model: ModelId::new("gpt-4o-mini"),
             max_tokens: 4096,
             max_steps_per_turn: 8,
+            final_step_synthesis: true,
             mock_write: false,
         }
     }
@@ -1553,6 +1569,25 @@ mod tests {
         let cli = vec![("llm.max_steps_per_turn".to_string(), "32".to_string())];
         let cfg = HarnessConfig::load_from(dir.path(), Some("big"), &cli);
         assert_eq!(cfg.llm.max_steps_per_turn, 32);
+    }
+
+    #[test]
+    fn llm_final_step_synthesis_defaults_on_and_layers() {
+        // On by default so a default config keeps the 4/22 reserved-final-step
+        // behaviour; an operator can opt back into the historical 1006.
+        assert!(HarnessConfig::default().llm.final_step_synthesis);
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/off.toml",
+            "[llm]\nfinal_step_synthesis = false\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("off"), &[]);
+        assert!(!cfg.llm.final_step_synthesis);
+        // And a CLI `--set` outranks the profile.
+        let cli = vec![("llm.final_step_synthesis".to_string(), "true".to_string())];
+        let cfg = HarnessConfig::load_from(dir.path(), Some("off"), &cli);
+        assert!(cfg.llm.final_step_synthesis);
     }
 
     #[test]

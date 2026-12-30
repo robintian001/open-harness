@@ -284,6 +284,10 @@ pub struct AgentLoop {
     pub model: crate::ids::ModelId,
     pub max_tokens: u32,
     pub max_steps_per_turn: u32,
+    /// When true, the last budgeted step withholds tools to force a text answer
+    /// (see [`FINAL_SYNTHESIS_DIRECTIVE`]); when false the turn overrunning the
+    /// budget ends on `BUDGET_EXCEEDED` exactly as before 4/22.
+    pub final_step_synthesis: bool,
     /// Optional system prompt prepended to every request.
     pub system_prompt: Option<String>,
     /// Upper bound on tool calls executing at once inside one turn (§23).
@@ -822,6 +826,7 @@ impl AgentLoop {
             model: llm_cfg.model.clone(),
             max_tokens: llm_cfg.max_tokens,
             max_steps_per_turn: llm_cfg.max_steps_per_turn,
+            final_step_synthesis: llm_cfg.final_step_synthesis,
             system_prompt: None,
             max_tool_concurrency: crate::config::DEFAULT_TOOL_CONCURRENCY,
             retry: RetryConfig::default(),
@@ -892,6 +897,14 @@ impl AgentLoop {
 
     pub fn with_max_steps(mut self, n: u32) -> Self {
         self.max_steps_per_turn = n;
+        self
+    }
+
+    /// Enable or disable the reserved-final-step synthesis (see
+    /// [`FINAL_SYNTHESIS_DIRECTIVE`]). Off restores the historical behaviour
+    /// where every budgeted step may call tools and overrunning ends on 1006.
+    pub fn with_final_step_synthesis(mut self, on: bool) -> Self {
+        self.final_step_synthesis = on;
         self
     }
 
@@ -1099,7 +1112,9 @@ impl AgentLoop {
             // This is the last step the budget allows: reserve it for a forced,
             // tool-less synthesis so the turn closes on a written answer rather
             // than an empty `BUDGET_EXCEEDED` (see [`FINAL_SYNTHESIS_DIRECTIVE`]).
-            let final_step = step_count == self.max_steps_per_turn;
+            // When the operator disables the reserve, the step runs normal (tools
+            // offered) and the next iteration trips the budget error as before.
+            let final_step = self.final_step_synthesis && step_count == self.max_steps_per_turn;
 
             if !compacted {
                 // §18: the compaction segment is its own span, so a fold that ate
@@ -2615,6 +2630,36 @@ mod tests {
                         == Some(crate::error::codes::BUDGET_EXCEEDED)
             )),
             "the budget error must not fire once the final step forces synthesis"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_the_reserve_restores_the_budget_error() {
+        let session = session().await;
+        let llm = Arc::new(ObedientUntilToolless);
+        let cfg = LlmConfig {
+            max_steps_per_turn: 3,
+            final_step_synthesis: false,
+            ..LlmConfig::default()
+        };
+        let loop_engine = AgentLoop::new(llm, Arc::new(FixedTools), &cfg);
+        let out = loop_engine
+            .run_turn(&session, "review the whole project")
+            .await
+            .unwrap();
+        // With the reserve off, all three budgeted steps offer tools, the model
+        // keeps calling one, and the turn overruns to the historical 1006 with no
+        // invented report — the exact behaviour the reserve was added to replace.
+        assert_eq!(out.status, TurnStatus::Error);
+        assert!(out.final_text.is_empty());
+        assert!(
+            out.events.iter().any(|e| matches!(
+                &e.payload,
+                EventPayload::TurnEnd(p)
+                    if p.error.as_ref().map(|x| x.code)
+                        == Some(crate::error::codes::BUDGET_EXCEEDED)
+            )),
+            "disabling the reserve must let BUDGET_EXCEEDED fire again"
         );
     }
 
