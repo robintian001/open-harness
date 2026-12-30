@@ -391,6 +391,8 @@ stateDiagram-v2
 - **压缩是派生视图上的操作**：压缩结果以 `compaction/apply` 事件追加，模型历史仍可从同一组事件回放——不破坏"唯一真源"。
 
 > **planner 设计注（4/23 补，含今日 compaction A/B 负结果）**：为定位整仓 review 那次 in≈70 万 token 的爆点是否为「compaction 没生效」，做了一次同 prompt、同 HEAD 的受控 A/B（唯一变量＝`context.window_tokens`）：A 默认 128K → `Completed steps=14`、`compactions=0`、in≈64.4 万；B 压到 8000 逼触发 → `Completed steps=16`、`compactions=1`、in≈**109.8 万**（不降反升）。**两条硬结论**：①即使阈值低到几乎每步都 over，loop 里「每回合只折一次」的 latch（`compacted` 标志）也让它折完首次就不再管，历史随后照样涨回去——「让现有 compaction 触发」≠「让历史保持紧凑」；②那唯一一次折叠没省下 token，因为成本大头是**旧的大块工具结果被逐步回灌**（一次 `fs.read` 就 30 KB×N），而非早期对话。**据此修正**：治「无界探查」应从源头减少探查（先规划要读哪几处），而非事后压缩——**planner 优先于 tool_result_prune**。故落地 `LlmConfig.planner_enabled`（见 §29 首步强制规划注，默认关）作为 agent 认知层第一块砖，复刻末步收口的低风险纪律（结构强制、临态注入、0 新 kind/RPC/DDL）。`tool_result_prune` 策略（`CompactionPolicy` 现仅 `Off|Basic`，从未实现）列为平行待办，排在 planner 之后按需启动；完整方案与证伪门见 `docs/agent-planner-plan.md`。
+>
+> **Phase 3 实测回扣（同日）**：上述推断得到真实模型 A/B 支持——同 prompt、同 HEAD、默认 window、`max_steps_per_turn=16`，唯一变量 `--set llm.planner_enabled`，planner ON 使 total token **588,512 → 326,686（−44.5%）**、steps **16（撞满）→ 10（提前自收）**、报告质量不低于基线且更结构化（B 日志首步 `finish=Stop tool_calls=0 text=## 执行计划` 证实强制 tool-less 计划步确实触发）。即「从源头减少探查」确为比「事后压缩」更有效的 Levers，方向成立；`planner_enabled` 默认仍关，是否转正需显式决策（影响全现网默认）。
 
 ## 13. 凭据、审批与认证（v0.5 必补）
 

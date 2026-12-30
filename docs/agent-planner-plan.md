@@ -1,6 +1,6 @@
 # in-loop planner：agent 认知层第一块砖
 
-> 状态：**Phase 1 已落地**（`LlmConfig.planner_enabled`，默认关；loop 首步强制 tool-less 出计划 + mock 守卫测试；0 新 event kind / RPC / DDL，`SCHEMA_VERSION` 保持 14）。Phase 2/3/4 未开工，按下方判定门推进。本文是设计稿快照，实现以 `crates/harness-core` 为准。
+> 状态：**Phase 1 已落地 + Phase 3 真实模型 A/B 通过**（`LlmConfig.planner_enabled`，默认关；loop 首步强制 tool-less 出计划 + mock 守卫测试；0 新 event kind / RPC / DDL，`SCHEMA_VERSION` 保持 14）。Phase 3 同 prompt 同 HEAD 背靠背 A/B：planner ON 使 total token **588,512 → 326,686（−44.5%）**、steps **16（撞满）→ 10（提前自收）**、报告质量不低于基线且更结构化（详见下方 Phase 3 结果）。**默认仍保持关闭**，转正需显式决策（影响全现网默认行为）。Phase 2/4 未开工。本文是设计稿快照，实现以 `crates/harness-core` 为准。
 
 ## 背景与立论依据（本轮实验已证）
 - 末步强制收口（commit 4f935d0/5e53902）已证明：**结构强制**能救弱模型，软引导（system prompt / 给了工具）不能。
@@ -31,11 +31,27 @@
 - 与 `agent/pre-step` hook 协作（不新造拦截点）：允许 hook 观测/改写计划相关上下文，保持 §22 钩子语义。
 - 目标可测指标：**从「无界探查」收敛**——同一 review prompt，撞满步数的比例下降、`steps_to_first_final_text` 下降。
 
-## Phase 3 — 真实模型 A/B 证伪（决定是否转正 / 止损）
+## Phase 3 — 真实模型 A/B 证伪（决定是否转正 / 止损）✅ 已通过
+
+> 实测结果（2026-12-30，`.demo-real/ab_planner.sh`，同 prompt「review 整仓并给真实报告」、同 HEAD、默认 window、`max_steps_per_turn=16`，唯一变量 `--set llm.planner_enabled=false/true`，DeepSeek-V4-Flash 网关，背靠背各跑一次）：
+>
+> | 指标 | A planner OFF（基线） | B planner ON |
+> |---|---|---|
+> | turn | `Completed steps=16`（撞满预算，靠末步 reserve 兜底出正文） | `Completed steps=10`（提前自收，未撞上限） |
+> | usage | `in=573874 out=14638 total=588512` | `in=315012 out=11674 total=326686` |
+> | 报告体量 | 22.0 KB / 274 行 | 21.4 KB / 217 行 |
+> | 结构度（分级/小节关键词命中） | 15 | 28 |
+> | 报告质量（实读正文） | P0–P3 分级、有评分，实质 | P0-1/P0-2/P1 分级，且现场从 `.server-real.log` 取证证实「审计 fail-open」，不低于基线 |
+>
+> **planner 分支确实触发（铁证，无 reserve 那次的歧义）**：B 日志首步 `request/context@1 messages=1 tokens=16` → `assistant/message@1 finish=Stop tool_calls=0 text=## 执行计划 …` → `step/end@1 tool_calls=0`，即首步被强制 tool-less、模型只能出计划文本；第 2 步起恢复工具并「按第一批独立调用」做定向 read。该分支在 `planner_enabled && max>1` 下**结构性必然执行**（非依赖模型自觉），已由 `ObeyingPlanner` mock 测试另行锁死。
+>
+> **判定门三条全中**：steps 更少 ✓、token 不升（降 44.5%）✓、报告质量不低于基线 ✓ → 方向成立，进入「评估转正 / Phase 4」。**机理自洽**：先规划让模型直接做定向 read，而非 A 那样 16 步零散探查、历史平方级回灌。**诚实边界**：各仅跑一次，绝对数字随模型非确定性漂移；但方向由机制保证、delta 够大（撞满 vs 自收、in 近乎腰斩），一次对照已是强信号，若要坐实绝对值需补跑多次取中位。
+
+原方案（保留）：
 - 复用 `.demo-real/ab_compaction.sh` 风格，新增 `.demo-real/ab_planner.sh`：同 prompt、同 HEAD，唯一变量 = `--set llm.planner_enabled=true/false`，背靠背各跑，净化无关 HARNESS_* env 后再 `source .env.local`。
 - 采集：`turn status/steps`、`usage in/out/compactions`、报告正文长度与是否「有结构（分节/优先级）」、是否仍 `fs.read` 30 KB 级倾倒。
 - 判定门：
-  - **成功**：steps 更少或持平、token 不升、报告质量不低于基线 → 写文档、评估 Phase 4。
+  - **成功**：steps 更少或持平、token 不升、报告质量不低于基线 → 写文档、评估 Phase 4。 **(实测命中)**
   - **失败/证伪**：token 反升或报告变差 → **保留 planner_enabled=false 为默认、如实记负结果、不开 Phase 4**（这正是「先想清楚、早止损」）。
 - 次个验证场景：`workflow run --live examples/weekly-report.toml`（既有 dogfooding 靶子），看 planner 是否减少子 agent 的盲目度。
 
