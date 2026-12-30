@@ -49,14 +49,19 @@ Server 里 tool registry 被 `ServerState` 持有，但 tool 又需要访问 `Se
 
 Phase 2 加了个 Option 字段：loop 的 tool dispatch 走 `Some(sid)`，`invoke()` 走 `None`。这在 `task.create` / `task.transit` 上表现为"裸 `invoke` 直接 tool error"（见 `tests/tools.rs::task_tools_refuse_without_a_bound_session`）。这个设计对，但一开始没写文档，读代码时要靠 §23 pipeline 的 `invoke_in` 定义才能确认。建议下一次 touch `ToolContext` 时把这个"None 表示无 host 上下文（例如 plugin 直调 / 单测）"写进字段注释。
 
-**3. `WorkflowSpec` 的 TOML 反序列化路径目前仍在 CLI 里**
+**3. `WorkflowSpec` 的 TOML 反序列化路径原先只在 CLI 里（已由 M8-B 收进库）**
 
-`crates/harness-cli/src/main.rs::workflow_cmd` 里的 `WfFile` 结构体是 CLI 独有的，`harness-orchestration::WorkflowSpec` 本身没有 serde derive。这意味着：
+M8-A 当时：`crates/harness-cli/src/main.rs::workflow_cmd` 里的 `WfFile` / `PhaseFile` 是 CLI 独有的私有 DTO，`harness-orchestration::WorkflowSpec` 本身没有 serde derive，于是：
 
-- server 想接收 workflow spec 提交要再写一份 DTO；
-- `edge_gates`（Phase 3 新加的 `HashMap<(String, String), GateLevel>`）目前 CLI 完全没解析。
+- server 想接收 workflow spec 提交得再写一份 DTO；
+- `edge_gates`（Phase 3 新加的 `HashMap<(String, String), GateLevel>`）CLI 完全没解析（tuple key 在 TOML/JSON 里没法直接表达）。
 
-不是 bug，是留给后续 PR 的位置。如果 M8-B 决定让 workflow 变成 server-side resource（`workflow/create` RPC），DTO 就得挪进 `harness-orchestration::workflow` 并加 `Serialize` / `Deserialize`。
+这条现在补上了，仍是非破坏性（0 新 RPC / 0 新 event kind / SCHEMA_VERSION 不变，`harness-orchestration` 也没新增依赖）：
+
+- **DTO 进库**：新增公开的 `WorkflowSpecFile` / `PhaseDef` / `EdgeDef`（带 `Serialize`/`Deserialize`），`PhaseKind` 顺带加了 serde derive（`rename_all = "lowercase"` + `Default = Pipeline`）。CLI 只负责用 figment 把 TOML 反序列化进 `WorkflowSpecFile`，再交给库里的 `WorkflowSpecFile::to_spec()`。
+- **edge_gates 的落盘表示**：内部仍是 `HashMap<(String,String), GateLevel>`，但线上形式把每条带门禁的依赖写成独立的 `[[edges]] { from, to, gate = "l3" }`；`gate` 省略即普通调度依赖。`to_spec()` 会把 `depends_on` 推出的无门禁边与 `[[edges]]` **去重合并**，同名的两条只留一条并挂上门禁（有单测 `spec_file_maps_phases_edges_and_gates_to_spec` 固定该契约）。
+- **解析期即校验**：`to_spec()` 在建 spec 时就拒绝引用未知 phase 的边、并跑一次 `waves()` 提前暴露环（`spec_file_rejects_edge_to_unknown_phase` / `spec_file_detects_cycle_before_running`），不再等到跑起来才炸。
+- **仍待后续**：真要变成 server-side resource（`workflow/create` / `workflow/run` RPC），DTO 已就位，只差加 RPC route + handler（会动 SCHEMA_VERSION，属 M8 平台化范畴，本轮刻意不吞）。
 
 **4. `SubAgentCoordinator` 深度限制在 CLI --live 上不好演示**
 

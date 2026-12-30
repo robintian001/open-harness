@@ -36,10 +36,10 @@ use harness_core::session::manager::SessionManager;
 use harness_core::session::{split_end_seed, Session};
 use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
-use harness_orchestration::{GoalTracker, Phase};
+use harness_orchestration::GoalTracker;
 use harness_orchestration::{
-    Orchestrator, PhaseKind, PhaseRunner, SubAgentCoordinator, SubAgentPhaseRunner, WorkItem,
-    Workflow, WorkflowSpec,
+    Orchestrator, PhaseRunner, SubAgentCoordinator, SubAgentPhaseRunner, WorkItem, Workflow,
+    WorkflowSpecFile,
 };
 use harness_persist::{InMemoryPersistence, SqlitePersistence};
 use harness_plugin::{static_plugin, PluginHost};
@@ -1005,27 +1005,6 @@ async fn team_cmd(sub: TeamCmd, cfg: &HarnessConfig) -> Result<()> {
     Ok(())
 }
 
-/// The on-disk workflow spec (`[[phases]]` blocks) parsed via figment/TOML.
-#[derive(serde::Deserialize)]
-struct WfFile {
-    phases: Vec<PhaseFile>,
-}
-
-#[derive(serde::Deserialize)]
-struct PhaseFile {
-    name: String,
-    #[serde(default = "default_kind")]
-    kind: String,
-    #[serde(default)]
-    units: Vec<String>,
-    #[serde(default)]
-    depends_on: Vec<String>,
-}
-
-fn default_kind() -> String {
-    "pipeline".to_string()
-}
-
 /// A [`PhaseRunner`] that reports each unit to stdout — enough to demonstrate the
 /// DAG sequencing from the CLI without wiring real sub-agent work into phases.
 struct EchoRunner;
@@ -1041,26 +1020,16 @@ impl PhaseRunner for EchoRunner {
 async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
     let WorkflowCmd::Run { spec, live } = sub;
     use figment::providers::Format;
-    let file: WfFile = figment::Figment::from(figment::providers::Toml::file(&spec))
+    let file: WorkflowSpecFile = figment::Figment::from(figment::providers::Toml::file(&spec))
         .extract()
         .map_err(|e| CoreError::Config(format!("parse {}: {e}", spec.display())))?;
-    let mut s = WorkflowSpec::new();
-    for p in &file.phases {
-        let kind = match p.kind.as_str() {
-            "barrier" => PhaseKind::Barrier,
-            _ => PhaseKind::Pipeline,
-        };
-        s.phase(Phase {
-            name: p.name.clone(),
-            kind,
-            units: p.units.clone(),
-        });
-    }
-    for p in &file.phases {
-        for dep in &p.depends_on {
-            s.edge(dep.clone(), p.name.clone());
-        }
-    }
+    // M8-B: the graph shape (phases + dependency edges + §33 edge gates) now
+    // lives in `harness-orchestration`; `to_spec` de-duplicates `depends_on`
+    // against `[[edges]]` and rejects unknown-phase or cyclic graphs before any
+    // session work starts. `[[edges]] gate = "l3"` binds a gate to a given edge.
+    let s = file
+        .to_spec()
+        .map_err(|e| CoreError::Config(e.to_string()))?;
 
     let (engine, mgr) = orchestration_stack(cfg).await?;
     let session = mgr.create().await?;

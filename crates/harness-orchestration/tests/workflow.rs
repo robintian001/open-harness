@@ -21,7 +21,8 @@ use harness_core::session::manager::SessionManager;
 use harness_llm::MockAdapter;
 use harness_orchestration::goal::{can_transition, GoalStore, GoalTracker};
 use harness_orchestration::workflow::{
-    Phase, PhaseKind, PhaseRunner, SubAgentPhaseRunner, UnitContext, Workflow, WorkflowSpec,
+    EdgeDef, Phase, PhaseDef, PhaseKind, PhaseRunner, SubAgentPhaseRunner, UnitContext, Workflow,
+    WorkflowSpec, WorkflowSpecFile,
 };
 use harness_orchestration::SubAgentCoordinator;
 use harness_tools::{shared_registry, RegistryInvoker, ToolRegistry};
@@ -593,4 +594,94 @@ async fn subagent_phase_runner_embeds_upstream_in_child_prompt() {
         }
     }
     assert!(found_compose_prompt, "compose child prompt not found");
+}
+
+// ---- WorkflowSpecFile: the disk/wire form now lives in the library (M8-B) ----
+
+#[test]
+fn spec_file_maps_phases_edges_and_gates_to_spec() {
+    // `collect` is a barrier; `compose` depends on it both via `depends_on`
+    // (ungated edge) and an explicit `[[edges]]` gate — to_spec must collapse
+    // these to a single edge carrying the L3 gate, not duplicate the edge.
+    let json = r#"{
+        "phases": [
+            {"name": "collect", "kind": "barrier", "units": ["git", "tickets"]},
+            {"name": "compose", "depends_on": ["collect"]}
+        ],
+        "edges": [
+            {"from": "collect", "to": "compose", "gate": "l3"}
+        ]
+    }"#;
+    let file: WorkflowSpecFile = serde_json::from_str(json).unwrap();
+    let spec = file.to_spec().unwrap();
+
+    assert_eq!(spec.get("collect").unwrap().kind, PhaseKind::Barrier);
+    assert_eq!(spec.get("compose").unwrap().kind, PhaseKind::Pipeline);
+    assert_eq!(
+        spec.edges,
+        vec![("collect".to_string(), "compose".to_string())],
+        "depends_on + explicit edge must dedup to one edge"
+    );
+    assert_eq!(
+        spec.edge_gates
+            .get(&("collect".to_string(), "compose".to_string())),
+        Some(&GateLevel::L3),
+        "[[edges]] gate binds onto the shared edge"
+    );
+    assert_eq!(
+        spec.waves().unwrap(),
+        vec![vec!["collect".to_string()], vec!["compose".to_string()]]
+    );
+}
+
+#[test]
+fn spec_file_defaults_phase_kind_to_pipeline() {
+    let file: WorkflowSpecFile = serde_json::from_str(r#"{"phases": [{"name": "solo"}]}"#).unwrap();
+    assert_eq!(file.phases[0].kind, PhaseKind::Pipeline);
+    assert_eq!(
+        file.to_spec().unwrap().get("solo").unwrap().kind,
+        PhaseKind::Pipeline
+    );
+}
+
+#[test]
+fn spec_file_rejects_edge_to_unknown_phase() {
+    let file = WorkflowSpecFile {
+        phases: vec![PhaseDef {
+            name: "collect".into(),
+            kind: PhaseKind::Pipeline,
+            units: vec![],
+            depends_on: vec![],
+        }],
+        edges: vec![EdgeDef {
+            from: "collect".into(),
+            to: "ghost".into(),
+            gate: None,
+        }],
+    };
+    let err = file.to_spec().unwrap_err().to_string();
+    assert!(err.contains("unknown phase"), "got: {err}");
+}
+
+#[test]
+fn spec_file_detects_cycle_before_running() {
+    let file = WorkflowSpecFile {
+        phases: vec![
+            PhaseDef {
+                name: "a".into(),
+                kind: PhaseKind::Pipeline,
+                units: vec![],
+                depends_on: vec!["b".into()],
+            },
+            PhaseDef {
+                name: "b".into(),
+                kind: PhaseKind::Pipeline,
+                units: vec![],
+                depends_on: vec!["a".into()],
+            },
+        ],
+        edges: vec![],
+    };
+    let err = file.to_spec().unwrap_err().to_string();
+    assert!(err.contains("cycle"), "got: {err}");
 }

@@ -26,6 +26,7 @@ use harness_core::event::payload::{
 use harness_core::gate::GateLevel;
 use harness_core::ids::{AgentId, WorkflowId};
 use harness_core::session::Session;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -33,9 +34,11 @@ use crate::error::{OrchestrationError, Result};
 use crate::subagent::SubAgentCoordinator;
 
 /// How a phase runs its own units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PhaseKind {
     /// Units run sequentially, in order.
+    #[default]
     Pipeline,
     /// Units fan out and are joined before the phase ends.
     Barrier,
@@ -191,6 +194,92 @@ impl WorkflowSpec {
             }
         }
         seen
+    }
+}
+
+/// Disk/wire form of a [`WorkflowSpec`]: the `[[phases]]` layout read by
+/// `harness-cli workflow run` and, in future, a `workflow/create` RPC. It is
+/// kept distinct from [`WorkflowSpec`] because the spec's `edge_gates` is a
+/// `HashMap<(String, String), GateLevel>` internally — a tuple key neither TOML
+/// nor JSON can express — so the on-disk form spells each gated dependency as
+/// its own `[[edges]]` entry. Build it with serde, then convert with
+/// [`WorkflowSpecFile::to_spec`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkflowSpecFile {
+    pub phases: Vec<PhaseDef>,
+    /// Explicit dependency edges, optionally binding a §33 gate. A phase's
+    /// `depends_on` already creates the (ungated) edge; an entry here may bind
+    /// a gate to such an edge or add a dependency the phase list omits.
+    #[serde(default)]
+    pub edges: Vec<EdgeDef>,
+}
+
+/// One `[[phases]]` block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseDef {
+    pub name: String,
+    /// `pipeline` (default) or `barrier`.
+    #[serde(default)]
+    pub kind: PhaseKind,
+    #[serde(default)]
+    pub units: Vec<String>,
+    /// Phases that must finish before this one starts (creates ungated edges).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// One `[[edges]]` block: a dependency, optionally with a gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeDef {
+    pub from: String,
+    pub to: String,
+    /// Absent → no gate (plain scheduling dependency).
+    #[serde(default)]
+    pub gate: Option<GateLevel>,
+}
+
+impl WorkflowSpecFile {
+    /// Build the graph engine's [`WorkflowSpec`]. Edges contributed by both
+    /// `depends_on` and `edges` are de-duplicated so a gated edge listed in
+    /// `[[edges]]` reinforces — rather than repeats — a `depends_on` of the same
+    /// name. Fails if any edge references an unknown phase or the graph cycles.
+    pub fn to_spec(&self) -> Result<WorkflowSpec> {
+        let mut s = WorkflowSpec::new();
+        for p in &self.phases {
+            s.phase(Phase {
+                name: p.name.clone(),
+                kind: p.kind,
+                units: p.units.clone(),
+            });
+        }
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for p in &self.phases {
+            for dep in &p.depends_on {
+                if seen.insert((dep.clone(), p.name.clone())) {
+                    s.edge(dep.clone(), p.name.clone());
+                }
+            }
+        }
+        for e in &self.edges {
+            if seen.insert((e.from.clone(), e.to.clone())) {
+                s.edge(e.from.clone(), e.to.clone());
+            }
+            if let Some(level) = e.gate {
+                s.edge_gate(e.from.clone(), e.to.clone(), level);
+            }
+        }
+        // Validate before handing the spec back: unknown endpoints and cycles
+        // surface at parse time rather than mid-run.
+        let names: HashSet<&str> = s.phases.iter().map(|p| p.name.as_str()).collect();
+        for (from, to) in &s.edges {
+            if !names.contains(from.as_str()) || !names.contains(to.as_str()) {
+                return Err(OrchestrationError::NotFound(format!(
+                    "edge {from} → {to} references an unknown phase"
+                )));
+            }
+        }
+        s.waves()?;
+        Ok(s)
     }
 }
 
