@@ -378,17 +378,7 @@ impl Workflow {
         session: &Arc<Session>,
         runner: Arc<dyn PhaseRunner>,
     ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-        let waves = self.spec.waves()?;
-        let outputs: SharedOutputs = Arc::new(Mutex::new(BTreeMap::new()));
-        let mut completed = Vec::new();
-        for wave in waves {
-            let done = self
-                .run_wave(session, &wave, runner.clone(), &outputs)
-                .await?;
-            completed.extend(done);
-        }
-        let snapshot = outputs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok((completed, snapshot))
+        self.run_graph(session, runner, None).await
     }
 
     async fn record(
@@ -435,31 +425,64 @@ impl Workflow {
         runner: Arc<dyn PhaseRunner>,
         gate_check: GateCheck,
     ) -> Result<Vec<String>> {
+        self.run_graph(session, runner, Some(gate_check))
+            .await
+            .map(|(order, _)| order)
+    }
+
+    /// The composed path: a §33 [`GateCheck`] *and* the M8-B relayed per-unit
+    /// outputs in one run. A gated pipeline (e.g. `collect → [gated] analyze →
+    /// compose`) that must also hand its final products back to the caller uses
+    /// this; [`Self::run_with_gate_check`] is the same engine dropping the
+    /// output map, [`Self::run_and_collect`] is it without a gate.
+    pub async fn run_and_collect_with_gate(
+        &self,
+        session: &Arc<Session>,
+        runner: Arc<dyn PhaseRunner>,
+        gate_check: GateCheck,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        self.run_graph(session, runner, Some(gate_check)).await
+    }
+
+    /// Single graph engine behind every run variant, so the pipeline relay (in
+    /// [`Self::run_wave`]) and gate checking can never drift into two divergent
+    /// loops. Runs waves in topological order; before each wave, when a
+    /// [`GateCheck`] is supplied, a phase whose incoming edge binds a `GateLevel`
+    /// is refused unless that gate passes. Returns the finishing order and the
+    /// accumulated `"{phase}/{unit}"` outputs.
+    async fn run_graph(
+        &self,
+        session: &Arc<Session>,
+        runner: Arc<dyn PhaseRunner>,
+        gate_check: Option<GateCheck>,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
         let waves = self.spec.waves()?;
         let outputs: SharedOutputs = Arc::new(Mutex::new(BTreeMap::new()));
         let mut completed: HashSet<String> = HashSet::new();
         let mut order = Vec::new();
         for wave in waves {
-            // Refuse before starting any unit if a bound gate is unmet.
-            for name in &wave {
-                for (from, to) in &self.spec.edges {
-                    if to != name {
-                        continue;
-                    }
-                    if let Some(level) = self.spec.edge_gates.get(&(from.clone(), to.clone())) {
-                        // Only gates whose upstream phase already ran matter;
-                        // the topological sort guarantees the upstream is in a
-                        // previous wave before we look at it.
-                        if !completed.contains(from.as_str()) {
-                            return Err(OrchestrationError::InvalidTransition(format!(
-                                "edge {from} → {to} expected {from} to complete first"
-                            )));
+            if let Some(check) = gate_check.as_ref() {
+                // Refuse before starting any unit if a bound gate is unmet.
+                for name in &wave {
+                    for (from, to) in &self.spec.edges {
+                        if to != name {
+                            continue;
                         }
-                        if !gate_check(from, to, *level) {
-                            return Err(OrchestrationError::Other(format!(
-                                "GATE_UNMET: {from} → {to} requires {level} to be passed",
-                                level = level.as_str()
-                            )));
+                        if let Some(level) = self.spec.edge_gates.get(&(from.clone(), to.clone())) {
+                            // Only gates whose upstream phase already ran matter;
+                            // the topological sort guarantees the upstream is in a
+                            // previous wave before we look at it.
+                            if !completed.contains(from.as_str()) {
+                                return Err(OrchestrationError::InvalidTransition(format!(
+                                    "edge {from} → {to} expected {from} to complete first"
+                                )));
+                            }
+                            if !check(from, to, *level) {
+                                return Err(OrchestrationError::Other(format!(
+                                    "GATE_UNMET: {from} → {to} requires {level} to be passed",
+                                    level = level.as_str()
+                                )));
+                            }
                         }
                     }
                 }
@@ -472,7 +495,8 @@ impl Workflow {
                 order.push(d.clone());
             }
         }
-        Ok(order)
+        let snapshot = outputs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok((order, snapshot))
     }
 
     /// One wave: every listed phase runs concurrently, each phase runs its

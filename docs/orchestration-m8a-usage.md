@@ -45,6 +45,8 @@ Server 里 tool registry 被 `ServerState` 持有，但 tool 又需要访问 `Se
 
 `Workflow::run_with_gate_check` 只接受 `Arc<dyn Fn(from, to, level) -> bool>`，不做 phase→task 映射。这在 CLI 场景够用（Phase 3 集成测试直接闭包 return true / false），但真实业务里 phase→task 是 1:N 甚至 M:N 的，caller 得自己想清楚映射表——`ServerState::orchestrator` 是 per-session 的，没有 phase-level 存储。如果 Phase 5 要往 server 端接这条路径，`WorkflowPhaseTaskBinding` 这种一等公民的 spec 结构大概要提上来。
 
+> M8-B 补充：既然 `edge_gates` 现在能被 `WorkflowSpecFile::to_spec()` 解析出来，就必须避免“解析了却不执行”的静默失效。离线 `workflow run` 走的是无账本的 `run_and_collect`，所以 CLI 现在会在 spec 带 `[[edges]] gate` 时显式打印一行“scheduling-only”提示；而真正持有 §33 账本的宿主改用下文 item 7 新增的 `run_and_collect_with_gate`，即可一次拿到门禁拦截 + 阶段间 relay。
+
 **2. `ToolContext.session_id: Option<SessionId>` 的 None 语义**
 
 Phase 2 加了个 Option 字段：loop 的 tool dispatch 走 `Some(sid)`，`invoke()` 走 `None`。这在 `task.create` / `task.transit` 上表现为"裸 `invoke` 直接 tool error"（见 `tests/tools.rs::task_tools_refuse_without_a_bound_session`）。这个设计对，但一开始没写文档，读代码时要靠 §23 pipeline 的 `invoke_in` 定义才能确认。建议下一次 touch `ToolContext` 时把这个"None 表示无 host 上下文（例如 plugin 直调 / 单测）"写进字段注释。
@@ -88,6 +90,7 @@ M8-A 当时的现状：compose 子 agent 会老实回答"我没有前面几轮�
 - **只读、按祖先注入**：`UnitContext { upstream: &BTreeMap<String,String> }` 只暴露该 phase **传递祖先**（`WorkflowSpec::ancestors` 沿 edges 反向可达）的 unit 产出，key 为 `"{phase}/{unit}"`。并行的、无依赖的 sibling 一律看不到，分支天然隔离。
 - **零新事件**：上游文本被拼进下游子 agent 的 prompt（`# 上游阶段产出` 标题下），于是 child 自己的 `user/message@1` 就成了数据流的权威留痕——不加 event kind、不动 SCHEMA_VERSION。证据见 [`examples/fixtures/weekly-report-child-compose.jsonl`](../examples/fixtures/weekly-report-child-compose.jsonl)（真实 DeepSeek-V4-Flash：compose child 2201 字符的 prompt 里含 `上游阶段产出` 且引用了 collect 的正文）。
 - **回传给 caller**：新增 `Workflow::run_and_collect` 返回 `Vec<String>` 完成序 + `BTreeMap<String,String>` 全部 unit 产出，`run` 变为它的薄封装（行为不变）。CLI `workflow run --live` 结尾会打印这段 relayed outputs。
+- **门禁 + relay 合体**：`run_with_gate_check`（只要完成序）与 `run_and_collect`（只要 relay）此前各有自己的 wave 循环、只能二选一。抽出单一引擎 `Workflow::run_graph(…, gate_check: Option<GateCheck>)` 后两者都变薄封装（顺带消掉重复的拓扑循环），并新增 `run_and_collect_with_gate` 一次拿到「完成序 + 全部 relay 产出 + 门禁拦截」。单测 `gated_and_relayed_run_composes_both` / `gated_and_relayed_run_blocks_before_downstream_when_gate_fails` 固定：门禁通过时下游照常收到上游 relay，门禁不过时在派发下游 unit 之前就以 `GATE_UNMET` 返回（仍 0 新事件、既有方法签名不变）。
 
 实测（默认预算，真实模型）：`collect → [分析 ‖ 安全] barrier → compose` 四个 child 全 `Completed`，compose 正文真正综合了 collect 的主题清单与 analyze 的风险点（"依赖升级已完成兼容性验证、安全补丁已覆盖，但…存在回归与多版本并存"），不再出现"我没有上下文"。单测覆盖：`downstream_phase_receives_upstream_outputs` / `relay_only_flows_to_transitive_ancestors_not_parallel_siblings` / `barrier_upstream_units_all_reach_the_dependent_phase` / `subagent_phase_runner_embeds_upstream_in_child_prompt`。
 

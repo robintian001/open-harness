@@ -685,3 +685,71 @@ fn spec_file_detects_cycle_before_running() {
     let err = file.to_spec().unwrap_err().to_string();
     assert!(err.contains("cycle"), "got: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// M8-B: gate check and pipeline relay compose on one run path
+// ---------------------------------------------------------------------------
+
+/// A gated pipeline that also relays: with the gate passing, the downstream
+/// phase both receives upstream outputs through `UnitContext` *and* the caller
+/// gets the full `"{phase}/{unit}"` map back — the product neither
+/// `run_with_gate_check` (drops outputs) nor `run_and_collect` (no gate) gives.
+#[tokio::test]
+async fn gated_and_relayed_run_composes_both() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("up", PhaseKind::Pipeline).with_units(["u1"]));
+    spec.phase(Phase::new("down", PhaseKind::Pipeline).with_units(["d1"]));
+    spec.edge("up", "down");
+    spec.edge_gate("up", "down", GateLevel::L1);
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let check = Arc::new(|_f: &str, _t: &str, _l: GateLevel| true);
+    let (done, outputs) = wf
+        .run_and_collect_with_gate(&sess, Arc::new(RelayRunner { seen: seen.clone() }), check)
+        .await
+        .unwrap();
+
+    assert_eq!(done, vec!["up".to_string(), "down".into()]);
+    assert_eq!(
+        outputs.get("up/u1").map(String::as_str),
+        Some("up::u1-output")
+    );
+    assert_eq!(
+        outputs.get("down/d1").map(String::as_str),
+        Some("down::d1-output")
+    );
+    let seen = seen.lock().await;
+    let down = seen.iter().find(|(k, _)| k == "down/d1").expect("down ran");
+    assert!(
+        down.1.iter().any(|k| k == "up/u1"),
+        "down must still receive the relayed upstream: {:?}",
+        down.1
+    );
+}
+
+/// With the gate refusing, the shared engine stops before scheduling the
+/// downstream phase: `up` runs (and relays) but `down` never dispatches a unit.
+#[tokio::test]
+async fn gated_and_relayed_run_blocks_before_downstream_when_gate_fails() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("up", PhaseKind::Pipeline).with_units(["u1"]));
+    spec.phase(Phase::new("down", PhaseKind::Pipeline).with_units(["d1"]));
+    spec.edge("up", "down");
+    spec.edge_gate("up", "down", GateLevel::L1);
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let check = Arc::new(|_f: &str, _t: &str, _l: GateLevel| false);
+    let err = wf
+        .run_and_collect_with_gate(&sess, Arc::new(RelayRunner { seen: seen.clone() }), check)
+        .await
+        .expect_err("gate must refuse the run");
+    assert!(err.to_string().contains("GATE_UNMET"), "got: {err}");
+
+    let seen = seen.lock().await;
+    let keys: Vec<&str> = seen.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, vec!["up/u1"], "down must not run under an unmet gate");
+}

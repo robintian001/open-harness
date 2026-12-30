@@ -1030,6 +1030,16 @@ async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
     let s = file
         .to_spec()
         .map_err(|e| CoreError::Config(e.to_string()))?;
+    // The offline `workflow run` path schedules on the DAG alone and has no §33
+    // gate ledger to consult, so a declared `[[edges]] gate` cannot be evaluated
+    // here. Say so instead of silently dropping it — a host that owns a ledger
+    // enforces gates via `Workflow::run_and_collect_with_gate` (relay + gate).
+    if !s.edge_gates.is_empty() {
+        println!(
+            "  note: {} edge gate(s) declared; the offline runner has no §33 ledger, so they are scheduling-only here",
+            s.edge_gates.len()
+        );
+    }
 
     let (engine, mgr) = orchestration_stack(cfg).await?;
     let session = mgr.create().await?;
