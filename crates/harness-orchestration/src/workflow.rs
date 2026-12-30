@@ -658,15 +658,57 @@ impl SubAgentPhaseRunner {
 /// Compose a sub-agent prompt: the phase-prefixed unit brief, plus (when this
 /// phase has upstream dependencies) their recorded outputs under a factual
 /// "do not fabricate" heading. Keys sort deterministically (BTreeMap).
+///
+/// M8-B (prompt budget): a wide fan-in multiplies upstream text straight into
+/// every downstream child, so each entry is capped at
+/// [`MAX_RELAY_CHARS_PER_UNIT`] chars and the whole `# 上游阶段产出` section is
+/// capped at [`MAX_RELAY_TOTAL_CHARS`]; entries past the total budget are
+/// dropped behind a deterministic marker. The *stored* relay (`outputs` /
+/// [`UnitContext`]) keeps full text — only the composed prompt is bounded, so a
+/// host reading the collected map later still sees everything.
 fn build_prompt(phase: &str, unit: &str, ctx: &UnitContext<'_>) -> String {
     let mut prompt = format!("[{phase}] {unit}");
-    if !ctx.upstream.is_empty() {
-        prompt.push_str("\n\n# 上游阶段产出（仅作事实依据，缺失处不要编造）");
-        for (key, text) in ctx.upstream.iter() {
-            prompt.push_str(&format!("\n\n## {key}\n{text}"));
+    if ctx.upstream.is_empty() {
+        return prompt;
+    }
+    prompt.push_str("\n\n# 上游阶段产出（仅作事实依据，缺失处不要编造）");
+    let mut used = 0usize;
+    let mut omitted = 0usize;
+    // BTreeMap iteration is already sorted by key; keep that so which entries
+    // survive the total budget is stable across runs.
+    for (idx, (key, text)) in ctx.upstream.iter().enumerate() {
+        let (body, cut) = truncate_chars(text, MAX_RELAY_CHARS_PER_UNIT);
+        let section = format!("\n\n## {key}\n{body}{}", if cut { "…" } else { "" });
+        if used + section.chars().count() > MAX_RELAY_TOTAL_CHARS {
+            omitted = ctx.upstream.len() - idx;
+            break;
         }
+        used += section.chars().count();
+        prompt.push_str(&section);
+    }
+    if omitted > 0 {
+        prompt.push_str(&format!(
+            "\n\n（另有 {omitted} 个上游产出因超出提示预算被省略）"
+        ));
     }
     prompt
+}
+
+/// Per-unit / total ceilings on how much upstream text one child prompt may
+/// carry. Chosen so a normal few-phase DAG never truncates (weekly-report's
+/// children are well under these) while a pathological wide fan-in or a runaway
+/// upstream answer cannot blow the downstream context window. See
+/// [`build_prompt`].
+const MAX_RELAY_CHARS_PER_UNIT: usize = 1_200;
+const MAX_RELAY_TOTAL_CHARS: usize = 6_000;
+
+/// First `max` chars of `s`, plus whether truncation happened. Char-indexed
+/// (not byte) so multi-byte CJK never splits mid-codepoint.
+fn truncate_chars(s: &str, max: usize) -> (&str, bool) {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => (&s[..i], true),
+        None => (s, false),
+    }
 }
 
 #[async_trait]

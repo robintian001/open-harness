@@ -596,6 +596,94 @@ async fn subagent_phase_runner_embeds_upstream_in_child_prompt() {
     assert!(found_compose_prompt, "compose child prompt not found");
 }
 
+/// The relay's *storage* is unbounded (a host reading the collected map must see
+/// the whole upstream answer), but the *prompt* handed to a downstream child is
+/// capped: an overlong upstream output is truncated with an ellipsis and its tail
+/// never reaches the child, keeping a wide fan-in from blowing the context.
+#[tokio::test]
+async fn subagent_phase_runner_bounds_upstream_in_child_prompt() {
+    let long = format!("HEAD-{}TAILCUT", "x".repeat(2000)); // ~2012 chars
+    let mock = Arc::new(MockAdapter::new(vec![
+        vec![ChatChunk::TextDelta(long.clone()), ChatChunk::Done],
+        vec![ChatChunk::TextDelta("final report".into()), ChatChunk::Done],
+    ]));
+    let manager = Arc::new(SessionManager::new(Arc::new(InMemoryPersistence::new())));
+    let invoker = Arc::new(RegistryInvoker::new(
+        shared_registry(ToolRegistry::new()),
+        std::path::Path::new("."),
+        None,
+    ));
+    let engine = Arc::new(AgentLoop::new(
+        mock as Arc<dyn harness_core::llm::LlmAdapter>,
+        invoker as Arc<dyn ToolInvoker>,
+        &LlmConfig::default(),
+    ));
+    let coordinator = Arc::new(SubAgentCoordinator::new(
+        manager.clone(),
+        engine.clone(),
+        OrchestrationConfig::default(),
+    ));
+    let sess = manager.create().await.unwrap();
+
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("collect", PhaseKind::Pipeline).with_units(["draft"]));
+    spec.phase(Phase::new("compose", PhaseKind::Pipeline).with_units(["write"]));
+    spec.edge("collect", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+    let runner = Arc::new(SubAgentPhaseRunner::new(
+        coordinator.clone(),
+        CancellationToken::new(),
+    ));
+
+    let (done, outputs) = wf.run_and_collect(&sess, runner).await.unwrap();
+    assert_eq!(done, vec!["collect".to_string(), "compose".into()]);
+    // (1) stored relay keeps the FULL upstream text.
+    assert!(
+        outputs
+            .get("collect/draft")
+            .map(|t| t.contains("TAILCUT"))
+            .unwrap_or(false),
+        "collected output must not be truncated"
+    );
+
+    // (2) only the downstream prompt is bounded.
+    let mut checked = false;
+    for m in manager.list().await.unwrap() {
+        if m.session_id == sess.id() {
+            continue;
+        }
+        let child = manager.get(m.session_id).await.unwrap().unwrap();
+        for ev in child.read_all().await.unwrap() {
+            if let EventPayload::UserMessage(p) = &ev.payload {
+                if p.content
+                    .as_text()
+                    .is_some_and(|t| t.contains("[compose] write"))
+                {
+                    let body = p.content.as_text().unwrap();
+                    assert!(
+                        body.contains("上游阶段产出") && body.contains("HEAD-"),
+                        "compose prompt must still embed the upstream head: {body}"
+                    );
+                    assert!(
+                        body.contains('…'),
+                        "overlong upstream must carry a truncation ellipsis"
+                    );
+                    assert!(
+                        !body.contains("TAILCUT"),
+                        "truncation must drop the tail beyond the per-unit cap"
+                    );
+                    assert!(
+                        body.chars().count() < long.chars().count(),
+                        "bounded prompt must be shorter than the full upstream"
+                    );
+                    checked = true;
+                }
+            }
+        }
+    }
+    assert!(checked, "compose child prompt not found");
+}
+
 // ---- WorkflowSpecFile: the disk/wire form now lives in the library (M8-B) ----
 
 #[test]
