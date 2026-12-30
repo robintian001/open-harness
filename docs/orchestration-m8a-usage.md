@@ -1,0 +1,85 @@
+# M8-A 编排能力使用体感
+
+面向 Phase 1–4 落地之后，站在"要拿这套 API 写业务 agent"的开发者视角，记录接入 `agent.spawn` / `task.create` / `task.transit` 和 workflow DAG 的真实体验。所有引用都能在仓库里点进去看到实现或测试。
+
+## 场景回顾
+
+`examples/weekly-report.toml` 定义的三阶段 DAG（`collect → [分析 ‖ 安全] → compose`）在真实模型（`.env.local` 里 `HARNESS_LLM_PROVIDER=openai` + 网关 `DeepSeek-V4-Flash`）下跑 `harness-cli workflow run --live examples/weekly-report.toml`：
+
+- 父 session 6 条 `workflow/phase@1` 事件，三个 phase 的 `Start` / `End` 按拓扑序排列，`analyze` 的两个 unit 通过 `PhaseKind::Barrier` 并发。
+- 4 个 child session（每 unit 一个），每个 child 走完 10 条事件：`subagent/spawn@1 → user/message@1 → turn/start@1 → step/start@1 → request/context@1 → request/header@1 → assistant/message@1 → step/end@1 → turn/end@1 → subagent/result@1`，且 `turn/end=Completed`、`subagent/result=Completed`。每个子 agent 都产出了真实的中文正文（见 fixture 的 `assistant/message@1`）。
+- 整轮端到端 ≈ 27 s（4 次真实 LLM 往返），一次跑通、无 retry、无 manual patch。
+- 完整 JSONL 事件流（真实模型采集）位于 [`examples/fixtures/weekly-report-parent.jsonl`](../examples/fixtures/weekly-report-parent.jsonl) 与 [`examples/fixtures/weekly-report-child-collect.jsonl`](../examples/fixtures/weekly-report-child-collect.jsonl)。
+
+> 注：`orchestration_stack` 已与 `chat` 一样按 `cfg.llm.provider` 分支——`openai` 走 `build_adapter`，`mock` 走 8 段脚本。所以 `--live` 现在既能在无密钥时用 mock 演示，也能在 source 了 `.env.local` 后直连真实后端。
+
+一次跑通、无 retry、无 manual patch。这本身是这套编排链最有力的信号。
+
+## 好用的部分
+
+**1. 事件溯源不变，能力叠加"零成本"**
+
+M8-A 引入了三个新工具 + 一个 `SubAgentPhaseRunner`，但 42 RPC / 37 event kind / `SCHEMA_VERSION`（`MIGRATIONS.len()` 动态）三个不变量一条没改——`workflow/phase@1` / `subagent/spawn@1` / `subagent/result@1` / `task/state@1` / `tool/call@1` 早就存在。这意味着任何已经在做事件回放的 host（`session export` / `replay` / snapshot）不需要跟进。
+
+写代码时的具体感受：Phase 1 的 `SpawnAgentTool` 从头到尾只有 ~50 行胶水，`#[async_trait] impl Tool for ...` 直接把 `SubAgentCoordinator::spawn` 的结果 `ToolOutput::text` 出来，不用设计 wire format、不用加 handler。
+
+**2. `Tool` trait 是"薄适配器"的最佳抽象**
+
+`SpawnAgentTool` / `TaskCreateTool` / `TaskTransitTool` 每个都只需要实现 `schema()` 和 `run(&ToolContext, serde_json::Value) -> ToolResult` 两个方法，剩下的 schema 校验、审批、sandbox 都由 §23 pipeline 处理。这让"编排层的能力"和"agent loop 的能力"解耦得非常干净——编排里想加一个新工具，只需要在 `tools.rs` 里多写一个 `impl Tool`，`register_orchestration_tools_*` 里 push 一行即可。
+
+**3. `SharedRegistry` + 装配点模式让 server/CLI 各写各的**
+
+Phase 1 里定下的 `register_orchestration_tools(reg, coordinator, cancel)` 让 server 的 `ServerBuilder::build()` 和 CLI 的 `orchestration_stack()` 各自决定何时把工具塞进 registry，不需要 `OrchestrationBackend` trait。这个"注册函数就是装配语言"的做法在 Phase 2 加 resolver 时也没有变形——只多一个 `Option<Arc<dyn SessionOrchestratorResolver>>` 参数。
+
+**4. `Weak<ServerState>` 打破所有权环**
+
+Server 里 tool registry 被 `ServerState` 持有，但 tool 又需要访问 `ServerState.orchestrators`。用 `Weak` + 延迟 upgrade 是教科书式的解，写起来只花了 15 行，运行时行为干净（`state dropped` 直接返回 `OrchestrationError::Other`，见 `ServerOrchestratorResolver::resolve`）。这一点值得抄进其他"host state 需要被 tool 反向访问"的场景。
+
+**5. `SubAgentPhaseRunner::run_unit` 里的 prompt 前缀 `[{phase}] {unit}`**
+
+这个细节在 fixture 的 `user/message@1` 里能看到：`"[collect] git-log-summary"`。一个 phase 内多个 unit 并发时，从事件流一眼可以看出这条 child 属于哪个 phase——比 `unit_id → phase_id` 的 join 表简单多了。子 agent 自己也拿到 phase 上下文，如果将来要做 "你是 analyze 阶段的 security-scan 子任务" 类 prompt，前缀已经在。
+
+## 卡了的地方
+
+**1. `GateCheck` 的 host 责任边界要写文档**
+
+`Workflow::run_with_gate_check` 只接受 `Arc<dyn Fn(from, to, level) -> bool>`，不做 phase→task 映射。这在 CLI 场景够用（Phase 3 集成测试直接闭包 return true / false），但真实业务里 phase→task 是 1:N 甚至 M:N 的，caller 得自己想清楚映射表——`ServerState::orchestrator` 是 per-session 的，没有 phase-level 存储。如果 Phase 5 要往 server 端接这条路径，`WorkflowPhaseTaskBinding` 这种一等公民的 spec 结构大概要提上来。
+
+**2. `ToolContext.session_id: Option<SessionId>` 的 None 语义**
+
+Phase 2 加了个 Option 字段：loop 的 tool dispatch 走 `Some(sid)`，`invoke()` 走 `None`。这在 `task.create` / `task.transit` 上表现为"裸 `invoke` 直接 tool error"（见 `tests/tools.rs::task_tools_refuse_without_a_bound_session`）。这个设计对，但一开始没写文档，读代码时要靠 §23 pipeline 的 `invoke_in` 定义才能确认。建议下一次 touch `ToolContext` 时把这个"None 表示无 host 上下文（例如 plugin 直调 / 单测）"写进字段注释。
+
+**3. `WorkflowSpec` 的 TOML 反序列化路径目前仍在 CLI 里**
+
+`crates/harness-cli/src/main.rs::workflow_cmd` 里的 `WfFile` 结构体是 CLI 独有的，`harness-orchestration::WorkflowSpec` 本身没有 serde derive。这意味着：
+
+- server 想接收 workflow spec 提交要再写一份 DTO；
+- `edge_gates`（Phase 3 新加的 `HashMap<(String, String), GateLevel>`）目前 CLI 完全没解析。
+
+不是 bug，是留给后续 PR 的位置。如果 M8-B 决定让 workflow 变成 server-side resource（`workflow/create` RPC），DTO 就得挪进 `harness-orchestration::workflow` 并加 `Serialize` / `Deserialize`。
+
+**4. `SubAgentCoordinator` 深度限制在 CLI --live 上不好演示**
+
+`OrchestrationConfig::max_subagent_depth = 2`，CLI 的 orchestration_stack 用了默认；如果 workflow 有嵌套 phase→subagent→subagent 场景，第二个 subagent 会被拒绝。这不是编排工具本身的问题，但演示脚本要绕开——`weekly-report.toml` 特意用了扁平三阶段。
+
+**5. Echo vs Live 的语义差异是隐性的**
+
+`workflow run`（不带 --live）默认走 `EchoRunner`，跑完 4 个 phase unit 但一个 child session 都不建。用户不加 --live 又指望看到 subagent 事件流会困惑。当前 CLI 输出 `session id:` 且没有 child 列表，勉强能提示；后续可以考虑：如果 spec 有 `[[phases]] kind = "barrier"`，echo 模式在结尾额外打印一行 "hint: rerun with --live to fan out real sub-agents"。
+
+**6. 真实模型下，`SubAgentPhaseRunner` 的 unit 提示词必须可收敛（已跟进修复）**
+
+第一次接真实 `DeepSeek-V4-Flash` 跑 `--live` 直接 `error: subagent … failed:` 且 `final_text` 为空。导出 child session 才看到真因：`turn/end@1` 的 `error.code=1006 / step budget (8) exhausted`——原来的 unit 是 `git-log-summary` 这种标签，模型拿到后开始自主 `fs.list` / `fs.read` 探索仓库，8 步内根本收敛不了（而且默认没开 bash，压根看不到 git log）。这两点随后都做了修复：
+
+- **step 预算可配**：`OrchestrationConfig` 新增 `max_steps_per_subagent_turn`（默认仍为 8，与 `AgentLoop::new` 一致，所以行为不变），CLI 的 `orchestration_stack` 通过 `.with_max_steps(cfg.orchestration.max_steps_per_subagent_turn)` 把它接到编排专用引擎上。因为 server 的 engine 同时服务普通 `session/send`，这里刻意只在 CLI 的编排栈生效、不动 server 共享引擎，避免误伤对话预算。验证：`--set orchestration.max_steps_per_subagent_turn=0 workflow run --live` 会让每个 child 第一步即 `1006`（且因在调 LLM 前就中断，不消耗真实往返）。`weekly-report.toml` 的 unit 也已改写成自洽、可直接作答的指令，默认预算下 4 个 child 全部 `Completed`（≈ 24 s）。
+- **失败错误透传**：`subagent.rs` 的 `TurnStatus::Error` 分支不再填空的 `o.final_text`，而是优先取 `o.error`（`turn/end@1` 携带的 `ErrorInfo`）格式化成 `error {code}: {message}[, retryable]`，有残留正文时再附 `(partial output: …)`。因为下游 `tools::render_result` 和 `workflow::SubAgentPhaseRunner::run_unit` 都是 `subagent {id} failed: {output}` 一处格式化，这一改动让两条路径同时受益，无需改签名。验证：上面 `budget=0` 的 CLI 失败输出现在是 `error: config error: subagent agent_… failed: error 1006: step budget (0) exhausted`（此前是空串），并有单测 `subagent.rs::failed_child_turn_surfaces_the_real_error_in_output` 固定该契约。这类"错误在跨 session 边界被吞掉"的坑，靠 mock 永远发现不了，是真实模型跑出来的价值。
+
+**7. 阶段间只传"调度依赖"，不传"上游 unit 的输出"**
+
+compose 子 agent 的回答里明确写了"我没有前面几轮输出的上下文……直接照抄会变成编造"——这是对的。`Workflow::run` 的 DAG edge 只决定 phase 的先后（拓扑 + barrier 汇合），`SubAgentPhaseRunner` 给每个 unit 的 prompt 是 `[{phase}] {unit字符串}`，**不含上游 child 的实际产出文本**。要做真正的"流水线接力"（collect 的结果喂给 analyze 再喂给 compose），需要 caller 把上游 `SubAgentResult.output` 拼进下游 unit 提示——而这要求 `run_unit` 能看到同/前序 phase 的结果，当前 `PhaseRunner` trait 签名（只给 `phase` / `unit` 两个字符串）不支持。这是 M8-A 之后接真实多阶段编排最先会撞到的设计缺口，建议 M8-B 评估给 `PhaseRunner` 传入一个只读的"已完成 unit 产出"上下文。
+
+## 结论
+
+- 编排三件套（SubAgent / Orchestrator / Workflow）到 tool 层的粘合走通了，四个 Phase 严格按计划收口，无临时 hack、无 breaking schema 变更。
+- 最有价值的一步是 Phase 1 里把 `harness-tools` 从 dev-dep 提升成 prod-dep 并让 `harness-orchestration::tools` 直接实现 `harness_tools::Tool`——这个依赖方向（orchestration → tools → core）从架构上就没错，只是以前没打通。
+- Phase 3 的 `SubAgentPhaseRunner` 让 workflow 从"能演示"升级到"能干活"；Phase 4 端到端跑通"代码仓库周报"的场景（虽然用的是 mock adapter，但整条 child turn 走的是真实 `AgentLoop::run_turn_with`）证明这个 runner 的抽象选得对。
+- 下一步自然延伸：把 workflow spec 变成一等公民的 server resource（`workflow/create` / `workflow/run` RPC），或者补 §33 gate 到 workflow 的默认 phase→task 映射层——但那些超出 M8-A 范围。

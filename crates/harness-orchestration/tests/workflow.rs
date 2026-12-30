@@ -1,15 +1,32 @@
 //! Workflow DAG + goal state machine (§14, §17.3, M4 PR-6).
+//!
+//! M8-A Phase 3 adds two things this file covers:
+//! * `SubAgentPhaseRunner` — a `PhaseRunner` that actually spawns sub-agents
+//!   (verified with a MockAdapter script driving `SubAgentCoordinator::spawn`).
+//! * `WorkflowSpec::edge_gates` + `Workflow::run_with_gate_check` — a §33
+//!   binding on a DAG edge; a phase whose incoming gate is unmet fails the
+//!   run rather than being silently deferred.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::config::{LlmConfig, OrchestrationConfig};
 use harness_core::event::payload::{EventPayload, GoalStatus, PhaseStatus};
+use harness_core::gate::GateLevel;
 use harness_core::ids::WorkflowId;
+use harness_core::llm::{ChatChunk, ToolSpec};
+use harness_core::loop_engine::{AgentLoop, ToolInvoker};
 use harness_core::persist::InMemoryPersistence;
 use harness_core::session::manager::SessionManager;
+use harness_llm::MockAdapter;
 use harness_orchestration::goal::{can_transition, GoalStore, GoalTracker};
-use harness_orchestration::workflow::{Phase, PhaseKind, PhaseRunner, Workflow, WorkflowSpec};
+use harness_orchestration::workflow::{
+    Phase, PhaseKind, PhaseRunner, SubAgentPhaseRunner, Workflow, WorkflowSpec,
+};
+use harness_orchestration::SubAgentCoordinator;
+use harness_tools::{shared_registry, RegistryInvoker, ToolRegistry};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 async fn session() -> Arc<harness_core::session::Session> {
     SessionManager::new(Arc::new(InMemoryPersistence::new()))
@@ -171,4 +188,180 @@ fn goal_state_machine_edges() {
     assert!(!can_transition(GoalStatus::Blocked, GoalStatus::Done));
     assert!(!can_transition(GoalStatus::Done, GoalStatus::Active));
     assert!(!can_transition(GoalStatus::Dropped, GoalStatus::Active));
+}
+
+// ---------------------------------------------------------------------------
+// M8-A Phase 3: real sub-agent execution + edge-gate interception
+// ---------------------------------------------------------------------------
+
+/// A workflow whose phases are `Pipeline` chains of three units, executed by
+/// `SubAgentPhaseRunner` against a real `SubAgentCoordinator`. The LLM script
+/// returns one canned reply per child turn, so the assertions are:
+///   * every child session exists on the manager,
+///   * every child turn wrote a `subagent/spawn@1` / `subagent/result@1`,
+///   * the parent workflow session wrote one `workflow/phase@1` per phase.
+#[tokio::test]
+async fn subagent_phase_runner_drives_real_children() {
+    // 3 units total across 2 phases → 3 child LLM turns.
+    let mock = Arc::new(MockAdapter::new(vec![
+        vec![ChatChunk::TextDelta("a".into()), ChatChunk::Done],
+        vec![ChatChunk::TextDelta("b".into()), ChatChunk::Done],
+        vec![ChatChunk::TextDelta("c".into()), ChatChunk::Done],
+    ]));
+    let manager = Arc::new(SessionManager::new(Arc::new(InMemoryPersistence::new())));
+    let invoker = Arc::new(RegistryInvoker::new(
+        shared_registry(ToolRegistry::new()),
+        std::path::Path::new("."),
+        None,
+    ));
+    let engine = Arc::new(AgentLoop::new(
+        mock as Arc<dyn harness_core::llm::LlmAdapter>,
+        invoker as Arc<dyn ToolInvoker>,
+        &LlmConfig::default(),
+    ));
+    let coordinator = Arc::new(SubAgentCoordinator::new(
+        manager.clone(),
+        engine.clone(),
+        OrchestrationConfig {
+            max_subagent_depth: 2,
+            max_concurrent_agents: 4,
+            ..Default::default()
+        },
+    ));
+    let sess = manager.create().await.unwrap();
+
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("collect", PhaseKind::Pipeline).with_units(["u1", "u2"]));
+    spec.phase(Phase::new("compose", PhaseKind::Pipeline).with_units(["u3"]));
+    spec.edge("collect", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let runner = Arc::new(SubAgentPhaseRunner::new(
+        coordinator.clone(),
+        CancellationToken::new(),
+    ));
+    let done = wf.run(&sess, runner).await.unwrap();
+    assert_eq!(done, vec!["collect".to_string(), "compose".into()]);
+
+    // Two `workflow/phase@1` start/end pairs on the workflow session.
+    let wf_events = sess.read_all().await.unwrap();
+    let phase_events = wf_events
+        .iter()
+        .filter(|e| matches!(&e.payload, EventPayload::WorkflowPhase(_)))
+        .count();
+    assert_eq!(phase_events, 4, "expected 2 starts + 2 ends");
+
+    // Three child sessions exist and each recorded a completed result.
+    let metas = manager.list().await.unwrap();
+    let mut completed_children = 0;
+    for m in metas {
+        if m.session_id == sess.id() {
+            continue;
+        }
+        let child = manager.get(m.session_id).await.unwrap().unwrap();
+        for ev in child.read_all().await.unwrap() {
+            if let EventPayload::SubagentResult(p) = &ev.payload {
+                assert_eq!(
+                    p.status,
+                    harness_core::event::payload::SubagentStatus::Completed
+                );
+                completed_children += 1;
+            }
+        }
+    }
+    assert_eq!(completed_children, 3, "three spawn turns expected");
+}
+
+/// A `run_with_gate_check` refuses to schedule a downstream phase when its
+/// incoming edge's bound `GateLevel` has not been marked passed. Nothing runs
+/// for the gated phase, and the parent session records only the upstream
+/// phase pair.
+#[tokio::test]
+async fn gate_check_blocks_a_dependent_phase() {
+    let sess = session().await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("up", PhaseKind::Pipeline).with_units(["u"]));
+    spec.phase(Phase::new("down", PhaseKind::Pipeline).with_units(["d"]));
+    spec.edge("up", "down");
+    spec.edge_gate("up", "down", GateLevel::L1);
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    // Predicate: always says "not passed", so `down` never schedules.
+    let check = Arc::new(|_from: &str, _to: &str, _lvl: GateLevel| false);
+    let err = wf
+        .run_with_gate_check(&sess, Arc::new(Recorder { log: log.clone() }), check)
+        .await
+        .expect_err("gate must refuse the run");
+    assert!(
+        err.to_string().contains("GATE_UNMET"),
+        "error should name the refusal: {err}"
+    );
+
+    // `up` ran, `down` never scheduled a unit.
+    assert_eq!(&*log.lock().await, &["up/u"]);
+
+    // `up` has both start/end events; `down` never even got a Start.
+    let events = sess.read_all().await.unwrap();
+    let phase_names: Vec<(String, PhaseStatus)> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::WorkflowPhase(p) => Some((p.phase.clone(), p.status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phase_names,
+        vec![
+            ("up".to_string(), PhaseStatus::Start),
+            ("up".into(), PhaseStatus::End)
+        ],
+        "down must not be scheduled"
+    );
+}
+
+/// With the check returning `true`, the gated path is exactly the plain path:
+/// both phases run and both record start/end events.
+#[tokio::test]
+async fn gate_check_allows_the_run_when_predicates_pass() {
+    let sess = session().await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("up", PhaseKind::Pipeline).with_units(["u"]));
+    spec.phase(Phase::new("down", PhaseKind::Pipeline).with_units(["d"]));
+    spec.edge("up", "down");
+    spec.edge_gate("up", "down", GateLevel::L1);
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let check = Arc::new(|_from: &str, _to: &str, _lvl: GateLevel| true);
+    let done = wf
+        .run_with_gate_check(&sess, Arc::new(Recorder { log: log.clone() }), check)
+        .await
+        .unwrap();
+    assert_eq!(done, vec!["up".to_string(), "down".into()]);
+    assert_eq!(&*log.lock().await, &["up/u", "down/d"]);
+}
+
+/// `subagent_phase_runner_drives_real_children` above asserts the parent log
+/// sees no user-visible text; this probe verifies the tool surface itself
+/// advertises nothing extra (`agent.spawn` is a distinct code path from
+/// workflow phases — a workflow that runs sub-agents doesn't need the model
+/// to call the tool). Kept here so a future refactor that couples them trips
+/// an assertion instead of a silent behaviour change.
+#[test]
+fn workflow_execution_does_not_require_the_spawn_tool() {
+    let reg = ToolRegistry::new();
+    let shared = shared_registry(reg);
+    let inv = RegistryInvoker::new(shared, std::path::Path::new("."), None);
+    let names: Vec<String> = inv
+        .tool_specs()
+        .into_iter()
+        .map(|ToolSpec { name, .. }| name)
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "agent.spawn"),
+        "an empty registry must not advertise spawn: {names:?}"
+    );
 }

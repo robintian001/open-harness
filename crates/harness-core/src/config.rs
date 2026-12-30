@@ -440,6 +440,12 @@ pub struct OrchestrationConfig {
     pub max_concurrent_agents: usize,
     /// Mode used when a caller does not specify fork vs. spawn.
     pub subagent_default_mode: SubagentMode,
+    /// Per-turn step budget for sub-agent driven turns (M8-A). Defaults to the
+    /// same 8 as `AgentLoop::new` so orchestration behaves unchanged unless a
+    /// profile raises it; a workflow whose phases call tools often needs more,
+    /// because a child that exhausts it ends on `turn/end@1` with
+    /// `BUDGET_EXCEEDED` (1006) and the phase fails.
+    pub max_steps_per_subagent_turn: u32,
 }
 
 impl Default for OrchestrationConfig {
@@ -448,6 +454,7 @@ impl Default for OrchestrationConfig {
             max_subagent_depth: 2,
             max_concurrent_agents: 4,
             subagent_default_mode: SubagentMode::Spawn,
+            max_steps_per_subagent_turn: 8,
         }
     }
 }
@@ -1581,6 +1588,7 @@ mod tests {
         assert_eq!(cfg.orchestration.max_subagent_depth, 2);
         assert_eq!(cfg.orchestration.max_concurrent_agents, 4);
         assert_eq!(cfg.orchestration.subagent_default_mode, SubagentMode::Spawn);
+        assert_eq!(cfg.orchestration.max_steps_per_subagent_turn, 8);
         assert!(!cfg.intent.persist);
         assert!(cfg.plugins.is_empty());
     }
@@ -1591,12 +1599,13 @@ mod tests {
         write(
             dir.path(),
             "profiles/orch.toml",
-            "[orchestration]\nmax_subagent_depth = 5\nmax_concurrent_agents = 8\nsubagent_default_mode = \"fork\"\n\n[intent]\npersist = true\n",
+            "[orchestration]\nmax_subagent_depth = 5\nmax_concurrent_agents = 8\nsubagent_default_mode = \"fork\"\nmax_steps_per_subagent_turn = 16\n\n[intent]\npersist = true\n",
         );
         let cfg = HarnessConfig::load_from(dir.path(), Some("orch"), &[]);
         assert_eq!(cfg.orchestration.max_subagent_depth, 5);
         assert_eq!(cfg.orchestration.max_concurrent_agents, 8);
         assert_eq!(cfg.orchestration.subagent_default_mode, SubagentMode::Fork);
+        assert_eq!(cfg.orchestration.max_steps_per_subagent_turn, 16);
         assert!(cfg.intent.persist);
     }
 

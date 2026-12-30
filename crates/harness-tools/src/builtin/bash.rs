@@ -209,6 +209,7 @@ mod tests {
             sandbox: Some(sandbox),
             sandbox_spec: spec,
             event_bus: None,
+            session_id: None,
         }
     }
 
@@ -324,6 +325,7 @@ mod tests {
             sandbox: None,
             sandbox_spec: spec,
             event_bus: None,
+            session_id: None,
         };
         let resolved = BashTool::spec_for(&ctx, &args).unwrap();
         assert_eq!(resolved.timeout, Duration::from_secs(5));
@@ -345,6 +347,7 @@ mod tests {
             sandbox: None,
             sandbox_spec: SandboxSpec::default().cwd(dir.path().to_path_buf()),
             event_bus: None,
+            session_id: None,
         };
         let err = BashTool::spec_for(&ctx, &args).unwrap_err();
         assert!(matches!(err, ToolError::PathEscapesRoot), "{err}");

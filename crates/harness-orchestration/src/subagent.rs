@@ -244,7 +244,29 @@ impl SubAgentCoordinator {
                 TurnStatus::Stopped | TurnStatus::Interrupted => {
                     (SubagentStatus::Cancelled, o.final_text.clone(), None)
                 }
-                TurnStatus::Error => (SubagentStatus::Failed, o.final_text.clone(), None),
+                // A failed turn usually leaves `final_text` empty; the real reason
+                // is on `turn/end@1`'s `error`, so surface that instead of an empty
+                // string. Callers format this as `subagent {id} failed: {output}`
+                // (see tools::render_result / workflow PhaseRunner), so this is the
+                // one place that decides what "why did the child die" means.
+                TurnStatus::Error => (
+                    SubagentStatus::Failed,
+                    match o.error.as_ref() {
+                        Some(e) => {
+                            let retry = if e.retryable { ", retryable" } else { "" };
+                            if o.final_text.is_empty() {
+                                format!("error {}: {}{}", e.code, e.message, retry)
+                            } else {
+                                format!(
+                                    "error {}: {}{} (partial output: {})",
+                                    e.code, e.message, retry, o.final_text
+                                )
+                            }
+                        }
+                        None => o.final_text.clone(),
+                    },
+                    None,
+                ),
             },
             Err(LoopError::Core(c)) => return Err(OrchestrationError::Core(c)),
             Err(e) => (SubagentStatus::Failed, e.to_string(), None),

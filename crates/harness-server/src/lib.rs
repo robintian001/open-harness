@@ -39,6 +39,15 @@ use harness_persist::SqlitePersistence;
 use harness_security::ApprovalEngine;
 use harness_tools::{registry_for, shared_registry, Pipeline, RegistryInvoker};
 
+// M8-A: orchestration tool adapters. Registered after the loop is built so the
+// coordinator can share the same engine handle the RPC layer serves — a
+// sub-agent turn goes through the exact `AgentLoop`, tool pipeline, and event
+// bus as a normal `session/send`, so its events replay identically.
+use harness_orchestration::{
+    subagent::SubAgentCoordinator, tools::register_orchestration_tools_with_orchestrator,
+};
+use tokio_util::sync::CancellationToken;
+
 pub use state::ServerState;
 
 /// Assemble a [`ServerState`] from a loaded configuration plus the few pieces a
@@ -260,6 +269,20 @@ impl ServerBuilder {
                 .with_usage_sink(std::sync::Arc::new(obs.metrics.clone())),
         );
 
+        // M8-A: the coordinator shares this server's engine + manager, so a
+        // sub-agent turn lands on the same event bus and persistence path as
+        // any other session. Registration itself is deferred below, once the
+        // ServerState exists and we can hand the task tools a resolver for
+        // the per-session `Orchestrator` map. Cancellation: Phase 1 uses a
+        // process-lifetime token so a spawn is only aborted by the parent
+        // session dropping; a follow-up threads the per-turn token from
+        // `session/send` into the tool call.
+        let coordinator = Arc::new(SubAgentCoordinator::new(
+            manager.clone(),
+            engine.clone(),
+            cfg.orchestration.clone(),
+        ));
+
         // §34: by default a branch continues through the very loop that serves trunk turns,
         // so a diff shows the instruction's effect and nothing else. A host that needs a
         // reproducible branch (a test, an offline replay) substitutes its own runner.
@@ -280,7 +303,7 @@ impl ServerBuilder {
             ))
         });
 
-        Ok(warm_pending_checkpoints(Arc::new(ServerState {
+        let state = Arc::new(ServerState {
             config: cfg,
             manager,
             bus,
@@ -308,8 +331,50 @@ impl ServerBuilder {
             draining: std::sync::atomic::AtomicBool::new(false),
             active_turns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             shutdown: tokio::sync::watch::Sender::new(false),
-        }))
-        .await)
+        });
+
+        // M8-A: register orchestration tools against the live state. The
+        // task tools need a `Weak<ServerState>` so they can look up the
+        // per-session `Orchestrator` (lazily, via `state.orchestrator`) on
+        // each call without creating an ownership cycle back through the
+        // registry that holds them.
+        {
+            let resolver: Arc<dyn harness_orchestration::SessionOrchestratorResolver> =
+                Arc::new(ServerOrchestratorResolver(Arc::downgrade(&state)));
+            let mut reg = state.registry.write().unwrap_or_else(|e| e.into_inner());
+            register_orchestration_tools_with_orchestrator(
+                &mut reg,
+                coordinator,
+                CancellationToken::new(),
+                Some(resolver),
+            );
+        }
+
+        Ok(warm_pending_checkpoints(state).await)
+    }
+}
+
+/// M8-A: bridges an in-loop tool call to `ServerState::orchestrator`.
+/// Holds a `Weak` so the registry the state owns can be torn down with the
+/// state — a resolver that outlived the state would have no map to consult.
+/// A tool call racing a shutdown sees `resolve()` fail with `CoreError::
+/// Internal`, which the pipeline renders as an ordinary tool error the model
+/// can retry on the next turn.
+struct ServerOrchestratorResolver(std::sync::Weak<ServerState>);
+
+#[async_trait::async_trait]
+impl harness_orchestration::SessionOrchestratorResolver for ServerOrchestratorResolver {
+    async fn resolve(
+        &self,
+        session_id: harness_core::ids::SessionId,
+    ) -> harness_orchestration::Result<Arc<harness_orchestration::Orchestrator>> {
+        let state = self.0.upgrade().ok_or_else(|| {
+            harness_orchestration::OrchestrationError::Other("server state dropped".into())
+        })?;
+        let session = state.manager.get(session_id).await?.ok_or_else(|| {
+            harness_orchestration::OrchestrationError::NotFound(format!("session {session_id}"))
+        })?;
+        Ok(state.orchestrator(session))
     }
 }
 
@@ -624,8 +689,8 @@ mod tests {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            4
-        ); // fs.read/write/list/grep
+            7
+        ); // fs.read/write/list/grep + agent.spawn + task.create/transit (M8-A)
         assert!(state.approval.pending().is_empty());
         // Router builds without a listener.
         let _ = router(state);

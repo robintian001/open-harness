@@ -507,6 +507,10 @@ pub async fn run_tool_with_session(
         sandbox: pipeline.sandbox.as_ref(),
         sandbox_spec: spec,
         event_bus: pipeline.event_bus.as_deref(),
+        // M8-A: hand the owning session id to the tool so orchestration
+        // adapters can look up their per-session `Orchestrator` without
+        // inventing a new parameter channel on `Tool::run`.
+        session_id: Some(session_id),
     };
 
     // §32: take the before-state before `execute`, not in `post_process`, so that a

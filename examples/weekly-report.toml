@@ -1,0 +1,43 @@
+# M8-A Phase 4: "代码仓库周报" end-to-end scenario.
+#
+# Run offline (echo runner):
+#   cargo run -p harness-cli -- workflow run examples/weekly-report.toml
+# Run live (real sub-agent turns driven by the CLI's configured LLM):
+#   set -a; source .env.local; set +a
+#   cargo run -p harness-cli -- workflow run --live examples/weekly-report.toml
+#
+# The graph is a fan-out / fan-in: `collect` runs one unit that drafts the
+# week's change highlights, then `analyze` fans two independent units out in
+# parallel (barrier), and finally `compose` writes the weekly report once both
+# analyses have landed. Each `[[phases]]` block maps 1:1 to a `Phase` in
+# `harness-orchestration::workflow`; `depends_on` becomes a `from → to` edge on
+# `WorkflowSpec::edges`.
+#
+# Each unit string is fed verbatim to a sub-agent as its task prompt (the
+# runner prefixes `[{phase}]`). They are written as self-contained briefs that
+# a model can answer directly so the live demo converges within the per-turn
+# step budget instead of open-endedly exploring the filesystem.
+
+[[phases]]
+name = "collect"
+kind = "pipeline"
+units = [
+  "为一份代码仓库周报列出本周可能出现的 5 类典型改动主题（新功能、缺陷修复、重构、依赖升级、文档）。直接给出要点列表，不要调用任何工具或读取文件。",
+]
+
+[[phases]]
+name = "analyze"
+kind = "barrier"
+units = [
+  "针对『新功能』与『重构』两类改动，各用两句话评估它们对代码库的潜在影响（可维护性、测试面、回归风险）。直接作答，不要调用工具。",
+  "针对『依赖升级』与『缺陷修复』，用三条要点提示周报里应当关注的安全与兼容性风险。直接作答，不要调用工具。",
+]
+depends_on = ["collect"]
+
+[[phases]]
+name = "compose"
+kind = "pipeline"
+units = [
+  "把前面的改动主题、影响评估与风险提示综合成一段不超过 120 字的中文周报正文。直接给出正文，不要调用工具。",
+]
+depends_on = ["analyze"]

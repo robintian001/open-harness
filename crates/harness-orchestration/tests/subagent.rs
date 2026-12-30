@@ -81,6 +81,30 @@ async fn spawn_runs_independent_session_and_emits_lifecycle() {
 }
 
 #[tokio::test]
+async fn failed_child_turn_surfaces_the_real_error_in_output() {
+    // An empty script makes the child's first LLM call fail non-retryably, so
+    // the turn ends on `turn/end@1` carrying an `ErrorInfo` while `final_text`
+    // stays empty. M8-A: the coordinator must lift that reason into
+    // `SubAgentResult.output` instead of swallowing it — otherwise every tool /
+    // workflow caller that formats `subagent {id} failed: {output}` reports an
+    // empty string and the real cause is only visible by exporting the session.
+    let mock = Arc::new(MockAdapter::new(vec![]));
+    let coord = SubAgentCoordinator::in_memory(engine_from(mock.clone()), cfg(2, 4));
+    let res = coord
+        .spawn(AgentId::new(), "doomed task", &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(res.status, SubagentStatus::Failed);
+    assert!(
+        res.output.contains("3001") && res.output.contains("exhausted"),
+        "failed sub-agent must carry the turn/end error, got: {:?}",
+        res.output
+    );
+    assert!(res.result_ref.is_none());
+}
+
+#[tokio::test]
 async fn fork_inherits_parent_context_without_polluting_parent() {
     // turn 0 -> parent reply, turn 1 -> child reply.
     let mock = Arc::new(MockAdapter::new(vec![

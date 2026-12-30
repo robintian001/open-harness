@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::event_bus::EventBus;
+use harness_core::ids::SessionId;
 use harness_sandbox::SandboxSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,12 @@ pub struct ToolContext<'a> {
     /// Live fan-out bus the §23 approval stage publishes `approval/*` events
     /// onto (§5.1, §13). `None` when the host wires no event stream.
     pub event_bus: Option<&'a EventBus>,
+    /// M8-A: the session that owns this tool call, when the caller knows one.
+    /// `Some` on the loop-dispatched path (`RegistryInvoker::invoke_in` and
+    /// `run_tool_with_session`), `None` for a bare `invoke` (a plugin hot-replace
+    /// probe, a tools/list-driven manual call). Orchestration tools use it to
+    /// reach the parent session's `Orchestrator`; most builtins ignore it.
+    pub session_id: Option<SessionId>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -60,6 +67,7 @@ impl<'a> ToolContext<'a> {
             sandbox: None,
             sandbox_spec: SandboxSpec::default(),
             event_bus: None,
+            session_id: None,
         }
     }
 

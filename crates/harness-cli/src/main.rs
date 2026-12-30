@@ -38,7 +38,8 @@ use harness_core::SessionEvent;
 use harness_llm::{build_adapter, MockAdapter};
 use harness_orchestration::{GoalTracker, Phase};
 use harness_orchestration::{
-    Orchestrator, PhaseKind, PhaseRunner, SubAgentCoordinator, WorkItem, Workflow, WorkflowSpec,
+    Orchestrator, PhaseKind, PhaseRunner, SubAgentCoordinator, SubAgentPhaseRunner, WorkItem,
+    Workflow, WorkflowSpec,
 };
 use harness_persist::{InMemoryPersistence, SqlitePersistence};
 use harness_plugin::{static_plugin, PluginHost};
@@ -224,6 +225,12 @@ enum WorkflowCmd {
     Run {
         /// Path to a workflow spec TOML.
         spec: PathBuf,
+        /// Drive each phase unit through a real `SubAgentCoordinator::spawn`
+        /// turn instead of the echo printer. M8-A Phase 3: same engine that
+        /// `agent spawn` uses, so the LLM adapter / sandbox / registry are
+        /// identical between the two paths.
+        #[arg(long)]
+        live: bool,
     },
 }
 
@@ -796,24 +803,38 @@ async fn run(cli: Cli, cfg: HarnessConfig, registry: SharedRegistry) -> Result<(
 // M4 orchestration + plugin assembly (§7 PR-7)
 // ---------------------------------------------------------------------------
 
-/// A mock-backed engine + in-store manager for driving orchestration commands
-/// offline: sub-agent turns, team/task recording and workflow phases all run
-/// against the real `AgentLoop` / `SessionManager`, just with a scripted reply.
+/// An engine + in-store manager for driving orchestration commands. The LLM
+/// provider follows the same branch as `chat`: a real OpenAI-compatible
+/// adapter when `HARNESS_LLM_PROVIDER=openai`, otherwise a scripted mock. The
+/// mock backs eight turns so `workflow run --live` can drive a small DAG
+/// offline; `agent spawn` and `team assign` only consume the first one.
 async fn orchestration_stack(cfg: &HarnessConfig) -> Result<(Arc<AgentLoop>, Arc<SessionManager>)> {
     let wiring = Arc::new(ContextWiring::for_config(cfg));
     let mgr = Arc::new(
         SessionManager::new(build_store(cfg).await?).with_compaction_resolver(wiring.resolver()),
     );
-    let adapter = Arc::new(MockAdapter::new(vec![vec![
-        ChatChunk::TextDelta("(orchestration reply)".to_string()),
-        ChatChunk::Done,
-    ]])) as Arc<dyn LlmAdapter>;
+    let adapter = match cfg.llm.provider {
+        LlmProviderKind::OpenAi => {
+            build_adapter(&cfg.llm).map_err(|e| CoreError::Config(e.to_string()))?
+        }
+        LlmProviderKind::Mock => Arc::new(MockAdapter::new(
+            (0..8)
+                .map(|_| {
+                    vec![
+                        ChatChunk::TextDelta("(orchestration reply)".to_string()),
+                        ChatChunk::Done,
+                    ]
+                })
+                .collect(),
+        )) as Arc<dyn LlmAdapter>,
+    };
     let registry = shared_registry(registry_for(cfg));
     let sandbox = build_sandbox(cfg).await;
     let invoker = Arc::new(RegistryInvoker::from_config(cfg, registry, Some(sandbox)));
     let engine = Arc::new(
         wiring
             .apply_to(AgentLoop::new(adapter, invoker, &cfg.llm))
+            .with_max_steps(cfg.orchestration.max_steps_per_subagent_turn)
             .with_usage_sink(Arc::new(harness_telemetry::metrics::Metrics::global())),
     );
     Ok((engine, mgr))
@@ -1018,7 +1039,7 @@ impl PhaseRunner for EchoRunner {
 }
 
 async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
-    let WorkflowCmd::Run { spec } = sub;
+    let WorkflowCmd::Run { spec, live } = sub;
     use figment::providers::Format;
     let file: WfFile = figment::Figment::from(figment::providers::Toml::file(&spec))
         .extract()
@@ -1041,17 +1062,54 @@ async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
         }
     }
 
-    let (_engine, mgr) = orchestration_stack(cfg).await?;
+    let (engine, mgr) = orchestration_stack(cfg).await?;
     let session = mgr.create().await?;
     let wf = Workflow::new(harness_core::ids::WorkflowId::new(), s);
+    let runner: Arc<dyn PhaseRunner> = if live {
+        let coordinator = Arc::new(SubAgentCoordinator::new(
+            mgr.clone(),
+            engine.clone(),
+            cfg.orchestration.clone(),
+        ));
+        Arc::new(SubAgentPhaseRunner::new(
+            coordinator,
+            CancellationToken::new(),
+        ))
+    } else {
+        Arc::new(EchoRunner)
+    };
     let completed = wf
-        .run(&session, Arc::new(EchoRunner))
+        .run(&session, runner)
         .await
         .map_err(|e| CoreError::Config(e.to_string()))?;
     println!("workflow completed phases: {completed:?}");
+    println!("  session id: {}", session.id());
     for ev in session.read_all().await? {
         if let harness_core::EventPayload::WorkflowPhase(p) = &ev.payload {
-            println!("  {} {} {:?}", ev.payload.kind(), p.phase, p.status);
+            println!("  parent {} {} {:?}", ev.payload.kind(), p.phase, p.status);
+        }
+    }
+    // M8-A --live: children are opened against the same manager; walking
+    // them shows that `SubAgentPhaseRunner` really drove a turn per unit
+    // rather than the echo printer. On the default path no children exist.
+    if live {
+        for m in mgr.list().await? {
+            if m.session_id == session.id() {
+                continue;
+            }
+            let child = mgr.get(m.session_id).await?.expect("child session");
+            let mut events = 0u32;
+            let mut final_status = String::new();
+            for ev in child.read_all().await? {
+                events += 1;
+                if let harness_core::EventPayload::SubagentResult(p) = &ev.payload {
+                    final_status = format!("{:?}", p.status);
+                }
+            }
+            println!(
+                "  child {} events={} subagent/result={}",
+                m.session_id, events, final_status
+            );
         }
     }
     Ok(())

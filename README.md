@@ -545,6 +545,45 @@ through `Cargo.toml` version ranges; the runtime contract is JSON-RPC 2.0
 over WebSocket (§24) plus the thin SDK (§26). No product name (ADE or
 otherwise) may appear under `crates/**` outside this README and `docs/`.
 
+## What M8-A added (orchestration tools on the agent loop)
+
+M8-A wires the existing `harness-orchestration` components (SubAgentCoordinator,
+Orchestrator, Workflow DAG) into the LLM-visible tool surface so a running turn
+can plan, delegate and gate without leaving the loop. Four phases, all landed
+in this repo on top of `0.7.0`:
+
+- **`agent.spawn` / `task.create` / `task.transit`** — three tools registered by
+  `register_orchestration_tools*` (`crates/harness-orchestration/src/tools.rs`)
+  into the shared `ToolRegistry`. Server `ServerBuilder::build()` and CLI
+  `orchestration_stack()` both plug them in through the same assembly function.
+  `task.transit` inherits §33 gate enforcement for free — entering `Running`
+  with an unmet bar returns `TASK_GATE_UNMET` (`CoreError::TaskGateUnmet`, wire
+  code `1009`) that the tool re-raises as a clean `ToolError::Other`.
+- **`ToolContext.session_id: Option<SessionId>`** — non-breaking field added to
+  `harness-tools::ToolContext`; `run_tool_with_session` in the §23 pipeline
+  fills it from the current turn. Task tools use it to look up a per-session
+  `Orchestrator` through the new `SessionOrchestratorResolver` trait, which the
+  server implements with a `Weak<ServerState>` (breaks the ownership cycle). All
+  pre-existing built-in tools keep working because `Default` gives `None`.
+- **`SubAgentPhaseRunner` + `WorkflowSpec::edge_gates`** — M8-A Phase 3 turns
+  the workflow DAG's `PhaseRunner` abstraction into something that actually
+  drives sub-agents. `Workflow::run` is unchanged; the new
+  `Workflow::run_with_gate_check(session, runner, predicate)` consults a
+  caller-supplied `GateCheck` before scheduling a downstream phase whose edge
+  carries a `GateLevel`, and any unmet bar fails the run with `GATE_UNMET`
+  rather than silently deferring.
+- **`harness-cli workflow run --live`** — swaps the default `EchoRunner` for
+  `SubAgentPhaseRunner`, so a TOML spec like
+  [`examples/weekly-report.toml`](examples/weekly-report.toml) fans out real
+  sub-agent turns (one per unit). The captured event stream lives in
+  [`examples/fixtures/`](examples/fixtures/); design notes and API feel are in
+  [`docs/orchestration-m8a-usage.md`](docs/orchestration-m8a-usage.md).
+
+The event-sourcing invariants stay intact — no new RPC method, no new
+`EventPayload` kind, `SCHEMA_VERSION` unchanged. Every new capability reuses the
+already-shipped `workflow/phase@1`, `subagent/spawn@1`, `subagent/result@1`,
+`task/state@1`, `tool/call@1` / `tool/result@1` frames.
+
 ## What comes next (M8+)
 
 M1–M7 are on `main` (tags `m1-complete` … `m7-complete`, the last at `0.7.0`).

@@ -14,6 +14,10 @@ pub mod orchestrator;
 pub mod store;
 pub mod subagent;
 pub mod team;
+/// `Tool` adapters so an in-loop LLM can reach `SubAgentCoordinator` / `Orchestrator`
+/// by name (`agent.spawn`, …). Registered through [`register_orchestration_tools`]
+/// at assembly time — the crate never auto-injects them.
+pub mod tools;
 pub mod workflow;
 
 pub use error::{OrchestrationError, Result};
@@ -23,4 +27,10 @@ pub use orchestrator::Orchestrator;
 pub use store::{Intent, IntentRevision, IntentStore, Task, TaskStore};
 pub use subagent::{SubAgentCoordinator, SubAgentResult};
 pub use team::{AgentTeam, TeamMember, WorkItem};
-pub use workflow::{Phase, PhaseKind, PhaseRunner, Workflow, WorkflowSpec};
+pub use tools::{
+    register_orchestration_tools, register_orchestration_tools_with_orchestrator,
+    SessionOrchestratorResolver, SpawnAgentTool, TaskCreateTool, TaskTransitTool,
+};
+pub use workflow::{
+    GateCheck, Phase, PhaseKind, PhaseRunner, SubAgentPhaseRunner, Workflow, WorkflowSpec,
+};
