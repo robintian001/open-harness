@@ -1191,6 +1191,11 @@ pub struct HarnessConfig {
     //   演示命令需同时放行写工具的审批门，否则 turn 停在 RequireConfirm：
     //   `harness-server --insecure --set llm.provider=mock --set llm.mock_write=true \
     //     --set security.approval=auto_allow`。
+    //   LlmConfig.max_steps_per_turn: u32（默认 8，见 4/22）——普通对话每回合的工具
+    //   步数上限，超限 turn 以 1006 BUDGET_EXCEEDED 收场。此前是 AgentLoop 里写死的
+    //   8，现改为由此配置驱动（`--set llm.max_steps_per_turn=N` 或
+    //   HARNESS_LLM__MAX_STEPS_PER_TURN），默认值不变故对现网零影响。编排内子 agent
+    //   另用 [orchestration] max_steps_per_subagent_turn（见 7/16）。
     pub sandbox: SandboxConfig,        // 后端选择（见 5.2）
     pub plugins: Vec<PluginConfig>,    // 插件包 + 能力声明（见 5.3、30）
     pub update: UpdateConfig,          // 见 11

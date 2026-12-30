@@ -802,7 +802,7 @@ impl AgentLoop {
             tools,
             model: llm_cfg.model.clone(),
             max_tokens: llm_cfg.max_tokens,
-            max_steps_per_turn: 8,
+            max_steps_per_turn: llm_cfg.max_steps_per_turn,
             system_prompt: None,
             max_tool_concurrency: crate::config::DEFAULT_TOOL_CONCURRENCY,
             retry: RetryConfig::default(),
@@ -2459,6 +2459,53 @@ mod tests {
         assert!(history
             .iter()
             .any(|m| { m.role == crate::chat::Role::System && m.content.as_text() == Some(body) }));
+    }
+
+    /// `LlmConfig.max_steps_per_turn` (not just `with_max_steps`) drives the
+    /// budget, so an operator can raise the conversation cap with
+    /// `--set llm.max_steps_per_turn=N` and no code change; the default 8 keeps
+    /// every existing engine behaving as before.
+    #[tokio::test]
+    async fn the_llm_config_step_budget_caps_the_turn_without_the_builder() {
+        let session = session().await;
+        let tcid = ToolCallId::new();
+        let llm = Arc::new(ScriptedLlm {
+            turns: Mutex::new(vec![vec![
+                ChatChunk::ToolCallStart {
+                    tool_call_id: tcid,
+                    name: "fs.read".into(),
+                },
+                ChatChunk::ToolCallArgsDelta {
+                    tool_call_id: tcid,
+                    delta: "{\"path\":\"x.txt\"}".into(),
+                },
+                ChatChunk::ToolCallEnd { tool_call_id: tcid },
+                ChatChunk::Done,
+            ]]),
+        });
+        let cfg = LlmConfig {
+            max_steps_per_turn: 1,
+            ..LlmConfig::default()
+        };
+        // No `.with_max_steps` here: the budget must come from the config.
+        let loop_engine = AgentLoop::new(llm, Arc::new(FixedTools), &cfg);
+        let out = loop_engine
+            .run_turn(&session, "read forever")
+            .await
+            .unwrap();
+        assert_eq!(out.status, TurnStatus::Error);
+        let err = out.events.iter().find_map(|e| match &e.payload {
+            EventPayload::TurnEnd(p) => p.error.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            err.as_ref().map(|e| e.code),
+            Some(crate::error::codes::BUDGET_EXCEEDED)
+        );
+        assert!(
+            err.map(|e| e.message.contains("(1)")).unwrap_or(false),
+            "the configured cap shows up in the message"
+        );
     }
 
     /// The nth event of one kind, by wire name (§17.2).

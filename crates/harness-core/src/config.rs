@@ -31,11 +31,24 @@ pub struct LlmConfig {
     pub api_key_env: String,
     pub model: ModelId,
     pub max_tokens: u32,
+    /// Per-turn agent-loop step budget. When a turn asks for more tool steps
+    /// than this, the loop stops and ends on `turn/end@1` with
+    /// `BUDGET_EXCEEDED` (1006). Defaults to 8 — the historical hard-coded
+    /// value — so nothing changes unless an operator raises it
+    /// (`--set llm.max_steps_per_turn=16`). This is the ordinary conversation
+    /// budget; a sub-agent inside orchestration has its own
+    /// `[orchestration] max_steps_per_subagent_turn`.
+    #[serde(default = "default_max_steps_per_turn")]
+    pub max_steps_per_turn: u32,
     /// Demo/test-only knob: when the provider is `Mock`, drive the scripted
     /// turn through `fs.write` instead of `fs.read` so the §32 attribution
     /// path produces a real `file/change@1`. Defaults to `false`, which keeps
     /// the historical read-only mock and changes nothing in normal operation.
     pub mock_write: bool,
+}
+
+fn default_max_steps_per_turn() -> u32 {
+    8
 }
 
 impl Default for LlmConfig {
@@ -46,6 +59,7 @@ impl Default for LlmConfig {
             api_key_env: "OPENAI_API_KEY".into(),
             model: ModelId::new("gpt-4o-mini"),
             max_tokens: 4096,
+            max_steps_per_turn: 8,
             mock_write: false,
         }
     }
@@ -1521,6 +1535,24 @@ mod tests {
         assert_eq!(cfg.llm.model, ModelId::new("from-cli"));
         // A numeric CLI string is coerced to the field's number type.
         assert_eq!(cfg.llm.max_tokens, 8192);
+    }
+
+    #[test]
+    fn llm_max_steps_per_turn_defaults_to_eight_and_layers() {
+        // Historical hard-coded value, so a default config changes nothing.
+        assert_eq!(HarnessConfig::default().llm.max_steps_per_turn, 8);
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "profiles/big.toml",
+            "[llm]\nmax_steps_per_turn = 24\n",
+        );
+        let cfg = HarnessConfig::load_from(dir.path(), Some("big"), &[]);
+        assert_eq!(cfg.llm.max_steps_per_turn, 24);
+        // And a CLI `--set` outranks the profile.
+        let cli = vec![("llm.max_steps_per_turn".to_string(), "32".to_string())];
+        let cfg = HarnessConfig::load_from(dir.path(), Some("big"), &cli);
+        assert_eq!(cfg.llm.max_steps_per_turn, 32);
     }
 
     #[test]
