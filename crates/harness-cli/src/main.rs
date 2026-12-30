@@ -455,7 +455,8 @@ async fn run(cli: Cli, cfg: HarnessConfig, registry: SharedRegistry) -> Result<(
             // needs one database — and so an armed gate outlives the process that
             // armed it, which is what makes `checkpoint arm` mean anything here.
             let checkpoints = store.checkpoint_store();
-            let mgr = SessionManager::new(store).with_compaction_resolver(wiring.resolver());
+            let mgr =
+                Arc::new(SessionManager::new(store).with_compaction_resolver(wiring.resolver()));
             // §22.1: a gate another process parked on and never answered is written in the
             // durable log, so this run refuses it instead of appending past a suspension it
             // does not own. The refusal sits *before* recovery on purpose: a parked run is not
@@ -584,13 +585,36 @@ async fn run(cli: Cli, cfg: HarnessConfig, registry: SharedRegistry) -> Result<(
                 registry.clone(),
                 Some(sandbox),
             ));
-            let loop_engine = wiring
-                .apply_to(AgentLoop::new(adapter, invoker, &cfg.llm))
-                .with_tool_concurrency(cfg.max_tool_concurrency())
-                .with_retry(cfg.retry.clone())
-                // §18: token meters, bound to the pipeline this process installed
-                // (a no-op meter when `[telemetry]` is off).
-                .with_usage_sink(Arc::new(harness_telemetry::metrics::Metrics::global()));
+            let loop_engine = Arc::new(
+                wiring
+                    .apply_to(AgentLoop::new(adapter, invoker, &cfg.llm))
+                    .with_tool_concurrency(cfg.max_tool_concurrency())
+                    .with_retry(cfg.retry.clone())
+                    // §18: token meters, bound to the pipeline this process installed
+                    // (a no-op meter when `[telemetry]` is off).
+                    .with_usage_sink(Arc::new(harness_telemetry::metrics::Metrics::global())),
+            );
+            // M8-A dogfood: expose the orchestration `agent.spawn` tool to a normal CLI
+            // turn, mirroring what `harness-server` registers at build(). A model in a
+            // plain `harness-cli chat` can now autonomously delegate a bounded side task
+            // to a sub-agent in its own session. Only the spawn tool is wired — it needs
+            // just a coordinator; the task tools would need an orchestrator-per-session
+            // resolver this one-shot front door does not keep. Non-destructive: no new
+            // RPC / event kind / schema change; the child runs on the same engine and
+            // shared registry, so its events replay identically to a server turn.
+            {
+                let coordinator = Arc::new(SubAgentCoordinator::new(
+                    mgr.clone(),
+                    loop_engine.clone(),
+                    cfg.orchestration.clone(),
+                ));
+                let mut reg = registry.write().unwrap_or_else(|e| e.into_inner());
+                let _ = harness_orchestration::tools::register_orchestration_tools(
+                    &mut reg,
+                    coordinator,
+                    CancellationToken::new(),
+                );
+            }
             if cli.no_stream {
                 // One-shot path: nothing is printed until the turn is over.
                 let out = loop_engine
