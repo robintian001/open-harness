@@ -226,6 +226,12 @@ turn/end
 7. **M7 更新与发布（OTA）+ Skills 双落 + 审计 wire**：**OTA 线**——签名 manifest、核心自更新、插件热替换、灰度回滚、离线通道、`update/*` RPC（见 11、25）；**Skills 线**——Skill 一等公民数据模型、文件系统发现器、AgentLoop 注入与 SkillTool、`skill/*` RPC + install 通道（见 11）；**审计 wire**——`audit/*` 读面导出链式哈希视图（见 18）；**会话恢复协议配合重启**（见 15）。逐件状态（M7 A1–A5 / B1–B4 / C1 标注，详见 §36.2）：A1 信任原语 `[code]`、A2 插件热替换 `[code]`、A3 fetch/apply + 会话恢复 + CLI `[code]`、A4 灰度/回滚/离线 `[code]`、A5 `update/*` RPC + SDK + instrument `[code]`；B1 数据模型 + V14 + 四 kind `[code]`、B2 文件系统发现器 `[code]`、B3 注入 + SkillTool `[code]`、B4 `skill/*` RPC + SDK + CLI `[code]`；C1 `audit/*` wire RPC + SDK `[code]`（经 core `AuditReader` trait、server 不命名 SQLite，守 §18 红线；§24.1 已注册 **42**、SDK **42**、kind 仍 **37**、`SCHEMA_VERSION` 仍 **14**）；C2 Web UI Skills 面板 `[code]`（右栏 Inspector 第 9 标签 `SkillsPanel` + `SkillsState` 切片 + 五方法接线，纯消费既有 `skill/*`，不新增 RPC/SDK/kind/schema）。**注意边界**：**0.7.0 bump + tag（M7 完成）属 C3**——本行历史上把 `update/*@1` 误算作 M6 欠项。
 8. **M8 性能达标与收尾**：按 20 的性能目标验收、安全测试门（沙箱逃逸/插件滥用）、平台化验收（10.4）。
 
+> **对账（2026-12-31 · 减法裁决，见 `docs/harness-减法路线图与现状困境.md`）**：M8 三项按「无真实使用方推动的『加』一律 deferred、被证据或自身改动激活的『还债』优先」重排——
+> - **性能达标（§20）→ deferred**：无外部规模/真实负载前不单独冲基准；
+> - **平台化验收（§10.4 换 profile 接入 + 代码库分离）→ deferred**：零外部消费者，无回收路径；
+> - **安全测试门 → 部分提前（被 `verify.run` 转正激活）**：`verify.run` 已上默认面（`dangerous + needs_sandbox`），故「危险工具/沙箱逃逸」子项提前；经核实其敞口**有界**（模型只选 `level`、argv 来自操作员 `[gate]`、走 §5.2 沙箱、可 `HARNESS_ENABLE_VERIFY=0` 一键关），CLI 无审批路径记为**接受决定**（升级触发条件见策略文档 §5）；
+> - **认知层冻结**：`planner_enabled` 维持默认 false（仅长程开放探查手动开）、`tool_result_prune`/compaction 维持 opt-in——本仓「认知层四证伪定律」已四次同证其隔离收益被自适应 agent 抵消，**不再追加新认知开关**；已兑现的结构性护栏 `final_step_synthesis`（默认 true）与 `verify.run`（默认面 + 裸调用 L0）收口不再动。
+
 ## 8. 风险与对策
 
 | 风险 | 对策 |
