@@ -31,12 +31,14 @@
 //! own count rather than just decide when a history stops fitting.
 
 mod compaction;
+mod prune;
 mod spill;
 
 #[cfg(feature = "tiktoken")]
 mod estimator;
 
 pub use compaction::BasicCompaction;
+pub use prune::ToolResultPrune;
 pub use spill::SpillStore;
 
 #[cfg(feature = "tiktoken")]
@@ -79,6 +81,12 @@ impl ContextWiring {
             CompactionPolicy::Basic => Some(Arc::new(BasicCompaction::new(
                 estimator.clone(),
                 spill.clone(),
+            )) as Arc<dyn Compaction>),
+            CompactionPolicy::ToolResultPrune => Some(Arc::new(ToolResultPrune::new(
+                estimator.clone(),
+                spill.clone(),
+                cfg.prune_keep_last_steps,
+                cfg.prune_min_bytes,
             )) as Arc<dyn Compaction>),
         };
         Self {
@@ -139,6 +147,7 @@ mod tests {
                 reserve_output_tokens: 10,
                 compaction: CompactionPolicy::Basic,
                 spill_dir: dir.join("spill"),
+                ..ContextConfig::default()
             },
             ..HarnessConfig::default()
         }

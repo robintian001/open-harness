@@ -330,6 +330,13 @@ pub enum CompactionPolicy {
     /// recorded as `compaction/apply@1` (§17.3).
     #[default]
     Basic,
+    /// Fold old, oversized `assistant(tool_calls)+tool results` step blocks into
+    /// one summary that keeps a reference back to the offloaded bodies, recorded
+    /// as `compaction/apply@1` with strategy `tool_result_prune`. Unlike `Basic`,
+    /// this triggers on the size of stale tool output rather than on the window
+    /// being over budget, so it bites the actual re-feed cost of a tool-heavy
+    /// turn (§12). Opt-in only; the shipped default stays `Basic`.
+    ToolResultPrune,
 }
 
 impl CompactionPolicy {
@@ -337,6 +344,7 @@ impl CompactionPolicy {
         match v.trim().to_ascii_lowercase().as_str() {
             "off" | "none" => Some(Self::Off),
             "basic" => Some(Self::Basic),
+            "tool_result_prune" | "prune" => Some(Self::ToolResultPrune),
             _ => None,
         }
     }
@@ -345,6 +353,7 @@ impl CompactionPolicy {
         match self {
             Self::Off => "off",
             Self::Basic => "basic",
+            Self::ToolResultPrune => "tool_result_prune",
         }
     }
 }
@@ -425,6 +434,23 @@ pub struct ContextConfig {
     /// Summary bodies are written here and referenced by id from the log, so a
     /// compaction never bloats the event it records (§12).
     pub spill_dir: PathBuf,
+    /// `tool_result_prune` only: the newest N `assistant(tool_calls)+tool results`
+    /// step blocks stay verbatim so the model can still see what it just read.
+    #[serde(default = "default_prune_keep_last_steps")]
+    pub prune_keep_last_steps: usize,
+    /// `tool_result_prune` only: a step block is folded only when the total bytes
+    /// of its tool outputs exceed this, so small reads/greps are never worth an
+    /// event (§12).
+    #[serde(default = "default_prune_min_bytes")]
+    pub prune_min_bytes: usize,
+}
+
+fn default_prune_keep_last_steps() -> usize {
+    2
+}
+
+fn default_prune_min_bytes() -> usize {
+    8_192
 }
 
 impl Default for ContextConfig {
@@ -436,6 +462,8 @@ impl Default for ContextConfig {
             reserve_output_tokens: 4_096,
             compaction: CompactionPolicy::default(),
             spill_dir: PathBuf::from(".harness/spill"),
+            prune_keep_last_steps: default_prune_keep_last_steps(),
+            prune_min_bytes: default_prune_min_bytes(),
         }
     }
 }
@@ -1400,6 +1428,44 @@ mod tests {
         );
         assert_eq!(CompactionPolicy::parse("off"), Some(CompactionPolicy::Off));
         assert_eq!(CompactionPolicy::parse("aggressive"), None);
+    }
+
+    /// The opt-in prune policy round-trips through parse/as_str and stays off the
+    /// default path, while its tuning knobs fall back to defaults when a config
+    /// layer omits them (§21 additive schema).
+    #[test]
+    fn tool_result_prune_parses_and_defaults_stay_basic() {
+        assert_eq!(CompactionPolicy::default(), CompactionPolicy::Basic);
+        assert_eq!(
+            CompactionPolicy::parse("tool_result_prune"),
+            Some(CompactionPolicy::ToolResultPrune)
+        );
+        assert_eq!(
+            CompactionPolicy::parse("PRUNE"),
+            Some(CompactionPolicy::ToolResultPrune)
+        );
+        assert_eq!(
+            CompactionPolicy::ToolResultPrune.as_str(),
+            "tool_result_prune"
+        );
+        // Round-trip the new policy name through serde.
+        let v = serde_json::to_value(CompactionPolicy::ToolResultPrune).unwrap();
+        assert_eq!(v, serde_json::json!("tool_result_prune"));
+        let back: CompactionPolicy = serde_json::from_value(v).unwrap();
+        assert_eq!(back, CompactionPolicy::ToolResultPrune);
+
+        // A config that names the policy but omits the tuning fields still loads,
+        // picking up the declared defaults.
+        let cfg: ContextConfig = serde_json::from_value(serde_json::json!({
+            "window_tokens": 128_000,
+            "reserve_output_tokens": 4096,
+            "compaction": "tool_result_prune",
+            "spill_dir": ".harness/spill",
+        }))
+        .unwrap();
+        assert_eq!(cfg.compaction, CompactionPolicy::ToolResultPrune);
+        assert_eq!(cfg.prune_keep_last_steps, 2);
+        assert_eq!(cfg.prune_min_bytes, 8_192);
     }
 
     #[test]

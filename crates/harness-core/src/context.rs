@@ -172,6 +172,21 @@ pub struct CompactionPlan {
 pub trait Compaction: Send + Sync {
     fn strategy(&self) -> CompactionStrategy;
     fn maybe_apply(&self, history: &[ChatMessage], budget: &Budget) -> Option<CompactionPlan>;
+
+    /// Whether the loop may offer the history to this compactor again on later
+    /// steps of the *same* turn, instead of folding at most once and holding.
+    ///
+    /// The default `false` preserves the historical single-fold-per-turn
+    /// semantics: a window-driven `Basic` fold frees most of the window in one
+    /// shot, so re-folding inside one turn would only churn the log. A
+    /// size-triggered strategy like `tool_result_prune` overrides this to `true`,
+    /// because a long tool-heavy turn keeps reading new giant results after the
+    /// first fold — only progressive re-folding actually caps the re-feed cost
+    /// (§12). The self-paying guard inside `maybe_apply` still stops a fold that
+    /// would not shrink the view, so this cannot loop on empty folds.
+    fn refit_each_step(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

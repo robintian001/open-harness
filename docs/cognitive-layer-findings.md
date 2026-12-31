@@ -1,4 +1,4 @@
-# Agent 认知层：三次真实模型证伪、机制分析与战略转向
+# Agent 认知层：四次真实模型证伪、四证伪定律与战略转向
 
 > 状态记录文档。本文只描述 Harness（open-harness 仓库）自身作为独立产品的 agent loop 认知层，
 > 不对照任何其他产品。所有结论以仓库代码与真实模型运行态为准；凡引用「已完成」处均给出可复核证据。
@@ -10,10 +10,13 @@
 
 ## 0. 一句话结论
 
-我们在「让裸 ReAct loop 更聪明」这条线上，连续用真实模型做了三次 A/B（末步强制收口、强制
-compaction、in-loop planner），**三次都在边界清楚的短任务上证伪了「净收益为正」的乐观预期**。
-本文沉淀这三块证据、compose 空产出的确切机制、本轮据此做的两处地基改动，以及下一步应当「从加能力
-转向加触发器」的判断。**没有第四次证伪的把握之前，认知层不再新增全局开关。**
+我们在「让裸 ReAct loop 更聪明」这条线上，连续用真实模型做了四次 A/B（末步强制收口、强制
+compaction、in-loop planner、tool-result prune），**四次都证伪了「加个开关就能净省 token / 变聪明」
+的乐观预期**。第四次（prune）最硬：机制真生效（每请求上下文 −40%），总 token 仍不降反升。由此升华出
+**四证伪定律**——见 §8。核心是：**harness 能给的是护栏与可测性，不是智能；净收益取决于模型轨迹与
+任务靶子，不由开关决定。** 本文沉淀这四块证据、compose 空产出的确切机制、本轮的地基与 prune 改动，
+以及「从加能力转向加触发器、且必先有真实用例 token 痛点驱动」的判断。**没有第五次的确凿收益证据，
+认知层不再新增全局开关，也不再为「听起来省 token」建隔离机制。**
 
 ---
 
@@ -32,7 +35,7 @@ compaction、in-loop planner），**三次都在边界清楚的短任务上证�
 
 ---
 
-## 2. 三次证伪汇总
+## 2. 四次证伪汇总
 
 | 认知层开关 | 路径 | 结论 | 关键证据 |
 |---|---|---|---|
@@ -40,10 +43,14 @@ compaction、in-loop planner），**三次都在边界清楚的短任务上证�
 | 触发/调低 compaction | chat 主循环 | **证伪**：触发已有 BasicCompaction ≠ 省 token | window 从 128K 压到 8000 后 compactions 仍=1，总 token 反从 ~65 万升到 ~110 万；`compacted` 是每回合单折 latch，且真正吃 token 的巨型 tool dump 折叠不到 |
 | `planner_enabled`（首步强制 tool-less 出计划，默认 false） | chat 主循环 | **有效（限长程开放探查）** | 同 prompt 同 HEAD、max_steps=16、唯一变量翻 planner：ON 使 total token 588,512→326,686（−44.5%）、steps 16（撞满靠 reserve 兜底）→10（提前自收），报告质量不低于基线 |
 | `planner_enabled` | 编排 workflow 子 agent | **证伪/负收益** | 见 §3 |
+| `context.compaction=tool_result_prune`（旧 tool 块折成摘要 + `refit_each_step` 每回合多折，默认 off） | chat 主循环 | **机制成立但净收益证伪**：定位应为「窗口保鲜」非「净省 token」 | baseline 443K → prune 三轮 400K/457K/811K（同配置两跑差近一倍）；每请求上下文从单调撞 50K 变为有界 6–22K、avg −40%，但工具往返 11→21/24（agent 自适应重读），固定开销×更多请求吃掉省的量 |
 
-**规律（三次一致）**：这些「听起来更聪明」的开关，价值**严格条件相关**——只有真正无界/长程探查才
-兑现；在预算紧、任务边界清楚的短任务上净收益为负。用**全局布尔钝开关**去开一个「只在特定信号下才
-划算」的行为，期望必然是负的。这不是功能没用，是**触发机制缺失**。
+**规律（四次一致 → 四证伪定律）**：这些「听起来更聪明/更省 token」的开关，价值**严格条件相关**：
+一是只有真正无界/长程探查才可能兑现，预算紧、边界清楚的短任务上净收益常为负；二是更关键——**即使
+在隔离/反事实环境测出真收益，接进一个会自适应的 agent，收益也会被它的行为（多往返、重读）抵消**。
+第四条（prune）证明该定律不限于「短任务」：长任务 + 机制真生效，照样翻不了正。本质是**用全局布尔
+钝开关去开一个只在特定信号下才划算的行为**，且**低估了 agent 的适应响应**。这不是功能没用，是
+**触发机制缺失 + 隔离假设失真**。
 
 ---
 
@@ -155,16 +162,27 @@ compaction、in-loop planner），**三次都在边界清楚的短任务上证�
 
 ## 8. 战略转向：从「加能力」到「加触发器」
 
+> **四证伪定律（本轮收口结论）**：给一个会自适应的 agent 加「隔离/反事实环境测出净收益」的认知层
+> 开关，收益大概率被其行为抵消——**净 token 经济性取决于模型轨迹与任务靶子，不取决于开关本身**。
+> harness 能提供的是**护栏**（保证收口、保证不崩、保证窗口不破）与**可测性**（不骗自己），
+> **而非智能**（推理上限是模型的活）。推论：今后任何认知层改动，开工前必须同时满足——
+> ①有真实用例的 token/质量痛点驱动（非「听起来对」）；②验收用真实模型背靠背 A/B、以 usage 为准、
+> 多跑压方差；③承认「每请求/隔离指标改善」≠「端到端净收益」。三次证伪靠「短任务」解释，第四次
+> （prune）把定律钉死到「即便机制真生效、agent 也会反噬」。
+
 以成熟 agent 的实际运行机制为参照，认知层下一步的正确形状是**由运行时信号门控的 opportunistic
 行为**，而不是无条件插一道新动作：
 
 1. **规划**：只在「感知到复杂度」时外化计划（多步/多文件/开放目标），简单任务直接做。→ 需要
    先有便宜的**运行时信号**：任务是否开放、在途步数是否逼近预算、是否多文件协同。**先有证据
    再挂动作**，而不是先挂动作再找证据。
-2. **上下文经济（真正省 token 的杠杆）**：不是事前规划、也不是历史折叠，而是**工具结果生命周期
-   管理**——把过期的巨型 read/grep 输出折成 content-ref、只保留最近原文。§2 已证伪「调已有
-   compaction」这条路；`CompactionPolicy` 现仅 `Off | Basic`，`tool_result_prune` 从未实现。
-   这是比 planner 更治本的方向（需要新写一个 Compaction 实现并给枚举加变体，非纯接线）。
+2. **上下文经济（曾被当作真杠杆，本轮被证伪降级）**：曾判断「工具结果生命周期管理」比 planner 更
+   治本。本轮已按此实现 `tool_result_prune`（`harness-context/src/prune.rs` + `CompactionPolicy::ToolResultPrune`
+   + `refit_each_step` 每回合多折，0 新 kind/RPC/DDL）。**但 §11 真实模型 A/B 证明：它把每请求上下文
+   压了 ~40%，总 token 却因 agent 自适应重读（往返 11→21/24）不降反升。** 故它从「省 token 杠杆」**重
+   新定位为「窗口保鲜机制」**（让长工具回合不撞爆 window、避免 over-budget 请求崩）。真正的净省 token
+   主体是「固定开销(system+schema) × 请求数」，下一块砖应是 **prompt caching / 收紧往返的完成判据**，
+   而非继续调折叠。
 3. **自我验证**：在我这是「我选择去调的一个工具」，不是一种模式。Harness 已有门禁运行器与测试
    执行路径（`harness-sandbox::Sandbox` / §33 GateRunner），补「自我验证」缺口最省事的办法是
    让 agent 在工具面上**看见并倾向调用**它（提示/默认策略层面），而非造一套新验证框架。
@@ -182,6 +200,8 @@ compaction、in-loop planner），**三次都在边界清楚的短任务上证�
 - **成本先报后跑**：动真实模型前先估 token 区间并确认；用隔离 `db_path` 精确归账。
 - **取证优先零成本**：定性用 `session export --json` 读子会话事件流即可（本轮 §4 就是），不必
   为复核再烧一次模型。
+- **单次不算数、必须多跑压方差**：prune 同配置两跑总 token 457K vs 811K（差近一倍），一次跑
+  完全区分不了「机制效应」与「模型行为方差」；净收益结论必须多跑取趋势，否则就是假证伪/假成功。
 
 ---
 
@@ -189,6 +209,79 @@ compaction、in-loop planner），**三次都在边界清楚的短任务上证�
 
 - **planner 抢占作答位的根因缓解**（若要长期保留 planner 于长程场景）：需区分「plan 文本」与
   「answer 文本」的角色，避免模型把 plan 当唯一输出。属独立设计，未开工。
-- **tool-result prune**（§8.2 真杠杆）：是否作为下一块砖，建议由一个真实用例的 token 痛点驱动，
-  而非直接开工。
+- **tool-result prune**（§8.2）：已作为认知层第二块砖落地并跑完真实模型 A/B（见 §11.7）——
+  机制成立（窗口保鲜、每请求上下文 −40%）但净省 token 被 agent 重读反噬，四证伪第四次。
+  **不转正、默认保持 Basic**。后续若追「净省 token」，靶子应转 prompt caching / 收紧往返，属新课题。
 - **empty_units 的消费方**：目前 CLI 打印；UI/SDK 侧尚未接入该信号（本次刻意不扩协议面）。
+
+---
+
+## 11. Tool-Result Prune（认知层第二块砖）
+
+### 11.1 痛点取证（真实模型，有界 code-review 回合）
+以自评审 `6ea83c8..f2cc80f` 的 45.8KB / 898 行 diff 为靶子，单次 `chat --live`（≤12 步）：
+- `in=443,150 / out=21,004`，交付是真报告（173 行、含总结表），非空产出。
+- **每步上下文 token 单调爬升**：`137→11598→21690→24102→24140→27306→46841→50042`——不是
+  模型瞎逛，是**旧 tool 结果每步被全量重发**（那份 45.8KB diff ≈16K token，读入后在后续每一步回灌）。
+- 最大三条 tool 结果：`67406 / 40301 / 39207` 字节。`in` 主体即这些巨型转写的重复搬运。
+
+### 11.2 零成本反事实（收益天花板，`prune_ceiling.py`）
+按「保留最近 K 条大结果原文、更早且超阈值的折成 stub+ref」重算每步上下文：
+- K=2 T=2000 历史可省 51.7%；K=1 T=2000 可省 68.6%（naive 映射）。
+- **诚实折扣**：真实 `in` 每步含一份 prune 动不了的固定开销（system prompt + 工具 schema 每次
+  全量重发）。单列后**现实收益带 ≈ 30–45%**，仍显著高于 compaction/planner 达到的门槛，值得建。
+
+### 11.3 设计（守住不变量、避正确性陷阱）
+- **触发时机换维**：`fit_history` 原先硬门控 `if !Budget::over() return`——这正是 `Basic` 在
+  工具密集回合永不触发的病根。已**删该 caller 侧早退门**，把「是否值得折」交回各 Compaction 实现：
+  `Basic` 内部仍自检 `over()`（行为等价），`ToolResultPrune` 改按**陈旧 tool 输出尺寸**触发（窗口没满也折）。
+- **折叠单位 = 整步块**（`assistant(tool_calls)` + 紧随的连续 `Role::Tool`）——OpenAI 兼容面禁止
+  「assistant.tool_calls 无对应 tool 响应」，故绝不单折某条 tool result，call 与 result 成对离场所谓配对不变量不破。
+- **保留最近 `keep_last`（默认 2）个步块原文**，只折更早且 `tool_bytes > min_bytes`（默认 8192）的块；
+  折成**一段 system 摘要**（逐块 `describe`，受 `SUMMARY_BYTES=4KB` 上限防摘要自身膨胀）。
+- **自付检验**：`saved = est(folded) - est(summary)`，`<=0` 则不折（同 `Basic`）。
+- **每回合单折 latch（`compacted`）保留**（v1），渐进/每步重折列为未来开关。
+
+### 11.4 不变量（0 新协议面）
+复用既有 `compaction/apply@1` 事件与 spill/replay 折叠链；`CompactionStrategy::ToolResultPrune` 事件
+变体**本就预定义**（spec-only，从未接），本次仅是把它接进 `apply_to`/`for_context`。因此
+**SCHEMA_VERSION 仍 14、EVENT_KINDS 仍 38、注册 RPC 仍 42**（schema.rs / payload.rs / handler 均未动）。
+
+### 11.5 落地改动
+- `config.rs`：`CompactionPolicy` 加 `ToolResultPrune`（`parse` 认 `tool_result_prune|prune`）；
+  `ContextConfig` 加 `prune_keep_last_steps` / `prune_min_bytes`（均 `serde(default)`，旧 TOML 不破）。
+  **默认仍 `Basic`，纯 opt-in。**
+- `harness-context/src/prune.rs`：新增 `impl Compaction for ToolResultPrune`（整步块折叠、尺寸触发不看 over）。
+- `harness-context/src/lib.rs`：`for_context` 接 `ToolResultPrune` 分支。
+- `harness-core/src/loop_engine.rs`：`fit_history` 删 `over()` 早退门。
+
+### 11.6 测试与门禁
+- prune 单元测试 6（旧大块折 / 最近块保留 / 小块与无工具历史不动 / 块不足 None / 摘要不省 None / 确定性）；
+- harness-context 集成守卫 4（roomy-window 下单折 + 无悬空 tool_call + 摘要入镜 + keep_last=2 原文存活；
+  小块不动；**replay 重建一致**；调优 keep_last/min_bytes）；
+- config 往返 1（parse/as_str/serde + 默认仍 Basic + 新字段缺省）。
+- 门禁：`fmt --check` / `clippy --workspace --all-targets -D warnings` / `test -p harness-context -p harness-core`
+  全绿；SCHEMA_VERSION/kind/RPC 不变量核验通过。
+
+### 11.7 真实模型 A/B（已跑，四证伪第四次）
+同 prompt、同 12 步预算、各自隔离 db。baseline（Basic，over() 门控故整程不折）保持不变；prune 臂
+重编后跨三次（含从单折 latch → 引入 `refit_each_step` 多折 → 去掉摘要里的重读诱导措辞）：
+
+| 臂 | 工具往返 | avg context/请求 | 总 in | sum |
+|---|---|---|---|---|
+| baseline (Basic) | 11 | ~25.7K（单调撞 50K） | 443,150 | 464,154 |
+| 单折 prune | 12 | ~18K | 399,546 | 433,328 |
+| 多折 prune #1 | 21 | ~18K（曲线有界） | 456,750 | 514,110 |
+| 多折 prune #2 | 24 | ~14.8K（峰 22K never 50K） | 811,318 | 934,776 |
+
+**机制层结论（正）**：`refit_each_step` 确实把每请求上下文曲线压平——从单调爬 50K 变为
+有界震荡 6–22K、avg −40%，且集成守卫证明同回合内 ≥2 次折叠无悬空 tool_call。窗口保鲜成立。
+
+**净收益层结论（负）**：总 token 不降反升。根因是反事实隐含的「模型轨迹不变」假设对 agent 不
+成立——上下文中被折掉的正是评审要用的 diff/源文件（工作集），agent 便不断重读（往返 11→24）；
+而每请求都重发的 system+schema 固定开销（~30–40K/次）× 更多请求，把每请求省的量吞掉。**同配置
+两跑 457K vs 811K 证明单次方差极大，一次不算数。**
+
+**判定与默认值**：不转正，**默认保持 `Basic`**；prune 保留为纯 opt-in 的**窗口保鲜**手段（适合
+“单次巨读后不再需要、且必须防 over-budget”的长回合）。“净省 token”的预期需改由 **prompt caching /
+收紧往返** 驱动，属另立课题。

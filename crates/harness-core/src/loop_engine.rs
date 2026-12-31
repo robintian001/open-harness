@@ -1103,9 +1103,16 @@ impl AgentLoop {
         let mut status = TurnStatus::Completed;
         let mut err_info: Option<ErrorInfo> = None;
         let mut usage = UsageTracker::new();
-        // One fold per turn: a basic compaction frees most of the window, and
-        // re-compacting inside the same turn would only churn the log (§12).
+        // One fold per turn by default: a basic compaction frees most of the
+        // window, and re-compacting inside the same turn would only churn the log
+        // (§12). A size-triggered strategy (tool_result_prune) opts into re-fitting
+        // every step via `refit_each_step`, since a long tool-heavy turn keeps
+        // reading new giant results after the first fold.
         let mut compacted = false;
+        let refit_each_step = self
+            .compaction
+            .as_deref()
+            .is_some_and(|c| c.refit_each_step());
         // The planner, when on, spends one tool-less step up front to write a plan.
         // This latch makes it fire at most once per turn, and the step it costs is
         // refunded below so planning does not eat an exploration step.
@@ -1155,7 +1162,7 @@ impl AgentLoop {
             // reserves its only step for a report rather than a plan it cannot act on.
             let plan_step = plan_pending && !final_step;
 
-            if !compacted {
+            if !compacted || refit_each_step {
                 // §18: the compaction segment is its own span, so a fold that ate
                 // 8k tokens is visible next to the step it shortened.
                 let (fitted, applied) = self
@@ -1650,10 +1657,12 @@ impl AgentLoop {
         let Some(compaction) = self.compaction.as_deref() else {
             return Ok((history, false));
         };
-        let tokens = self.estimator.estimate_messages(&history);
-        if !Budget::new(&self.context, tokens).over() {
-            return Ok((history, false));
-        }
+        // Whether a fold is warranted is the strategy's own call, not the loop's:
+        // `Basic` triggers only once the history crosses the window, while
+        // `ToolResultPrune` triggers on stale tool-output size even under budget.
+        // The budget is still handed down so a window-aware strategy can consult
+        // it; gating it here would recreate the bug where a tool-heavy turn never
+        // compacts because the window was never full (§12, the compaction finding).
         // The range a compactor picks is expressed in message positions, so the
         // seqs behind them have to come from a cold replay.
         let (numbered, seqs) = session.derive_history_provenance().await?;

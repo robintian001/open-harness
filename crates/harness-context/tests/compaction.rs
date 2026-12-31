@@ -12,15 +12,18 @@ use harness_context::{ContextWiring, SpillStore};
 use harness_core::chat::Role;
 use harness_core::config::{CompactionPolicy, ContextConfig, HarnessConfig, LlmConfig};
 use harness_core::event::payload::{
-    Content, EventPayload, SystemMessageReason, UserMessagePayload,
+    AssistantMessagePayload, CompactionStrategy, Content, EventPayload, FinishReason,
+    SystemMessageReason, ToolCallRef, ToolResultPayload, ToolResultStatus, TurnStatus,
+    UserMessagePayload,
 };
 use harness_core::event::SessionEvent;
-use harness_core::ids::{MessageId, ScopeId, SessionId};
+use harness_core::ids::{MessageId, ScopeId, SessionId, ToolCallId};
 use harness_core::llm::{ChatChunk, ToolSpec};
 use harness_core::loop_engine::{AgentLoop, InvokeOutcome, InvokeStatus, ToolInvoker};
 use harness_core::persist::InMemoryPersistence;
 use harness_core::session::{events_to_history_provenance, Session};
 use harness_llm::MockAdapter;
+use serde_json::json;
 
 /// The loop needs an invoker even when the scenario never calls a tool.
 struct NoTools;
@@ -39,6 +42,36 @@ impl ToolInvoker for NoTools {
             content: String::new(),
             truncated: false,
             duration_ms: 0,
+            error: None,
+            changes: Vec::new(),
+        }
+    }
+}
+
+/// An invoker that answers every `fs.read` with a large body, standing in for the
+/// giant file dumps a real exploration turn accumulates step after step.
+struct BigReadTools {
+    body: String,
+}
+
+#[async_trait::async_trait]
+impl ToolInvoker for BigReadTools {
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "fs.read".into(),
+            description: "read".into(),
+            parameters: json!({}),
+        }]
+    }
+    fn has_tool(&self, name: &str) -> bool {
+        name == "fs.read"
+    }
+    async fn invoke(&self, _name: &str, _arguments: serde_json::Value) -> InvokeOutcome {
+        InvokeOutcome {
+            status: InvokeStatus::Ok,
+            content: self.body.clone(),
+            truncated: false,
+            duration_ms: 1,
             error: None,
             changes: Vec::new(),
         }
@@ -65,6 +98,7 @@ fn context(dir: &std::path::Path, window: usize, policy: CompactionPolicy) -> Co
         reserve_output_tokens: 10,
         compaction: policy,
         spill_dir: dir.join("spill"),
+        ..ContextConfig::default()
     }
 }
 
@@ -81,6 +115,14 @@ struct Harness {
 
 impl Harness {
     async fn new(cfg: ContextConfig, script: Vec<Vec<ChatChunk>>) -> Self {
+        Self::with_tools(cfg, script, Arc::new(NoTools)).await
+    }
+
+    async fn with_tools(
+        cfg: ContextConfig,
+        script: Vec<Vec<ChatChunk>>,
+        tools: Arc<dyn ToolInvoker>,
+    ) -> Self {
         let store = Arc::new(InMemoryPersistence::new());
         let wiring = Arc::new(ContextWiring::for_context(&cfg));
         let session = Session::open(store, SessionId::new(), ScopeId::default_local())
@@ -90,7 +132,7 @@ impl Harness {
         let adapter = Arc::new(MockAdapter::new(script));
         let engine = wiring.apply_to(AgentLoop::new(
             adapter.clone(),
-            Arc::new(NoTools),
+            tools,
             &LlmConfig::default(),
         ));
         Harness {
@@ -407,4 +449,268 @@ fn the_wiring_follows_the_profile() {
     assert!(wiring.compaction().is_none());
     assert_eq!(wiring.config().window_tokens, 1_000);
     assert_eq!(wiring.spill().dir(), cfg.context.spill_dir);
+}
+
+// ---- tool_result_prune -------------------------------------------------
+
+/// Append `blocks` `assistant(fs.read) + tool(big)` step blocks straight to the
+/// log, the shape a real exploration turn leaves behind.
+async fn seed_tool_blocks(session: &Session, blocks: usize, body: &str) {
+    for i in 0..blocks {
+        let id = ToolCallId::new();
+        session
+            .append(EventPayload::AssistantMessage(AssistantMessagePayload {
+                message_id: MessageId::new(),
+                content: Content::text(format!("reading file {i}")),
+                finish_reason: FinishReason::ToolCalls,
+                tool_calls: vec![ToolCallRef {
+                    tool_call_id: id,
+                    name: "fs.read".into(),
+                    arguments: json!({ "path": format!("src/f{i}.rs") }),
+                }],
+            }))
+            .await
+            .unwrap();
+        session
+            .append(EventPayload::ToolResult(ToolResultPayload {
+                tool_call_id: id,
+                status: ToolResultStatus::Ok,
+                output: Content::text(body.to_string()),
+                truncated: false,
+                duration_ms: 1,
+                error: None,
+            }))
+            .await
+            .unwrap();
+    }
+}
+
+fn prune_strategies(events: &[SessionEvent]) -> Vec<CompactionStrategy> {
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::CompactionApply(p) => Some(p.strategy),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The OpenAI tool-pairing invariant: every assistant tool_call in a request
+/// must be answered by a tool message in the same request. A mis-scoped fold
+/// would break this and the provider would reject the turn (400).
+fn has_no_dangling_tool_call(messages: &[harness_core::chat::ChatMessage]) -> bool {
+    let answered: Vec<_> = messages.iter().filter_map(|m| m.tool_call_id).collect();
+    messages.iter().all(|m| {
+        m.role != Role::Assistant
+            || m.tool_calls
+                .iter()
+                .all(|c| answered.contains(&c.tool_call_id))
+    })
+}
+
+/// The point of the whole feature: a stale giant tool dump is pruned even though
+/// the window is nowhere near full — the failure mode `Basic` could never reach.
+#[tokio::test]
+async fn prune_folds_stale_tool_blocks_under_a_roomy_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = context(dir.path(), 128_000, CompactionPolicy::ToolResultPrune);
+    let h = Harness::new(cfg, vec![text_and_done()]).await;
+    // Four 9 KB tool blocks; keep_last=2 protects the newest two, so the older
+    // two are candidates even though 128K tokens is nowhere close to the ~36 KB
+    // of history (Basic would never fire here).
+    seed_tool_blocks(&h.session, 4, &"x".repeat(9_000)).await;
+    let before = h.session.derive_history().await.unwrap();
+    let before_len = before.len();
+
+    h.engine.run_turn(&h.session, "summarize").await.unwrap();
+    let events = h.session.read_all().await.unwrap();
+
+    let folds = compactions(&events);
+    assert_eq!(folds.len(), 1, "one prune per turn: {folds:?}");
+    assert!(folds[0].2 > 0, "the prune saves tokens: {folds:?}");
+    assert_eq!(
+        prune_strategies(&events),
+        vec![CompactionStrategy::ToolResultPrune],
+        "recorded as the prune strategy, not basic"
+    );
+
+    let after = h.session.derive_history().await.unwrap();
+    // Without a fold the turn would carry 8 seeded + user + reply = 10 messages;
+    // folding two old blocks (4 messages) into one summary must leave it shorter.
+    assert!(
+        after.len() < before_len + 2,
+        "the prune should shrink the view: {before_len} seeded grew to {}",
+        after.len()
+    );
+    // The reduced view the loop actually sent keeps the OpenAI pairing intact.
+    let sent = h
+        .adapter
+        .last_request()
+        .expect("a request went out")
+        .messages;
+    assert!(
+        has_no_dangling_tool_call(&sent),
+        "a prune left an assistant tool_call unanswered"
+    );
+    assert!(sent.iter().any(|m| m
+        .content
+        .as_text()
+        .unwrap_or_default()
+        .starts_with("[tool-result prune]")));
+    // The two newest blocks survive verbatim: two 9 KB tool bodies remain.
+    let verbatim = after
+        .iter()
+        .filter(|m| m.content.as_text().map(str::len).unwrap_or(0) > 8_000)
+        .count();
+    assert_eq!(verbatim, 2, "keep_last=2 blocks stay whole: {verbatim}");
+}
+
+#[tokio::test]
+async fn prune_leaves_small_tool_blocks_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = context(dir.path(), 128_000, CompactionPolicy::ToolResultPrune);
+    let h = Harness::new(cfg, vec![text_and_done()]).await;
+    seed_tool_blocks(&h.session, 5, "tiny output").await;
+    h.engine.run_turn(&h.session, "go").await.unwrap();
+    assert!(
+        compactions(&h.session.read_all().await.unwrap()).is_empty(),
+        "nothing over min_bytes, nothing to prune"
+    );
+    assert!(!dir.path().join("spill").exists(), "nothing spilled");
+}
+
+#[tokio::test]
+async fn a_replay_rebuilds_the_pruned_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = context(dir.path(), 128_000, CompactionPolicy::ToolResultPrune);
+    let h = Harness::new(cfg.clone(), vec![text_and_done()]).await;
+    seed_tool_blocks(&h.session, 4, &"x".repeat(9_000)).await;
+    h.engine.run_turn(&h.session, "go").await.unwrap();
+    let events = h.session.read_all().await.unwrap();
+    let warm = h.session.derive_history().await.unwrap();
+
+    // A cold reader with the same log and spill dir reconstructs the same view,
+    // proving the prune is a derived fold rather than an in-place rewrite (§5.1).
+    let spill = SpillStore::new(cfg.spill_dir.clone());
+    let (replayed, _) = events_to_history_provenance(&events, Some(&spill));
+    assert_eq!(warm, replayed, "prune replays to the identical context");
+    assert!(replayed.iter().any(|m| m
+        .content
+        .as_text()
+        .unwrap_or_default()
+        .starts_with("[tool-result prune]")));
+}
+
+/// A full-literal prune context that also overrides the policy's own knobs, so
+/// the added ContextConfig fields are exercised on the construction path.
+fn prune_context(dir: &std::path::Path, keep_last: usize, min_bytes: usize) -> ContextConfig {
+    ContextConfig {
+        window_tokens: 128_000,
+        reserve_output_tokens: 10,
+        compaction: CompactionPolicy::ToolResultPrune,
+        spill_dir: dir.join("spill"),
+        prune_keep_last_steps: keep_last,
+        prune_min_bytes: min_bytes,
+    }
+}
+
+#[tokio::test]
+async fn prune_respects_tuned_keep_last_and_min_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    // keep_last=3 over four blocks leaves one candidate; min_bytes 5_000 with 9KB
+    // bodies makes that single candidate foldable.
+    let h = Harness::new(prune_context(dir.path(), 3, 5_000), vec![text_and_done()]).await;
+    seed_tool_blocks(&h.session, 4, &"x".repeat(9_000)).await;
+    h.engine.run_turn(&h.session, "go").await.unwrap();
+    let folds = compactions(&h.session.read_all().await.unwrap());
+    assert_eq!(folds.len(), 1, "exactly the one non-protected block folds");
+}
+
+/// One scripted `fs.read` step (the body size is set by the invoker, not here).
+fn read_step(id: ToolCallId) -> Vec<ChatChunk> {
+    vec![
+        ChatChunk::ToolCallStart {
+            tool_call_id: id,
+            name: "fs.read".into(),
+        },
+        ChatChunk::ToolCallArgsDelta {
+            tool_call_id: id,
+            delta: "{\"path\":\"src/big.rs\"}".into(),
+        },
+        ChatChunk::ToolCallEnd { tool_call_id: id },
+        ChatChunk::Done,
+    ]
+}
+
+/// The whole reason for `refit_each_step`: a real exploration turn keeps reading
+/// giant files step after step, so a single fold leaves every *later* big block
+/// re-fed on every subsequent request. With progressive re-folding the same turn
+/// emits more than one prune, holding the sent context flat instead of letting it
+/// climb back after the first fold (the one-shot A/B only recovered ~10%).
+#[tokio::test]
+async fn prune_refolds_as_new_giant_reads_pile_up_within_one_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    // keep_last=1, a low min_bytes so each 9 KB read past the newest block folds.
+    let ids: Vec<ToolCallId> = (0..3).map(|_| ToolCallId::new()).collect();
+    let script = vec![
+        read_step(ids[0]),
+        read_step(ids[1]),
+        read_step(ids[2]),
+        text_and_done(),
+    ];
+    let h = Harness::with_tools(
+        prune_context(dir.path(), 1, 1_000),
+        script,
+        Arc::new(BigReadTools {
+            body: "x".repeat(9_000),
+        }),
+    )
+    .await;
+    let out = h.engine.run_turn(&h.session, "review it").await.unwrap();
+    let events = h.session.read_all().await.unwrap();
+    let folds = compactions(&events);
+
+    // Progressive re-folding: three 9 KB reads with keep_last=1 fold twice inside
+    // the one turn — a single-fold latch would have stopped at one.
+    assert!(
+        folds.len() >= 2,
+        "a per-turn single fold would cap at 1; refit_each_step must fold again: {folds:?}"
+    );
+    assert_eq!(
+        prune_strategies(&events).len(),
+        folds.len(),
+        "every fold is a prune (no basic mixed in)"
+    );
+    assert!(prune_strategies(&events)
+        .iter()
+        .all(|s| *s == CompactionStrategy::ToolResultPrune));
+
+    // The turn still closes honestly on a written answer, not a polluted one.
+    assert_eq!(out.status, TurnStatus::Completed);
+    assert_eq!(out.final_text, "ok");
+
+    // The reduced view the loop last sent keeps the OpenAI pairing intact and
+    // carries the prune summary rather than every giant raw body.
+    let sent = h
+        .adapter
+        .last_request()
+        .expect("a request went out")
+        .messages;
+    assert!(
+        has_no_dangling_tool_call(&sent),
+        "a progressive prune left an assistant tool_call unanswered"
+    );
+    let raw_giants = sent
+        .iter()
+        .filter(|m| m.content.as_text().map(str::len).unwrap_or(0) > 8_000)
+        .count();
+    assert!(
+        raw_giants <= 1,
+        "keep_last=1: at most the newest block stays verbatim, not all three: {raw_giants}"
+    );
+    assert!(sent.iter().any(|m| m
+        .content
+        .as_text()
+        .unwrap_or_default()
+        .starts_with("[tool-result prune]")));
 }
