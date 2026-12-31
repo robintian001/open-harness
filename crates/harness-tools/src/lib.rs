@@ -137,18 +137,20 @@ mod tests {
     }
 
     #[test]
-    fn bash_appears_only_when_the_configuration_enables_it() {
+    fn bash_ships_enabled_and_drops_when_the_configuration_disables_it() {
         let mut cfg = HarnessConfig::default();
-        // Registered as a capability entry, but off: the registry stays clean.
-        assert!(cfg.tool("bash").is_some_and(|t| !t.enabled));
-        assert!(registry_for(&cfg).get(&ToolName::new("bash")).is_none());
+        // The shell is on by default now, so registry_for carries it — still fenced
+        // as a dangerous, sandboxed tool (§13).
+        assert!(cfg.tool("bash").is_some_and(|t| t.enabled));
+        let registry = registry_for(&cfg);
+        let schema = registry.get(&ToolName::new("bash")).unwrap().schema();
+        assert!(schema.dangerous && schema.needs_sandbox);
+        // An operator can still turn it back off; then it leaves the surface.
         cfg.tools
             .iter_mut()
             .find(|t| t.name == "bash")
             .expect("bash is configured")
-            .enabled = true;
-        let registry = registry_for(&cfg);
-        let schema = registry.get(&ToolName::new("bash")).unwrap().schema();
-        assert!(schema.dangerous && schema.needs_sandbox);
+            .enabled = false;
+        assert!(registry_for(&cfg).get(&ToolName::new("bash")).is_none());
     }
 }

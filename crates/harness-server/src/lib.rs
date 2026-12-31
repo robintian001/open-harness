@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 
 use harness_context::ContextWiring;
 use harness_core::checkpoint::{CheckpointStatus, CheckpointStore, InMemoryCheckpointStore};
-use harness_core::config::{HarnessConfig, LlmProviderKind};
+use harness_core::config::{ApprovalPolicy, HarnessConfig, LlmProviderKind, SecurityConfig};
 use harness_core::error::{CoreError, Result};
 use harness_core::event_bus::EventBus;
 use harness_core::llm::LlmAdapter;
@@ -36,7 +36,7 @@ use harness_core::loop_engine::AgentLoop;
 use harness_core::persist::{InMemoryPersistence, SessionPersistence};
 use harness_core::session::manager::SessionManager;
 use harness_persist::SqlitePersistence;
-use harness_security::ApprovalEngine;
+use harness_security::{ApprovalEngine, ApprovalRule};
 use harness_tools::{registry_for, shared_registry, Pipeline, RegistryInvoker};
 
 // M8-A: orchestration tool adapters. Registered after the loop is built so the
@@ -47,6 +47,31 @@ use harness_orchestration::{
     subagent::SubAgentCoordinator, tools::register_orchestration_tools_with_orchestrator,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Build the server's approval engine from `[security]` plus the read-only tool
+/// names derived from the live registry (`ToolRegistry::read_only_names`, which
+/// reflects each tool's own `Tool::read_only` declaration — there is no hardcoded
+/// tool-name list here). The config default policy is authoritative; when it is
+/// `RequireConfirm` we seed `AutoAllow` rules for exactly those read-only tools so
+/// a filesystem read no longer raises a confirmation card, while writes and command
+/// execution stay gated. An explicit `AutoAllow`/`Deny` default is honored verbatim
+/// (no rules injected), so operators keep full control.
+fn build_approval_engine(security: &SecurityConfig, read_only_tools: &[String]) -> ApprovalEngine {
+    let timeout = Duration::from_secs(security.approval_timeout_secs);
+    let rules: Vec<ApprovalRule> = if security.approval == ApprovalPolicy::RequireConfirm {
+        read_only_tools
+            .iter()
+            .map(|tool| ApprovalRule {
+                tool_pattern: tool.clone(),
+                policy: ApprovalPolicy::AutoAllow,
+                timeout_secs: 0,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ApprovalEngine::new(rules, security.approval, timeout)
+}
 
 pub use state::ServerState;
 
@@ -184,14 +209,19 @@ impl ServerBuilder {
                 .with_gate(cfg.gate.clone()),
         );
 
-        // Approval gate mirrors the config default policy; timeout maps to Deny
-        // inside the pipeline (§13).
-        let approval = Arc::new(ApprovalEngine::with_default(
-            cfg.security.approval,
-            Duration::from_secs(cfg.security.approval_timeout_secs),
+        // Build the tool registry first so the approval engine can derive its
+        // read-only exemptions from each tool's own `Tool::read_only` declaration
+        // (§13) instead of a hardcoded name list. The gate mirrors the config default
+        // policy (timeout maps to Deny inside the pipeline); under the RequireConfirm
+        // default this auto-allows the filesystem readers to spare the UI an approval
+        // card on every read, while writes and execution stay gated.
+        let tool_defs = registry_for(&cfg);
+        let approval = Arc::new(build_approval_engine(
+            &cfg.security,
+            &tool_defs.read_only_names(),
         ));
 
-        let registry = shared_registry(registry_for(&cfg));
+        let registry = shared_registry(tool_defs);
         let sandbox = harness_sandbox::build(&cfg.sandbox, cfg.workspace.clone()).await;
         // §33: the gate runner shares the pipeline's sandbox rather than building its
         // own, so a command `[sandbox]` will not allow for `bash` is refused for
@@ -633,6 +663,75 @@ mod tests {
     use harness_core::ids::ModelId;
     use harness_llm::{ChatChunk, ChatRequest};
 
+    /// §13 product default: under `RequireConfirm` the read-only builtins run
+    /// without an approval card (so the UI is not gated on every `fs.read`),
+    /// while mutating/sandboxed tools still require confirmation and the pending
+    /// count proves no approval was raised for the reads. The exemptions are derived
+    /// from each tool's own `Tool::read_only`, not a hardcoded list.
+    #[test]
+    fn read_only_tools_skip_confirmation_but_writes_still_gate() {
+        use harness_security::ApprovalDecision;
+        let security = SecurityConfig {
+            approval: ApprovalPolicy::RequireConfirm,
+            approval_timeout_secs: 30,
+            ..Default::default()
+        };
+        let registry = harness_tools::default_registry();
+        let engine = build_approval_engine(&security, &registry.read_only_names());
+        assert_eq!(engine.evaluate("fs.read").decision, ApprovalDecision::Allow);
+        assert_eq!(engine.evaluate("fs.list").decision, ApprovalDecision::Allow);
+        assert_eq!(engine.evaluate("fs.grep").decision, ApprovalDecision::Allow);
+        assert!(
+            engine.pending().is_empty(),
+            "a read must not raise a pending approval"
+        );
+        assert!(matches!(
+            engine.evaluate("fs.write").decision,
+            ApprovalDecision::RequireConfirm(_)
+        ));
+        assert!(matches!(
+            engine.evaluate("verify.run").decision,
+            ApprovalDecision::RequireConfirm(_)
+        ));
+        assert_eq!(engine.pending().len(), 2, "the two mutating tools gated");
+    }
+
+    /// The read-only exemption surface is owned by the tools themselves: exactly the
+    /// three filesystem readers declare `Tool::read_only`, and nothing that mutates
+    /// (fs.write, verify.run) does. This is the single source of truth the server
+    /// derives its `AutoAllow` rules from.
+    #[test]
+    fn only_the_filesystem_readers_declare_read_only() {
+        let registry = harness_tools::default_registry();
+        assert_eq!(
+            registry.read_only_names(),
+            vec![
+                "fs.grep".to_string(),
+                "fs.list".to_string(),
+                "fs.read".to_string(),
+            ],
+            "read-only set must be fs.read/fs.list/fs.grep (sorted); writes/verify stay gated"
+        );
+    }
+
+    /// The read-only auto-allow is seeded only for the `RequireConfirm` default;
+    /// an explicit `Deny` policy stays authoritative and still denies reads.
+    #[test]
+    fn deny_default_is_honored_verbatim() {
+        use harness_security::ApprovalDecision;
+        let deny = SecurityConfig {
+            approval: ApprovalPolicy::Deny,
+            ..Default::default()
+        };
+        let read_only = vec!["fs.read".to_string()];
+        assert_eq!(
+            build_approval_engine(&deny, &read_only)
+                .evaluate("fs.read")
+                .decision,
+            ApprovalDecision::Deny
+        );
+    }
+
     /// Drive the first turn of a freshly assembled mock adapter and return its chunks.
     async fn first_turn(adapter: &Arc<dyn LlmAdapter>) -> Vec<ChatChunk> {
         let req = ChatRequest::new(
@@ -689,8 +788,8 @@ mod tests {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            8
-        ); // fs.read/write/list/grep + verify.run (§8.3 default surface) + agent.spawn + task.create/transit (M8-A)
+            9
+        ); // fs.read/write/list/grep + bash (default surface) + verify.run (§8.3) + agent.spawn + task.create/transit (M8-A)
         assert!(state.approval.pending().is_empty());
         // Router builds without a listener.
         let _ = router(state);

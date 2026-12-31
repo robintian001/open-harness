@@ -154,6 +154,10 @@ fn cli_binary_chat_smoke() {
     std::fs::write(workspace.join("README.md"), b"hi\n").unwrap();
 
     let output = Command::new(&bin)
+        // Pin the shell off so this structural smoke test keeps exercising the
+        // single-tool fs.read mock path (15 events) independently of bash's
+        // default; bash registration/execution is covered in harness-tools.
+        .env("HARNESS_ENABLE_BASH", "0")
         .args([
             "--workspace",
             workspace.to_str().unwrap(),
@@ -282,6 +286,9 @@ fn cli_stream_and_no_stream_persist_the_same_events() {
             "read README.md".to_string(),
         ]);
         let out = Command::new(&bin)
+            // Keep both runs on the deterministic fs.read mock path; see the note
+            // in `cli_binary_chat_smoke` about decoupling from bash's default.
+            .env("HARNESS_ENABLE_BASH", "0")
             .args(&args)
             .output()
             .expect("run harness-cli chat");

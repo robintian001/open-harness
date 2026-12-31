@@ -550,14 +550,15 @@ async fn approval_gate_blocks_until_resolved() {
     let addr = spawn_server(state).await;
     let mut c = authed_client(addr, "t3").await;
 
-    // A direct tools/call runs the pipeline; fs.read is gated. Spawn the call,
-    // then poll approval/respond until the pending request exists and is
-    // allowed, which unblocks the call to return.
+    // A direct tools/call runs the pipeline; fs.write is gated (read-only tools
+    // like fs.read are auto-allowed by the seeded rules, so the gate can only be
+    // exercised through a write). Spawn the call, then poll approval/respond
+    // until the pending request exists and is allowed, which unblocks the call.
     let id = c.next_id;
     c.next_id += 1;
     c.send(json!({
         "jsonrpc": "2.0", "id": id, "method": "tools/call",
-        "params": {"name": "fs.read", "arguments": {"path": "README.md"}}
+        "params": {"name": "fs.write", "arguments": {"path": "out.md", "content": "gated"}}
     }))
     .await;
 
@@ -589,7 +590,7 @@ async fn approval_gate_blocks_until_resolved() {
     };
     assert_eq!(
         reply["result"]["status"], "ok",
-        "fs.read should have proceeded after allow: {reply}"
+        "fs.write should have proceeded after allow: {reply}"
     );
 
     // The wait was measured, not assumed: one sample carries the allow verdict.
@@ -631,8 +632,8 @@ async fn session_turn_approval_request_reaches_the_subscriber() {
     };
     let state = ServerBuilder::new(cfg)
         .store(Arc::new(InMemoryPersistence::new()))
-        .adapter(Arc::new(MockAdapter::fs_read_scenario(
-            "README.md",
+        .adapter(Arc::new(MockAdapter::fs_write_scenario(
+            "out.md",
             "hello gate",
         )))
         .token(Some("t3s".into()))
@@ -654,7 +655,7 @@ async fn session_turn_approval_request_reaches_the_subscriber() {
     assert_eq!(sub["result"]["subscribed"], true);
     c.request(
         "session/send",
-        json!({"session_id": &sid, "text": "read README.md"}),
+        json!({"session_id": &sid, "text": "write out.md"}),
         &mut pending,
     )
     .await;

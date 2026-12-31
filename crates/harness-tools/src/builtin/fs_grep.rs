@@ -129,6 +129,10 @@ impl FsGrepTool {
 
 #[async_trait]
 impl Tool for FsGrepTool {
+    fn read_only(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: ToolName::new("fs.grep"),

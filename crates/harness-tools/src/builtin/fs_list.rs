@@ -59,6 +59,10 @@ impl Default for FsListTool {
 
 #[async_trait]
 impl Tool for FsListTool {
+    fn read_only(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: ToolName::new("fs.list"),

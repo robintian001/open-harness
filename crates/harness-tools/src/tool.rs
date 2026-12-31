@@ -189,4 +189,16 @@ pub trait Tool: Send + Sync {
     fn writes_anywhere(&self) -> bool {
         false
     }
+
+    /// §13: true when the call only reads workspace/system state and produces no side
+    /// effects. The server reads this off the live tool registry to auto-allow such
+    /// tools under a `RequireConfirm` default, so an operator is not gated on every
+    /// filesystem read while writes and command execution still raise a card. The
+    /// single source of truth is the tool itself: renaming or adding a read-only tool
+    /// cannot silently drift from a hardcoded name list. Default `false` is the
+    /// conservative answer, so a tool that does not opt in stays approval-gated and
+    /// unknown plugin/MCP tools never self-exempt.
+    fn read_only(&self) -> bool {
+        false
+    }
 }

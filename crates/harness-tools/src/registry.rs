@@ -117,6 +117,20 @@ impl ToolRegistry {
         v
     }
 
+    /// Names of the registered tools that declare themselves read-only
+    /// (`Tool::read_only`). The server seeds `AutoAllow` approval rules from this so
+    /// the exemption follows the tool's own declaration rather than a hardcoded list.
+    pub fn read_only_names(&self) -> Vec<String> {
+        let mut v: Vec<_> = self
+            .tools
+            .iter()
+            .filter(|(_, t)| t.read_only())
+            .map(|(n, _)| n.as_str().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
     /// Return only tools whose names are in `enabled`. Empty filter keeps all.
     pub fn filter_enabled(&self, enabled: &[String]) -> Vec<Arc<dyn Tool>> {
         if enabled.is_empty() {

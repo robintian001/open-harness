@@ -1149,11 +1149,14 @@ impl Default for HarnessConfig {
                     enabled: true,
                     max_concurrency: DEFAULT_TOOL_CONCURRENCY,
                 },
-                // §5.2/§13: a shell is only reachable when the operator opts in,
-                // so the entry exists but stays disabled by default.
+                // The shell ships enabled by default now, but enabling it does not
+                // drop its §13 fences: `bash` is still `dangerous` + `needs_sandbox`, so
+                // under the `[security]` RequireConfirm default every command raises an
+                // approval card and runs behind the sandbox. `HARNESS_ENABLE_BASH=0` /
+                // `--set tools.bash.enabled=false` turn it back off.
                 ToolConfig {
                     name: "bash".into(),
-                    enabled: false,
+                    enabled: true,
                     max_concurrency: DEFAULT_TOOL_CONCURRENCY,
                 },
                 // §8.3 self-verification: the §33 gate runner is now a default
@@ -1567,17 +1570,24 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_stays_off_while_file_and_verify_tools_ship_on() {
+    fn every_default_surface_tool_ships_on() {
         let cfg = HarnessConfig::default();
-        // The file tools and self-verification ship enabled; the shell does not
-        // (§13). verify.run is a default surface tool but still dangerous/sandboxed.
-        for name in ["fs.read", "fs.write", "fs.list", "fs.grep", "verify.run"] {
+        // All surface tools ship enabled by default, the shell included. Enabling
+        // bash does not weaken §13: it stays `dangerous` + `needs_sandbox`, so the
+        // RequireConfirm approval default and the sandbox still gate every command.
+        for name in [
+            "fs.read",
+            "fs.write",
+            "fs.list",
+            "fs.grep",
+            "verify.run",
+            "bash",
+        ] {
             assert!(
                 cfg.tool(name).is_some_and(|t| t.enabled),
                 "{name} should be enabled by default"
             );
         }
-        assert!(cfg.tool("bash").is_some_and(|t| !t.enabled));
     }
 
     /// The one-switch legacy toggle, driven through the same pure helper the

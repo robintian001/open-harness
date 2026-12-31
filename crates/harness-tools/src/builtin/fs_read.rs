@@ -52,6 +52,10 @@ impl Default for FsReadTool {
 
 #[async_trait]
 impl Tool for FsReadTool {
+    fn read_only(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: ToolName::new("fs.read"),
