@@ -1156,11 +1156,14 @@ impl Default for HarnessConfig {
                     enabled: false,
                     max_concurrency: DEFAULT_TOOL_CONCURRENCY,
                 },
-                // §8.3 self-verification: exposes the §33 gate runner on the tool
-                // surface. Off by default like bash — it runs build/test commands.
+                // §8.3 self-verification: the §33 gate runner is now a default
+                // surface tool. It is still `dangerous` + `needs_sandbox` and stays
+                // behind the pipeline capability/approval gates (§13), and an
+                // operator can disable it by name. A bare call runs the cheap L0
+                // rung only; heavier rungs run just what the deployment advertises.
                 ToolConfig {
                     name: "verify.run".into(),
-                    enabled: false,
+                    enabled: true,
                     max_concurrency: DEFAULT_TOOL_CONCURRENCY,
                 },
             ],
@@ -1564,18 +1567,17 @@ mod tests {
     }
 
     #[test]
-    fn bash_is_registered_but_off_until_the_environment_enables_it() {
+    fn the_shell_stays_off_while_file_and_verify_tools_ship_on() {
         let cfg = HarnessConfig::default();
-        // The file tools ship enabled; the shell does not (§13 lands in M3).
-        for name in ["fs.read", "fs.write", "fs.list", "fs.grep"] {
+        // The file tools and self-verification ship enabled; the shell does not
+        // (§13). verify.run is a default surface tool but still dangerous/sandboxed.
+        for name in ["fs.read", "fs.write", "fs.list", "fs.grep", "verify.run"] {
             assert!(
                 cfg.tool(name).is_some_and(|t| t.enabled),
                 "{name} should be enabled by default"
             );
         }
         assert!(cfg.tool("bash").is_some_and(|t| !t.enabled));
-        // §8.3 self-verification ships configured but off, like the shell.
-        assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
     }
 
     /// The one-switch legacy toggle, driven through the same pure helper the
@@ -1585,14 +1587,15 @@ mod tests {
     #[test]
     fn enable_flag_toggles_a_tool_entry_by_name() {
         let mut cfg = HarnessConfig::default();
-        assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
-        apply_enable_flag(&mut cfg.tools, "verify.run", Some("1"));
+        // verify.run ships enabled; the legacy toggle can still turn it off.
         assert!(cfg.tool("verify.run").is_some_and(|t| t.enabled));
         apply_enable_flag(&mut cfg.tools, "verify.run", Some("off"));
         assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
-        // Absent flag is a no-op: still present, still off.
+        // Absent flag is a no-op: still present, still off (state preserved).
         apply_enable_flag(&mut cfg.tools, "verify.run", None);
         assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
+        apply_enable_flag(&mut cfg.tools, "verify.run", Some("1"));
+        assert!(cfg.tool("verify.run").is_some_and(|t| t.enabled));
         // A tool with no default entry is appended only when the flag is truthy.
         let n = cfg.tools.len();
         apply_enable_flag(&mut cfg.tools, "mystery.tool", Some("true"));

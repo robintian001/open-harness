@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use harness_core::config::HarnessConfig;
+use harness_core::config::{GateConfig, HarnessConfig};
 
 pub mod builtin;
 pub mod diff;
@@ -62,22 +62,30 @@ fn registry_with_protection(protect_sensitive: bool) -> ToolRegistry {
     .expect("fs.list registers cleanly");
     r.register(Arc::new(FsGrepTool::new()))
         .expect("fs.grep registers cleanly");
+    // §8.3 self-verification is a default surface tool. The bare constructors use
+    // the stock `[gate]` defaults; `registry_for` passes the operator's real config.
+    r.register(Arc::new(VerifyTool::new(GateConfig::default())))
+        .expect("verify.run registers cleanly");
     r
 }
 
 /// A registry shaped by the configuration: the built-ins (honouring
 /// `[security] protect_sensitive_paths`), plus `bash` when the operator enabled
-/// it (§29).
+/// it (§29), plus the always-registered `verify.run` self-verification tool.
 pub fn registry_for(cfg: &HarnessConfig) -> ToolRegistry {
     let mut r = registry_with_protection(cfg.security.protect_sensitive_paths);
     if cfg.tool("bash").is_some_and(|t| t.enabled) {
         r.register_bash().expect("bash registers cleanly");
     }
-    // §8.3 self-verification: expose the existing gate runner on the tool surface,
-    // only when the operator opts in (like bash — it runs build/test commands).
-    if cfg.tool("verify.run").is_some_and(|t| t.enabled) {
-        r.register(Arc::new(VerifyTool::new(cfg.gate.clone())))
-            .expect("verify.run registers cleanly");
+    // §8.3 self-verification ships on the default surface (the base registry
+    // already carries it with the stock gate). Rebind it to the operator's real
+    // `[gate]` config so the agent verifies what this deployment's CI checks; it is
+    // still `dangerous` + `needs_sandbox`, so capability/approval gates apply (§13).
+    // An operator who turns it off by name drops it from the surface here.
+    if cfg.tool("verify.run").map(|t| t.enabled).unwrap_or(true) {
+        r.replace(Arc::new(VerifyTool::new(cfg.gate.clone())));
+    } else {
+        r.remove(&ToolName::new("verify.run"));
     }
     r
 }
@@ -88,18 +96,44 @@ mod tests {
     use harness_core::config::HarnessConfig;
 
     #[test]
-    fn the_default_registry_ships_the_file_tools_without_the_shell() {
+    fn the_default_registry_ships_the_file_and_verify_tools_without_the_shell() {
         let names: Vec<String> = default_registry()
             .schemas()
             .into_iter()
             .map(|s| s.name.to_string())
             .collect();
-        assert_eq!(names, vec!["fs.grep", "fs.list", "fs.read", "fs.write"]);
-        // Nothing enabled by default can execute a command.
-        assert!(default_registry()
-            .schemas()
-            .iter()
-            .all(|s| !s.dangerous && !s.needs_sandbox));
+        assert_eq!(
+            names,
+            vec!["fs.grep", "fs.list", "fs.read", "fs.write", "verify.run"]
+        );
+        // The only default tool that can execute anything is the gate runner, and
+        // it is honest about needing the sandbox; the shell is never in default.
+        for s in default_registry().schemas() {
+            if s.dangerous {
+                assert_eq!(s.name.as_str(), "verify.run");
+                assert!(s.needs_sandbox, "a dangerous default must be sandboxed");
+            }
+        }
+        assert!(default_registry().get(&ToolName::new("bash")).is_none());
+    }
+
+    #[test]
+    fn verify_runs_by_default_and_drops_only_when_disabled_by_name() {
+        let cfg = HarnessConfig::default();
+        // On out of the box.
+        assert!(registry_for(&cfg)
+            .get(&ToolName::new("verify.run"))
+            .is_some());
+        // An operator turning it off by name removes it from the surface.
+        let mut off = HarnessConfig::default();
+        off.tools
+            .iter_mut()
+            .find(|t| t.name == "verify.run")
+            .expect("verify.run is configured")
+            .enabled = false;
+        assert!(registry_for(&off)
+            .get(&ToolName::new("verify.run"))
+            .is_none());
     }
 
     #[test]

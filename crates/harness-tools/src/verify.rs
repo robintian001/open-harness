@@ -9,11 +9,14 @@
 //! holds here: a command runs behind the sandbox boundary, a timeout is red rather
 //! than "unknown", and a failure carries the lines a human would point at.
 //!
-//! It is deliberately **opt-in** — registered only when `[tools] verify.run` is
-//! enabled — mirroring `bash`: a tool that runs build/test commands is not a
-//! default, and a host that wires no sandbox gets a clear refusal rather than a
-//! bare execution (§5.2). The gate ladder and its commands come straight from the
-//! operator's `[gate]` config, so what the agent verifies is exactly what CI checks.
+//! It ships on the **default surface** (§8.3 self-verification is a first-class
+//! quality behaviour, not an experiment), but it is still `dangerous` +
+//! `needs_sandbox`: the pipeline capability gate honours the (default-on) config
+//! entry so an operator can turn it off by name, the §13 approval policy still
+//! applies on hosts that wire it, and a host with no sandbox gets a clear refusal
+//! rather than a bare execution (§5.2). A bare call runs the cheap L0 rung only.
+//! The gate ladder and its commands come straight from the operator's `[gate]`
+//! config, so what the agent verifies is exactly what CI checks.
 
 use async_trait::async_trait;
 use serde_json::{json, Value as JsonValue};
@@ -27,8 +30,10 @@ use crate::gate::ShellGateRunner;
 use crate::registry::ToolName;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput, ToolResult, ToolSchema};
 
-/// The rung a bare `verify.run` (no `level`) checks: the project's type/test gate.
-const DEFAULT_LEVEL: GateLevel = GateLevel::L1;
+/// The rung a bare `verify.run` (no `level`) checks. Kept on the cheap L0 rung
+/// (format) because the tool now ships on the default surface: a bare call must
+/// not kick off a full type-check/build unless the caller asks for that rung.
+const DEFAULT_LEVEL: GateLevel = GateLevel::L0;
 
 /// How many named failures the tool hands back to the model. Past this the count is
 /// what matters — a runaway build log must not balloon the conversation context
@@ -57,14 +62,14 @@ impl Tool for VerifyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: ToolName::new("verify.run"),
-            description: "Run the project's own quality gates — the same commands CI runs (format, type-check, tests) — and report PASS/FAIL. Call it after you change code and before you declare the work done, so you verify your edits actually build and pass rather than assume they do. 'level' picks the rung: l0=format, l1=types, l2=tests (default l1). A rung with no configured command reports SKIPPED instead of a false green.".into(),
+            description: "Run the project's own quality gates — the same commands CI runs (format, type-check, tests) — and report PASS/FAIL. Call it after you change code and before you declare the work done, so you verify your edits actually build and pass rather than assume they do. 'level' picks the rung: l0=format, l1=types, l2=tests (default l0). A rung with no configured command reports SKIPPED instead of a false green.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "level": {
                         "type": "string",
                         "enum": ["l0", "l1", "l2", "l3"],
-                        "description": "Which gate rung to run (default l1). l0=format check, l1=type-check, l2=tests; l3 is human acceptance and is never auto-run."
+                        "description": "Which gate rung to run (default l0). l0=format check, l1=type-check, l2=tests; l3 is human acceptance and is never auto-run."
                     }
                 },
                 "additionalProperties": false
@@ -326,7 +331,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sandbox: Arc<dyn Sandbox> =
             FakeSandbox::new(vec![out("test alpha::boom ... FAILED\n", Some(101))]);
-        let tool = VerifyTool::new(gate_with(GateLevel::L1, GateKind::Unit, &["cargo", "test"]));
+        // A bare call resolves to the default rung (L0), so advertise that rung.
+        let tool = VerifyTool::new(gate_with(GateLevel::L0, GateKind::Lint, &["cargo", "test"]));
         let ctx = ToolContext::sandboxed(dir.path(), &sandbox);
 
         let res = tool

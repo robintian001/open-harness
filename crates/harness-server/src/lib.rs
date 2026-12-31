@@ -689,8 +689,8 @@ mod tests {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            7
-        ); // fs.read/write/list/grep + agent.spawn + task.create/transit (M8-A)
+            8
+        ); // fs.read/write/list/grep + verify.run (§8.3 default surface) + agent.spawn + task.create/transit (M8-A)
         assert!(state.approval.pending().is_empty());
         // Router builds without a listener.
         let _ = router(state);
