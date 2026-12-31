@@ -349,15 +349,19 @@ export function ConversationPanel(props: {
   /** Re-send the last user turn (pure client action, no new RPC). */
   onRetry?: () => void;
   canRetry?: boolean;
+  /** Liveness for an in-flight turn: whether it is active and what the loop is doing. */
+  activity?: { active: boolean; label: string };
+  /** Whole seconds the current turn has been in flight (ticks while active). */
+  elapsedSec?: number;
 }) {
-  const empty = props.items.length === 0 && !props.liveDelta;
+  const empty = props.items.length === 0 && !props.liveDelta && !props.activity?.active;
   const scrollRef = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
   // Follow new output to the bottom unless the user scrolled up to read history (§5.4).
   useEffect(() => {
     const el = scrollRef.current;
     if (el && pinned) el.scrollTop = el.scrollHeight;
-  }, [props.items.length, props.liveDelta, pinned]);
+  }, [props.items.length, props.liveDelta, pinned, props.activity?.active]);
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
@@ -420,6 +424,17 @@ export function ConversationPanel(props: {
               <Markdown text={props.liveDelta} />
               <span className="typing-caret" aria-hidden="true" />
             </div>
+          </div>
+        )}
+        {props.activity?.active && (
+          <div className="conv-working" data-testid="conv-working">
+            <span className="working-dot" aria-hidden="true" />
+            <span className="working-label">{props.activity.label}</span>
+            {typeof props.elapsedSec === "number" && (
+              <span className="working-elapsed" data-testid="working-elapsed">
+                {props.elapsedSec}s
+              </span>
+            )}
           </div>
         )}
       </div>

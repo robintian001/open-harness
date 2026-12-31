@@ -858,6 +858,57 @@ export function openApprovals(state: AppState): PendingApproval[] {
   return state.approvals.filter((a) => !a.resolved);
 }
 
+/**
+ * Is a turn currently in flight, and what is the loop doing right now?
+ *
+ * The conversation only grows a bubble once assistant *text* arrives, so during
+ * the gap where the agent is thinking or a tool is running (a `tool/call@1` with
+ * no matching `tool/result@1`) a long turn looks frozen — the user cannot tell a
+ * busy agent from a dead one. This reads the raw trace to surface liveness:
+ * `active` is true between `turn/start@1` and `turn/end@1`, and `label` names the
+ * newest visible activity. It adds no event kind — it is derived from the stream.
+ */
+export interface TurnActivity {
+  active: boolean;
+  label: string;
+}
+
+export function turnActivity(state: AppState): TurnActivity {
+  const events = activeEvents(state);
+  let active = false;
+  let label = "思考中";
+  for (const e of events) {
+    switch (e.kind) {
+      case "turn/start@1":
+        active = true;
+        label = "思考中";
+        break;
+      case "step/start@1":
+        if (active) label = "规划下一步";
+        break;
+      case "tool/call@1": {
+        if (active) {
+          const name = pickField(e, "tool_name");
+          label = `调用 ${typeof name === "string" ? name : "工具"}…`;
+        }
+        break;
+      }
+      case "tool/result@1":
+        if (active) label = "处理工具结果";
+        break;
+      case "approval/request@1":
+        if (active) label = "等待你的审批";
+        break;
+      case "turn/end@1":
+        active = false;
+        break;
+      default:
+        break;
+    }
+  }
+  return { active, label };
+}
+
 /** Selector: the gate a parked turn is waiting on, if any. */
 export function waitingCheckpoint(state: AppState): WaitingCheckpoint | null {
   return state.checkpoint.waiting;

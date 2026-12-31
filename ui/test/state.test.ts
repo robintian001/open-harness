@@ -21,6 +21,7 @@ import {
   replayIsReadonly,
   skillInvokedFromEvent,
   toWsUrl,
+  turnActivity,
   waitingCheckpoint,
   MAX_SKILL_INVOKED,
   type AppState,
@@ -796,5 +797,39 @@ describe("defaultBaseUrl", () => {
   it("seeds initialState.baseUrl and its derived ws url from the same origin", () => {
     expect(initialState.baseUrl).toBe(defaultBaseUrl());
     expect(initialState.wsUrl).toBe(toWsUrl(defaultBaseUrl()));
+  });
+});
+
+describe("turnActivity", () => {
+  const fold = (...events: SessionEvent[]): AppState =>
+    events.reduce((s, e) => reducer(s, { type: "event/append", event: e }), initialState);
+
+  it("is idle when no turn has started", () => {
+    expect(turnActivity(initialState).active).toBe(false);
+  });
+
+  it("is active between turn/start and turn/end", () => {
+    expect(turnActivity(fold(ev({ kind: "turn/start@1" })))).toEqual({
+      active: true,
+      label: "思考中",
+    });
+    const done = fold(ev({ kind: "turn/start@1" }), ev({ kind: "turn/end@1" }));
+    expect(turnActivity(done).active).toBe(false);
+  });
+
+  it("names the running tool between call and result", () => {
+    const s = fold(
+      ev({ kind: "turn/start@1" }),
+      ev({ kind: "tool/call@1", data: { tool_name: "fs.write" } }),
+    );
+    expect(turnActivity(s)).toEqual({ active: true, label: "调用 fs.write…" });
+  });
+
+  it("flags a turn parked on an approval request", () => {
+    const s = fold(
+      ev({ kind: "turn/start@1" }),
+      ev({ kind: "approval/request@1", data: { approval_id: "a1" } }),
+    );
+    expect(turnActivity(s).label).toBe("等待你的审批");
   });
 });

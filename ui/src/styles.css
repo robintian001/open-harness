@@ -314,17 +314,23 @@ button.link {
 .shell {
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr) 380px;
+  grid-template-areas: "rail conv insp";
   gap: 12px;
   align-items: start;
 }
 .rail {
+  grid-area: rail;
   display: flex;
   flex-direction: column;
   gap: 12px;
   position: sticky;
   top: 12px;
 }
+.conversation {
+  grid-area: conv;
+}
 .inspector-col {
+  grid-area: insp;
   min-width: 0;
 }
 
@@ -613,10 +619,77 @@ button.link {
   padding: 4px 6px;
 }
 
-/* Narrow screens stack the three columns instead of overflowing. */
-@media (max-width: 1100px) {
+/* §13 liveness: a turn in flight reads as alive, not hung. A pulsing dot plus the
+   current loop activity and a ticking elapsed counter answers "is it alive" during
+   a long tool run that has produced no text yet. Reuses the amber/purple palette. */
+.conv-working {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  margin: 8px 0;
+  padding: 6px 12px;
+  background: #171a21;
+  border: 1px solid #2c323d;
+  border-radius: 999px;
+  font-size: 12px;
+  color: #9aa4b2;
+}
+.working-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e3cfa7;
+  animation: working-pulse 1.2s ease-in-out infinite;
+}
+.working-label {
+  color: #e6e9ef;
+}
+.working-elapsed {
+  color: #6b7280;
+  font-variant-numeric: tabular-nums;
+}
+@keyframes working-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .working-dot {
+    animation: none;
+    opacity: 0.9;
+  }
+}
+
+/* Narrow screens: keep the Inspector visible beside the conversation instead of
+   pushing it to the very bottom (a ~700px window used to bury it). The rail moves
+   to a full-width row; only phone widths stack every column. */
+@media (max-width: 1100px) and (min-width: 761px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr) 320px;
+    grid-template-areas:
+      "rail rail"
+      "conv insp";
+  }
+  .rail {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 760px) {
   .shell {
     grid-template-columns: 1fr;
+    grid-template-areas:
+      "rail"
+      "conv"
+      "insp";
   }
   .rail,
   .inspector {

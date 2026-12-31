@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useHarness } from "./useHarness";
 import {
   activeEvents,
@@ -8,6 +8,7 @@ import {
   recentGateResults,
   recentPromotions,
   replayIsReadonly,
+  turnActivity,
   waitingCheckpoint,
 } from "./state";
 import {
@@ -146,6 +147,35 @@ export default function App() {
   const gateResults = recentGateResults(state);
   const hasSession = Boolean(state.activeSessionId);
   const liveDelta = state.activeSessionId ? state.deltas[state.activeSessionId] ?? "" : "";
+
+  // #4 liveness: is a turn in flight, and how long has it been running? A 1s tick
+  // drives a heartbeat so a busy-but-quiet agent (thinking, or a tool with no text
+  // output yet) never reads as hung — the specific pain of not knowing "is it alive".
+  const activity = turnActivity(state);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  useEffect(() => {
+    if (!activity.active) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsedSec(0);
+    const id = setInterval(
+      () => setElapsedSec(Math.floor((Date.now() - started) / 1000)),
+      1000,
+    );
+    return () => clearInterval(id);
+  }, [activity.active]);
+
+  // #2: when a fresh confirmation arrives, move the Inspector to Approvals so the
+  // pending card is never missed behind whatever tab was open. Fires only when the
+  // undecided count rises, never when the user resolves one.
+  const openCount = approvals.length;
+  const prevOpen = useRef(0);
+  useEffect(() => {
+    if (openCount > prevOpen.current) setTab("approvals");
+    prevOpen.current = openCount;
+  }, [openCount]);
 
   // Retry re-sends the last user turn (pure client action: the wire has no session
   // "regenerate" RPC, so we replay the input through the existing send path).
@@ -407,6 +437,8 @@ export default function App() {
           }}
           onRetry={() => void onRetry()}
           canRetry={canRetry}
+          activity={activity}
+          elapsedSec={elapsedSec}
         />
 
         <aside className="inspector-col">
