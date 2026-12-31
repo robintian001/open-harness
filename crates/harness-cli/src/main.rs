@@ -83,6 +83,9 @@ const CHAT_SYSTEM_PROMPT: &str = concat!(
     "- Synthesize and prioritize; a report must judge and connect findings, not ",
     "just list file names.\n",
     "- Be concrete and cite specific paths and symbols.\n",
+    "- If you changed code and a verification tool (verify.run) is available, run ",
+    "it before you declare the work done, and report the verdict honestly; do not ",
+    "claim it builds when you have not checked.\n",
     "- Answer in the user's language.",
 );
 
@@ -1857,6 +1860,10 @@ mod tests {
         assert!(
             lower.contains(".git") && lower.contains("node_modules"),
             "must keep the agent out of vcs/runtime internals: {CHAT_SYSTEM_PROMPT}"
+        );
+        assert!(
+            lower.contains("verify.run") && lower.contains("declare the work done"),
+            "must nudge the agent to self-verify before delivering code changes: {CHAT_SYSTEM_PROMPT}"
         );
     }
 }

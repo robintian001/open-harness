@@ -198,6 +198,28 @@ const PLANNER_DIRECTIVE: &str = concat!(
     "the next step.",
 );
 
+/// The follow-up nudge for a narrow failure mode of the planning step: a model
+/// that obeys [`PLANNER_DIRECTIVE`], writes its plan, and then treats the *very
+/// next* acting step as if it were already done — returning an empty message with
+/// no tool call. Left alone, that blank step ends the turn on an empty
+/// `final_text` (the loop's output contract is faithful, not fragile), which
+/// silently drops synthesis-type deliverables. This directive buys that step one
+/// genuine second chance — it tells the model to actually carry out the plan (call
+/// a tool or write the real deliverable), never to restate the plan. Crucially it
+/// does NOT launder the earlier plan text into the answer: if the model still
+/// blanks after this push, the turn honestly closes empty. Same wire discipline
+/// as the other directives — it rides only on the transient request, adding 0 new
+/// event kind / RPC / schema, and it is only ever sent on the `planner_enabled`
+/// path, so the default loop is untouched.
+const PLAN_EXECUTION_DIRECTIVE: &str = concat!(
+    "[execute the plan] You wrote a plan on the previous step but produced no result ",
+    "after it. Do not restate or repeat the plan. Now actually carry it out: either ",
+    "call a tool to gather what you still need, or write the complete final deliverable ",
+    "the user asked for. If you truly have nothing more to do, say so in one concrete ",
+    "sentence about the outcome — but do not leave the answer empty. Answer in the ",
+    "user's language.",
+);
+
 /// How [`AgentLoop::run_turn_with`] should drive one turn.
 ///
 /// Every field is optional: the default is a silent, uncancellable turn with no
@@ -1117,6 +1139,15 @@ impl AgentLoop {
         // This latch makes it fire at most once per turn, and the step it costs is
         // refunded below so planning does not eat an exploration step.
         let mut plan_pending = self.planner_enabled;
+        // Armed the step *after* a forced plan, so that if the very next acting step
+        // comes back blank with no tool call (a real DeepSeek failure mode on
+        // synthesis units) the loop spends one more genuine request carrying
+        // [`PLAN_EXECUTION_DIRECTIVE`] rather than ending on an empty deliverable.
+        // `plan_watch` is cleared the moment it is consulted, and `plan_exec_pending`
+        // is cleared when its directive is delivered, so the repush happens at most
+        // once per turn and only ever on the `planner_enabled` path.
+        let mut plan_watch = false;
+        let mut plan_exec_pending = false;
 
         loop {
             // §22.1: a checkpoint that parked on `user/message@1`, `turn/start@1`
@@ -1260,6 +1291,15 @@ impl AgentLoop {
                 m.push(ChatMessage::user(PLANNER_DIRECTIVE));
                 plan_pending = false;
                 (m, Vec::new())
+            } else if plan_exec_pending {
+                // The one bounded repush after a plan→blank: keep the tools offered
+                // (this is a real acting step) but append the execute-the-plan nudge so
+                // the model produces a result instead of an empty completion. The latch
+                // is consumed here, so it can never fire twice in a turn.
+                let mut m = self.build_messages(&history);
+                m.push(ChatMessage::user(PLAN_EXECUTION_DIRECTIVE));
+                plan_exec_pending = false;
+                (m, self.tools.tool_specs())
             } else {
                 (self.build_messages(&history), self.tools.tool_specs())
             };
@@ -1328,6 +1368,24 @@ impl AgentLoop {
                     rec.emit(step_end(step_id, 0, StepStatus::Completed))
                         .await?;
                     history = session.derive_history().await?;
+                    // Arm the one-shot repush watch for the next acting step, but only
+                    // when a planner actually drove this turn.
+                    plan_watch = self.planner_enabled;
+                    continue;
+                }
+                // The planner wrote a plan on the previous step, yet this acting step
+                // came back blank with no tool call. Rather than close on an empty
+                // deliverable, spend exactly one more genuine request carrying
+                // [`PLAN_EXECUTION_DIRECTIVE`]. The watch is consumed the instant it is
+                // consulted, so this can never loop; and if the repush also blanks we
+                // fall through to the faithful empty answer below (never launder the
+                // plan into the output).
+                if plan_watch && text.is_empty() && !final_step {
+                    plan_watch = false;
+                    plan_exec_pending = true;
+                    rec.emit(step_end(step_id, 0, StepStatus::Completed))
+                        .await?;
+                    history = session.derive_history().await?;
                     continue;
                 }
                 final_text = text;
@@ -1335,6 +1393,8 @@ impl AgentLoop {
                     .await?;
                 break;
             }
+            // The step produced tool calls, so any plan→blank watch is over.
+            plan_watch = false;
 
             // 7. dispatch the tool calls (§23). Every `tool/call@1` is recorded
             // first in the model's order; the invocations then run concurrently
@@ -2861,20 +2921,30 @@ mod tests {
             reqs[0].texts.iter().all(|t| !t.contains("[planning step]")),
             "no planning directive may appear when the planner is off"
         );
+        assert!(
+            reqs.iter()
+                .all(|r| r.texts.iter().all(|t| !t.contains("[execute the plan]"))),
+            "the plan-repush directive must never appear when the planner is off"
+        );
         drop(reqs);
         assert_eq!(out.status, TurnStatus::Completed);
         assert_eq!(out.final_text, "ACTED: per the plan I read main.rs");
         assert_eq!(out.steps, 1);
     }
 
-    /// A model that obeys the planning step but then answers the acting step with
+    /// A model that obeys the planning step but then answers every acting step with
     /// an empty message. This is the exact shape DeepSeek produced for a synthesis
     /// sub-agent in the planner A/B: it wrote the plan, then considered itself done
     /// and returned nothing on the follow-up. It proves the loop's output contract
-    /// is *faithful*, not fragile — an empty answer stays empty and is never
-    /// silently back-filled with the plan text (which would masquerade a plan as a
-    /// deliverable and corrupt any downstream quality metric).
-    struct BlanksAfterPlanning;
+    /// stays *faithful* even with the plan→blank repush in place: the loop spends
+    /// exactly one extra genuine request carrying the execute-the-plan directive, and
+    /// when the model still blanks the turn closes empty — the plan is never laundered
+    /// into `final_text` (which would masquerade a plan as a deliverable and corrupt
+    /// any downstream quality metric). Records each request's last message so a test
+    /// can assert the directive fired exactly once.
+    struct BlanksAfterPlanning {
+        requests: Mutex<Vec<String>>,
+    }
     #[async_trait]
     impl LlmAdapter for BlanksAfterPlanning {
         fn name(&self) -> &'static str {
@@ -2889,13 +2959,14 @@ mod tests {
                 .last()
                 .map(|m| m.content.as_text().unwrap_or_default().to_string())
                 .unwrap_or_default();
+            self.requests.lock().unwrap().push(last.clone());
             let chunks = if last.contains("[planning step]") {
                 vec![
                     ChatChunk::TextDelta("PLAN: synthesize the upstream reports".into()),
                     ChatChunk::Done,
                 ]
             } else {
-                // Acting step: no text, no tool call — a blank completion.
+                // Acting step and the repush alike: no text, no tool call.
                 vec![ChatChunk::Done]
             };
             Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
@@ -2905,7 +2976,9 @@ mod tests {
     #[tokio::test]
     async fn a_blank_acting_step_after_a_plan_does_not_fabricate_output() {
         let session = session().await;
-        let llm = Arc::new(BlanksAfterPlanning);
+        let llm = Arc::new(BlanksAfterPlanning {
+            requests: Mutex::new(vec![]),
+        });
         let cfg = LlmConfig {
             max_steps_per_turn: 4,
             planner_enabled: true,
@@ -2913,13 +2986,24 @@ mod tests {
         };
         let loop_engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &cfg);
         let out = loop_engine.run_turn(&session, "compose").await.unwrap();
-        // The turn completes honestly with an empty deliverable: the plan is kept
-        // on the log (reachable via the session), but it is NOT laundered into
-        // final_text. Downstream aggregation must see "completed, no output".
+        let reqs = llm.requests.lock().unwrap();
+        // The repush fired exactly once — one request carried the execute-the-plan
+        // directive, and it did not spiral into repeated nudges.
+        let repushes = reqs
+            .iter()
+            .filter(|t| t.contains("[execute the plan]"))
+            .count();
+        assert_eq!(
+            repushes, 1,
+            "a plan followed by a blank acting step must trigger exactly one repush"
+        );
+        drop(reqs);
+        // The turn still completes honestly with an empty deliverable: the plan stays
+        // on the log (reachable via the session) but is NOT laundered into final_text.
         assert_eq!(out.status, TurnStatus::Completed);
         assert!(
             out.final_text.is_empty(),
-            "a blank acting step must not fabricate a final answer, got: {:?}",
+            "a still-blank repush must not fabricate a final answer, got: {:?}",
             out.final_text
         );
         // The plan itself is preserved in the event log so the run stays auditable.
@@ -2928,6 +3012,74 @@ mod tests {
             EventPayload::AssistantMessage(p)
                 if p.content.as_text().map(|t| t.contains("PLAN:")).unwrap_or(false)
         )));
+    }
+
+    /// A model that blanks the first acting step after planning but produces a real
+    /// deliverable once nudged with the execute-the-plan directive. This is the happy
+    /// path the repush exists to rescue: the second *genuine* attempt becomes the
+    /// turn output, proving the mechanism recovers real work rather than inventing it.
+    struct BlanksThenAnswers {
+        requests: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl LlmAdapter for BlanksThenAnswers {
+        fn name(&self) -> &'static str {
+            "blanks-then-answers"
+        }
+        async fn chat_stream(
+            &self,
+            req: ChatRequest,
+        ) -> Result<crate::llm::ChunkStream<'static>, LlmError> {
+            let last = req
+                .messages
+                .last()
+                .map(|m| m.content.as_text().unwrap_or_default().to_string())
+                .unwrap_or_default();
+            self.requests.lock().unwrap().push(last.clone());
+            let chunks = if last.contains("[planning step]") {
+                vec![
+                    ChatChunk::TextDelta("PLAN: synthesize the upstream reports".into()),
+                    ChatChunk::Done,
+                ]
+            } else if last.contains("[execute the plan]") {
+                vec![
+                    ChatChunk::TextDelta("REPORT: the real synthesized deliverable".into()),
+                    ChatChunk::Done,
+                ]
+            } else {
+                // First acting step: blank, exactly the DeepSeek failure shape.
+                vec![ChatChunk::Done]
+            };
+            Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_second_genuine_attempt_after_a_blank_plan_step_is_used() {
+        let session = session().await;
+        let llm = Arc::new(BlanksThenAnswers {
+            requests: Mutex::new(vec![]),
+        });
+        let cfg = LlmConfig {
+            max_steps_per_turn: 4,
+            planner_enabled: true,
+            ..LlmConfig::default()
+        };
+        let loop_engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &cfg);
+        let out = loop_engine.run_turn(&session, "compose").await.unwrap();
+        let reqs = llm.requests.lock().unwrap();
+        let repushes = reqs
+            .iter()
+            .filter(|t| t.contains("[execute the plan]"))
+            .count();
+        assert_eq!(repushes, 1, "the blank acting step must earn one repush");
+        drop(reqs);
+        // The rescued answer — not the plan, not an empty string — becomes the output.
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert_eq!(
+            out.final_text, "REPORT: the real synthesized deliverable",
+            "the second genuine attempt must be adopted as final_text"
+        );
     }
 
     /// The nth event of one kind, by wire name (§17.2).

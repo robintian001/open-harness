@@ -1156,6 +1156,13 @@ impl Default for HarnessConfig {
                     enabled: false,
                     max_concurrency: DEFAULT_TOOL_CONCURRENCY,
                 },
+                // §8.3 self-verification: exposes the §33 gate runner on the tool
+                // surface. Off by default like bash — it runs build/test commands.
+                ToolConfig {
+                    name: "verify.run".into(),
+                    enabled: false,
+                    max_concurrency: DEFAULT_TOOL_CONCURRENCY,
+                },
             ],
             retry: RetryConfig::default(),
             sandbox: SandboxConfig::default(),
@@ -1549,13 +1556,15 @@ mod tests {
             );
         }
         assert!(cfg.tool("bash").is_some_and(|t| !t.enabled));
+        // §8.3 self-verification ships configured but off, like the shell.
+        assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
     }
 
     #[test]
     fn tool_concurrency_widest_wins_and_zero_inherits() {
         let mut cfg = HarnessConfig::default();
         // Every built-in carries its own bound; the loop only has one semaphore.
-        assert_eq!(cfg.tools.len(), 5);
+        assert_eq!(cfg.tools.len(), 6);
         assert_eq!(cfg.max_tool_concurrency(), DEFAULT_TOOL_CONCURRENCY);
         for t in cfg.tools.iter_mut() {
             t.max_concurrency = 2;

@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod registry;
 pub mod skill;
 pub mod tool;
+pub mod verify;
 
 pub use builtin::{BashTool, FsGrepTool, FsListTool, FsReadTool, FsWriteTool};
 pub use diff::{diff_snapshots, hunks_between, DiffLimits, Watch};
@@ -28,6 +29,7 @@ pub use pipeline::{
 pub use registry::{shared_registry, RegistryError, SharedRegistry, ToolName, ToolRegistry};
 pub use skill::{register_skill_tools, SkillTool};
 pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolResult, ToolSchema};
+pub use verify::VerifyTool;
 
 // Re-export the harness-core ids that appear in tool-facing types.
 pub use harness_core::ids::ToolCallId;
@@ -70,6 +72,12 @@ pub fn registry_for(cfg: &HarnessConfig) -> ToolRegistry {
     let mut r = registry_with_protection(cfg.security.protect_sensitive_paths);
     if cfg.tool("bash").is_some_and(|t| t.enabled) {
         r.register_bash().expect("bash registers cleanly");
+    }
+    // §8.3 self-verification: expose the existing gate runner on the tool surface,
+    // only when the operator opts in (like bash — it runs build/test commands).
+    if cfg.tool("verify.run").is_some_and(|t| t.enabled) {
+        r.register(Arc::new(VerifyTool::new(cfg.gate.clone())))
+            .expect("verify.run registers cleanly");
     }
     r
 }
