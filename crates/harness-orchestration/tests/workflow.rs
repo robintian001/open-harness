@@ -931,3 +931,147 @@ async fn gated_and_relayed_run_blocks_before_downstream_when_gate_fails() {
     let keys: Vec<&str> = seen.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, vec!["up/u1"], "down must not run under an unmet gate");
 }
+
+// ---------------------------------------------------------------------------
+// M8-C fault tolerance: a failing leaf degrades the DAG instead of aborting it.
+// ---------------------------------------------------------------------------
+
+/// A runner that reports the upstream keys each unit saw and *fails* any unit
+/// whose name is in `failing` (mimicking a sub-agent that overran its step
+/// budget), the exact shape `SubAgentPhaseRunner` returns on `Failed`.
+struct FaultRunner {
+    failing: Vec<&'static str>,
+    seen: SeenLog,
+}
+
+#[async_trait]
+impl PhaseRunner for FaultRunner {
+    async fn run_unit(&self, _phase: &str, _unit: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    async fn run_unit_with_context(
+        &self,
+        phase: &str,
+        unit: &str,
+        ctx: &UnitContext<'_>,
+    ) -> std::result::Result<String, String> {
+        tokio::task::yield_now().await;
+        let keys: Vec<String> = ctx.upstream.keys().cloned().collect();
+        self.seen
+            .lock()
+            .await
+            .push((format!("{phase}/{unit}"), keys));
+        if self.failing.contains(&unit) {
+            Err(format!(
+                "subagent {phase}/{unit} failed: error 1006: step budget (6) exhausted"
+            ))
+        } else {
+            Ok(format!("{phase}::{unit}-output"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn barrier_unit_failure_degrades_without_aborting_the_dag() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("analyze", PhaseKind::Barrier).with_units(["ok", "bad"]));
+    spec.phase(Phase::new("compose", PhaseKind::Pipeline).with_units(["c1"]));
+    spec.edge("analyze", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let report = wf
+        .run_and_collect_report(
+            &sess,
+            Arc::new(FaultRunner {
+                failing: vec!["bad"],
+                seen: seen.clone(),
+            }),
+        )
+        .await
+        .expect("a failing leaf must not abort the run");
+
+    // Both phases completed: the sibling `ok` survived and `compose` still ran.
+    assert_eq!(
+        report.completed,
+        vec!["analyze".to_string(), "compose".into()]
+    );
+    // Exactly the one bad leaf is flagged.
+    assert_eq!(report.failed_units, vec!["analyze/bad".to_string()]);
+    // The good leaf kept its real output; the bad leaf's output is the failure
+    // text (recorded so downstream relay sees the gap, not a silent hole).
+    assert_eq!(report.outputs["analyze/ok"], "analyze::ok-output");
+    assert!(
+        report.outputs["analyze/bad"].contains("1006"),
+        "failure text must be relayed: {}",
+        report.outputs["analyze/bad"]
+    );
+    // compose actually received the degraded upstream in its context.
+    let seen = seen.lock().await;
+    let (_k, compose_keys) = seen
+        .iter()
+        .find(|(k, _)| k == "compose/c1")
+        .expect("compose ran");
+    assert!(
+        compose_keys.contains(&"analyze/bad".to_string()),
+        "compose must see the failed leaf: {compose_keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_unit_failure_runs_remaining_units() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("p", PhaseKind::Pipeline).with_units(["u1", "u2", "u3"]));
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let report = wf
+        .run_and_collect_report(
+            &sess,
+            Arc::new(FaultRunner {
+                failing: vec!["u2"],
+                seen: seen.clone(),
+            }),
+        )
+        .await
+        .expect("a failing unit must not abort the pipeline");
+
+    assert_eq!(report.completed, vec!["p".to_string()]);
+    assert_eq!(report.failed_units, vec!["p/u2".to_string()]);
+    // u1 and u3 kept running and produced real output despite u2 failing between
+    // them (the old behaviour broke the loop at u2 and never reached u3).
+    assert_eq!(report.outputs["p/u1"], "p::u1-output");
+    assert_eq!(report.outputs["p/u3"], "p::u3-output");
+    assert!(report.outputs["p/u2"].contains("1006"));
+}
+
+#[tokio::test]
+async fn clean_run_reports_no_failed_units() {
+    let sess = session().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("collect", PhaseKind::Pipeline).with_units(["u1"]));
+    spec.phase(Phase::new("compose", PhaseKind::Pipeline).with_units(["c1"]));
+    spec.edge("collect", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let report = wf
+        .run_and_collect_report(
+            &sess,
+            Arc::new(FaultRunner {
+                failing: vec![],
+                seen: seen.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(report.failed_units.is_empty(), "no leaf failed");
+    assert_eq!(
+        report.completed,
+        vec!["collect".to_string(), "compose".into()]
+    );
+    assert_eq!(report.outputs["collect/u1"], "collect::u1-output");
+}

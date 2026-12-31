@@ -1124,11 +1124,27 @@ async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
     } else {
         Arc::new(EchoRunner)
     };
-    let (completed, outputs) = wf
-        .run_and_collect(&session, runner)
+    let report = wf
+        .run_and_collect_report(&session, runner)
         .await
         .map_err(|e| CoreError::Config(e.to_string()))?;
+    let completed = report.completed;
+    let outputs = report.outputs;
     println!("workflow completed phases: {completed:?}");
+    // M8-C fault tolerance: a unit that failed on data (e.g. a sub-agent that
+    // overran its step budget) no longer aborts the DAG — the run still
+    // finished, but these leaves produced an error rather than real content,
+    // and their error text was relayed downstream so the final stage could
+    // degrade honestly. Surface them so the operator sees a partial delivery.
+    if !report.failed_units.is_empty() {
+        println!(
+            "  degraded units (failed but did not abort the DAG): {}",
+            report.failed_units.len()
+        );
+        for k in &report.failed_units {
+            println!("    ! {k}");
+        }
+    }
     println!("  session id: {}", session.id());
     for ev in session.read_all().await? {
         if let harness_core::EventPayload::WorkflowPhase(p) = &ev.payload {

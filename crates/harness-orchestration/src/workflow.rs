@@ -16,7 +16,7 @@
 //! predicate before scheduling a downstream phase, and any [`Workflow::run`]
 //! variant without a check keeps the previous, ungated semantics.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -295,7 +295,10 @@ impl WorkflowSpecFile {
 /// printer, test recorders) keeps the classic signature untouched.
 #[async_trait]
 pub trait PhaseRunner: Send + Sync {
-    /// Run one unit of a phase; `Err(msg)` fails the workflow. Default
+    /// Run one unit of a phase; `Err(msg)` is a *data* failure (e.g. a
+    /// sub-agent that overran its step budget): the engine records it as that
+    /// unit's output, marks the unit degraded, and continues the DAG rather
+    /// than aborting (see [`Workflow::run_and_collect_report`]). Default
     /// implementation ignores upstream context and returns no output — override
     /// [`Self::run_unit_with_context`] for real data flow between phases.
     async fn run_unit_with_context(
@@ -308,7 +311,8 @@ pub trait PhaseRunner: Send + Sync {
         self.run_unit(phase, unit).await.map(|()| String::new())
     }
 
-    /// Run one unit of a phase; `Err(msg)` fails the workflow.
+    /// Run one unit of a phase; `Err(msg)` marks the unit degraded but does not
+    /// abort the run (a leaf failing must not nuke the whole DAG).
     async fn run_unit(&self, phase: &str, unit: &str) -> std::result::Result<(), String>;
 }
 
@@ -344,6 +348,34 @@ impl<'a> UnitContext<'a> {
 /// the O(1) snapshot / insert, never across an `.await`.
 type SharedOutputs = Arc<Mutex<BTreeMap<String, String>>>;
 
+/// Keys (`"{phase}/{unit}"`) of units whose runner returned a *data* error.
+/// Threaded beside [`SharedOutputs`] through one graph run so a caller can tell
+/// a fully-clean DAG from one that degraded a leaf and still produced a report.
+type SharedFailed = Arc<Mutex<BTreeSet<String>>>;
+
+/// Record that `phase/unit` failed without aborting the run. Poison-safe like
+/// [`record_output`]: a panicking unit must not wedge the failure ledger.
+fn mark_failed(failed: &SharedFailed, phase: &str, unit: &str) {
+    failed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(format!("{phase}/{unit}"));
+}
+
+/// The product of a fault-tolerant graph run. `completed` lists phase names in
+/// finishing order, `outputs` carries every unit's text keyed `"{phase}/{unit}"`
+/// (a degraded unit's value is the error text its runner returned, so downstream
+/// relay sees the gap), and `failed_units` lists the keys that degraded — empty
+/// means the whole DAG succeeded cleanly. A non-empty `failed_units` with a
+/// returned `Ok` is the point of M8-C tolerance: the run finished, but not every
+/// leaf produced real content.
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    pub completed: Vec<String>,
+    pub outputs: BTreeMap<String, String>,
+    pub failed_units: Vec<String>,
+}
+
 /// Runs a [`WorkflowSpec`] against a session, emitting the phase lifecycle events.
 pub struct Workflow {
     pub id: WorkflowId,
@@ -356,7 +388,10 @@ impl Workflow {
     }
 
     /// Execute the graph; returns completed phase names in finishing order. A
-    /// failing unit aborts the run (the wave's remaining tasks are cancelled).
+    /// unit that fails on *data* (its runner returns `Err`) is recorded as
+    /// degraded and the DAG keeps running — one leaf does not abort the tree.
+    /// Only an infrastructure failure (a session append error) aborts. Use
+    /// [`Self::run_and_collect_report`] to learn which units degraded.
     ///
     /// Behaves exactly as before M8-B for runners that ignore context; to also
     /// read the accumulated per-unit outputs (the pipeline relay product), call
@@ -378,7 +413,28 @@ impl Workflow {
         session: &Arc<Session>,
         runner: Arc<dyn PhaseRunner>,
     ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-        self.run_graph(session, runner, None).await
+        self.run_graph(session, runner, None)
+            .await
+            .map(|(order, outputs, _)| (order, outputs))
+    }
+
+    /// Fault-tolerant run that also reports *which* units degraded: same engine
+    /// as [`Self::run_and_collect`], but a unit whose runner returns `Err` is
+    /// recorded (its error text becomes its relayed output so downstream stages
+    /// can see the gap) and the DAG keeps going. The returned [`RunReport`]
+    /// lists those `"{phase}/{unit}"` keys in `failed_units`; an empty list means
+    /// every unit succeeded. Only an infrastructure failure aborts with `Err`.
+    pub async fn run_and_collect_report(
+        &self,
+        session: &Arc<Session>,
+        runner: Arc<dyn PhaseRunner>,
+    ) -> Result<RunReport> {
+        let (completed, outputs, failed_units) = self.run_graph(session, runner, None).await?;
+        Ok(RunReport {
+            completed,
+            outputs,
+            failed_units,
+        })
     }
 
     async fn record(
@@ -427,7 +483,7 @@ impl Workflow {
     ) -> Result<Vec<String>> {
         self.run_graph(session, runner, Some(gate_check))
             .await
-            .map(|(order, _)| order)
+            .map(|(order, _, _)| order)
     }
 
     /// The composed path: a §33 [`GateCheck`] *and* the M8-B relayed per-unit
@@ -441,23 +497,27 @@ impl Workflow {
         runner: Arc<dyn PhaseRunner>,
         gate_check: GateCheck,
     ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-        self.run_graph(session, runner, Some(gate_check)).await
+        self.run_graph(session, runner, Some(gate_check))
+            .await
+            .map(|(order, outputs, _)| (order, outputs))
     }
 
     /// Single graph engine behind every run variant, so the pipeline relay (in
     /// [`Self::run_wave`]) and gate checking can never drift into two divergent
     /// loops. Runs waves in topological order; before each wave, when a
     /// [`GateCheck`] is supplied, a phase whose incoming edge binds a `GateLevel`
-    /// is refused unless that gate passes. Returns the finishing order and the
-    /// accumulated `"{phase}/{unit}"` outputs.
+    /// is refused unless that gate passes. Returns the finishing order, the
+    /// accumulated `"{phase}/{unit}"` outputs, and the keys of units that
+    /// degraded (returned a data error but did not abort the run).
     async fn run_graph(
         &self,
         session: &Arc<Session>,
         runner: Arc<dyn PhaseRunner>,
         gate_check: Option<GateCheck>,
-    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    ) -> Result<(Vec<String>, BTreeMap<String, String>, Vec<String>)> {
         let waves = self.spec.waves()?;
         let outputs: SharedOutputs = Arc::new(Mutex::new(BTreeMap::new()));
+        let failed: SharedFailed = Arc::new(Mutex::new(BTreeSet::new()));
         let mut completed: HashSet<String> = HashSet::new();
         let mut order = Vec::new();
         for wave in waves {
@@ -488,7 +548,7 @@ impl Workflow {
                 }
             }
             let done = self
-                .run_wave(session, &wave, runner.clone(), &outputs)
+                .run_wave(session, &wave, runner.clone(), &outputs, &failed)
                 .await?;
             for d in &done {
                 completed.insert(d.clone());
@@ -496,7 +556,13 @@ impl Workflow {
             }
         }
         let snapshot = outputs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok((order, snapshot))
+        let failed_units: Vec<String> = failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        Ok((order, snapshot, failed_units))
     }
 
     /// One wave: every listed phase runs concurrently, each phase runs its
@@ -515,6 +581,7 @@ impl Workflow {
         wave: &[String],
         runner: Arc<dyn PhaseRunner>,
         outputs: &SharedOutputs,
+        failed: &SharedFailed,
     ) -> Result<Vec<String>> {
         let mut set = JoinSet::new();
         for name in wave {
@@ -527,6 +594,7 @@ impl Workflow {
             let runner = runner.clone();
             let wf = self.id;
             let outputs = outputs.clone();
+            let failed = failed.clone();
             // Ancestors are fixed for the whole run; resolve them once here so
             // the phase only ever sees a branch it actually depends on.
             let ancestors = self.spec.ancestors(&phase.name);
@@ -554,20 +622,25 @@ impl Workflow {
                     PhaseKind::Pipeline => {
                         let mut r = Ok(());
                         for u in &phase.units {
-                            match runner.run_unit_with_context(&phase.name, u, &ctx).await {
-                                Ok(text) => {
-                                    if let Err(e) =
-                                        record_output(&session, wf, &outputs, &phase.name, u, text)
-                                            .await
-                                    {
-                                        r = Err(e);
-                                        break;
+                            // M8-C fault tolerance: a unit's *data* error (its
+                            // runner returned `Err`) is recorded as that unit's
+                            // output text and marked degraded, then the phase
+                            // continues — a failing leaf must not abort the DAG.
+                            // Only a failed session append (an infra error)
+                            // aborts the run.
+                            let text =
+                                match runner.run_unit_with_context(&phase.name, u, &ctx).await {
+                                    Ok(text) => text,
+                                    Err(fail) => {
+                                        mark_failed(&failed, &phase.name, u);
+                                        fail
                                     }
-                                }
-                                Err(e) => {
-                                    r = Err(e);
-                                    break;
-                                }
+                                };
+                            if let Err(e) =
+                                record_output(&session, wf, &outputs, &phase.name, u, text).await
+                            {
+                                r = Err(e);
+                                break;
                             }
                         }
                         r
@@ -578,15 +651,24 @@ impl Workflow {
                             let runner = runner.clone();
                             let pn = phase.name.clone();
                             let outputs = outputs.clone();
+                            let failed = failed.clone();
                             let upstream = upstream.clone();
                             let session = session.clone();
                             inner.spawn(async move {
                                 let ctx = UnitContext {
                                     upstream: &upstream,
                                 };
-                                let text = runner.run_unit_with_context(&pn, &u, &ctx).await?;
-                                record_output(&session, wf, &outputs, &pn, &u, text).await?;
-                                Ok(())
+                                // Same data-vs-infra split as the pipeline arm:
+                                // the unit's own error is recorded and the run
+                                // continues; only a failed append aborts.
+                                let text = match runner.run_unit_with_context(&pn, &u, &ctx).await {
+                                    Ok(text) => text,
+                                    Err(fail) => {
+                                        mark_failed(&failed, &pn, &u);
+                                        fail
+                                    }
+                                };
+                                record_output(&session, wf, &outputs, &pn, &u, text).await
                             });
                         }
                         let mut r = Ok(());
@@ -672,8 +754,9 @@ async fn record_output(
 /// child's own `user/message@1` event now records exactly what it was fed — no
 /// new event kind. On `Completed` the runner returns the child's output text so
 /// the engine can relay it onward; on `Failed` / `Cancelled` it returns
-/// `Err(msg)` so `Workflow::run` aborts the wave rather than pretending the
-/// phase passed.
+/// `Err(msg)`, which M8-C treats as a *degraded* unit — recorded as that unit's
+/// output (so the failure text flows into downstream prompts) and listed in
+/// [`RunReport::failed_units`] — rather than aborting the whole DAG.
 pub struct SubAgentPhaseRunner {
     coordinator: Arc<SubAgentCoordinator>,
     cancel: CancellationToken,

@@ -1,0 +1,45 @@
+# 使用驱动 dogfooding 场景：技术健康周报（探查型 DAG）
+#
+# 与 examples/weekly-report.toml 的区别：这里的每个 unit 都**强制子 agent 真读仓库
+# 文件 / 真做搜索**，用来压测 agent 认知层三件套在编排路径上的组合效果——
+#   - in-loop planner（llm.planner_enabled）：首步强制 tool-less 出计划，看它能否让
+#     子 agent「先想清楚读哪几处」而不是零散乱翻；
+#   - 末步强制收口（llm.final_step_synthesis）：子 agent 探查撞 max 步时仍能出正文；
+#   - pipeline relay：compose 阶段拿到 collect/analyze 的真实探查产出。
+#
+# 离线（echo runner，不调模型）：
+#   cargo run -p harness-cli -- workflow run examples/tech-health.toml
+# 真实模型（先 source .env.local）：
+#   set -a; source .env.local; set +a
+#   cargo run -p harness-cli -- --set llm.planner_enabled=true \
+#     --set orchestration.max_steps_per_subagent_turn=6 workflow run --live examples/tech-health.toml
+
+[[phases]]
+name = "collect"
+kind = "pipeline"
+# 探查型：必须先读三个清单来源文件，再汇总——不读答不出来。
+units = [
+  "为本项目生成『结构清单』。你【必须先用工具实际读取】以下文件：仓库根 `Cargo.toml`、`README.md`、`.github/workflows/ci.yml`。读完再作答：(1) workspace 里有几个 crate、当前版本号；(2) CI 定义了哪些 job（逐个列出名字）。只依据你真正读到的内容，不要臆测。",
+]
+
+[[phases]]
+name = "analyze"
+kind = "barrier"
+depends_on = ["collect"]
+# 两个并行子 agent，各自必须打开/搜索不同代码面——考验 planner 是否让每个子 agent 收敛探查。
+# 靶子刻意控制在中等文件（skill.rs 640 行）+ 窄搜索范围（harness-core/src/ 约 15 个文件）：
+# 真实模型 A/B 若指向 4133 行 loop_engine.rs，会因每步全量回灌历史而平方级放大 token（历史教训），
+# 目标不是把预算烧满，而是让两臂都在够用的步数内交出实质报告，再比较 planner on 是否省 token。
+units = [
+  "评估 Skill 子系统的实现复杂度与可测性。你【必须实际打开并阅读】`crates/harness-core/src/skill.rs`（约 640 行，可分段读）。基于真实读到的代码，指出 2-3 个具体风险点，每条附你看到的行号或函数名。没读到的不要编。",
+  "量化 panic 风险。你【必须实际用搜索工具】在 `crates/harness-core/src/` 目录下（不要扩到其他 crate）统计 `.unwrap()` 与 `.expect(` 出现在非 `#[cfg(test)]` 代码里的大致数量，并挑出 2 处你认为最危险的（给出文件与上下文）。只报告你真正搜到的。",
+]
+
+[[phases]]
+name = "compose"
+kind = "pipeline"
+depends_on = ["analyze"]
+# 综合上游真实探查产出（relay 注入），本身不需要再读文件。
+units = [
+  "把上游『结构清单』与两路『analyze 风险点』综合成一份不超过 200 字的中文技术健康结论，并给出按优先级排序的 3 条改进建议。直接基于上游给你的内容作答。",
+]

@@ -32,6 +32,6 @@ pub use tools::{
     SessionOrchestratorResolver, SpawnAgentTool, TaskCreateTool, TaskTransitTool,
 };
 pub use workflow::{
-    EdgeDef, GateCheck, Phase, PhaseDef, PhaseKind, PhaseRunner, SubAgentPhaseRunner, UnitContext,
-    Workflow, WorkflowSpec, WorkflowSpecFile,
+    EdgeDef, GateCheck, Phase, PhaseDef, PhaseKind, PhaseRunner, RunReport, SubAgentPhaseRunner,
+    UnitContext, Workflow, WorkflowSpec, WorkflowSpecFile,
 };
