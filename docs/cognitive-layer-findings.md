@@ -211,7 +211,12 @@ compaction、in-loop planner、tool-result prune）。**若以「净省 token」
 1. **开启途径**：`tools` 是 `Vec<ToolConfig>` 且 `verify.run` 名含点，`--set tools.verify.run.enabled` / env 嵌套路径都无法命中数组项（`set_dotted` 只建对象）。→ 抽纯函数 `apply_enable_flag`，在 legacy-env 钩子加 `HARNESS_ENABLE_VERIFY`（镜像 `HARNESS_ENABLE_BASH`）。
 2. **repush 可观测**：transient directive 不进任何事件，运行态无法证明二次催是否真触发。→ repush 触发点加 `tracing::info!`（保 replay 逐字节不变，0 载荷版本改动）。
 
-**现状**：两改动均默认 off，不影响 Basic/off 路径；单测 core 272 / tools 103 全绿，clippy --workspace 净，SCHEMA_VERSION 仍 14、0 新 kind/RPC/DDL。**是否把 planner 从「候选」升级为「长程推荐可开」、把 verify.run 从「默认 off」升级为「推荐开」尚未定**——质量收益已明，转正范围待定。
+**现状（转正已定并落地）**：承本次 A/B 证据，对两开关做了方向不对称的处置——
+
+- **B `verify.run` 转正为默认面工具**：config 默认 `enabled=true`，`registry_for` 恒注册（仍按操作员 `[gate]` 重绑、可经 config/env 按名关）；裸调用 `DEFAULT_LEVEL` 从 L1 收窄到 **L0（format）**，避免进默认面后无故触发全量 type-check/build；保持 `dangerous + needs_sandbox`，§13 审批与 §5.2 无沙箱拒绝照旧。证据强（真实模型证到 agent 主动调用、真跑门禁、如实回报），代价是默认产品面开始跑 L0 门禁命令。（commit `d6d6a78`）
+- **A `planner` 维持默认 false**：本跑二次催未触发、机制确定证据只在单测，真实模型只证到「无回归 +7.4% token」，证据不足以支撑改主 loop 默认；只在文档/推荐层把「长程/开放探查」列为可临时开启场景（与 §7.1 一致）。
+
+单测 core 272 / tools 104 全绿、server registry 7→8，`cargo test --workspace` 全净，clippy --workspace 净，SCHEMA_VERSION 仍 14、0 新 kind/RPC/DDL。
 
 ---
 
