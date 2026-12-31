@@ -220,7 +220,14 @@ mod tests {
             .run(&ToolContext::new(dir.path()), json!({"recursive": true}))
             .await
             .unwrap();
-        assert!(out.as_str().contains("sub/c.txt"), "{}", out.as_str());
+        // The tool emits absolute paths with the host separator, so on Windows
+        // the recursive child reads `sub\c.txt` (and may carry a `\\?\` verbatim
+        // prefix); accept either separator so the assertion is platform-neutral.
+        let text = out.as_str();
+        assert!(
+            text.contains("sub/c.txt") || text.contains("sub\\c.txt"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 > 面向对象：任何以独立代码库形态依赖 `open-harness` 的产品工程（架构文档 §31 举了一个消费者示例；本文保持产品中立，措辞遵循 §35.2）。
 >
-> 对应 harness 版本：`0.6.0`（milestone **M6** 已收口）。协议设计基线：架构文档 v0.24。本文以下关于 M5 的叙述保留作为历史基线，M6 清账（PR-A…PR-G）的增量见 §5/§6/§8。
+> 对应 harness 版本：`0.7.0`（milestone **M7** 已收口，tag `m7-complete`）。协议设计基线：架构文档 v0.24。本文 M5 叙述保留作历史基线，M6 清账（PR-A…PR-G）增量见 §5/§6/§8；**M7 增量（0.6.0 → 0.7.0：`update/*`、`skill/*`、`audit/*` 三组 RPC、事件 kind 27 → 38、`SCHEMA_VERSION` 12 → 14、错误码扩到 1015、`verify.run` 转正为 L1 默认工具面）见 §11，其为当前权威状态。**
 
 ---
 
@@ -12,7 +12,7 @@
 |---|---|---|
 | L1 · 嵌入式库 | 消费者 `Cargo.toml` 直接依赖本仓库 crate，同进程调用 | **已就绪**（M4 起含 `harness-plugin` 插件宿主 + `harness-orchestration` 多 agent 编排） |
 | L2 · 本地服务 | `harness-server` 起 axum + JSON-RPC 2.0 over WebSocket，SDK 走 §24 方法 | **已就绪 + M5 接入认证**（`[auth]` JWT 签发/验签、claim 派生租户 scope；新增 `harness-mcp` HTTP/SSE MCP server、`@open-harness/sdk` TS 包、React Web UI + Tauri 桌面壳） |
-| L3 · 运行时宿主 | Bundle / Profile / OTA（§10.1、§11） | 部分（M4 已落 §5.3 静态插件宿主 + §30 wasmtime 组件宿主 behind `wasm` feature + §14 编排；Bundle 打包 / OTA 仍计划后续） |
+| L3 · 运行时宿主 | Bundle / Profile / OTA（§10.1、§11） | **OTA 自更新 M7 已落**（`update/*` RPC + `update/*` 事件 + V13 `update_manifests`，behind `[update].enabled`）；M4 已落 §5.3 静态插件宿主 + §30 wasmtime 组件宿主 behind `wasm` feature + §14 编排；M7 另落 §11 技能子系统（`skill/*`）；Bundle 打包仍计划后续 |
 
 M4 起 L1 在原有多会话并发 / 持久化 / 流式 / 工具 / 计量之上，新增 **插件系统**（`harness-plugin`：静态注册宏 + 能力声明/校验，完整 wasmtime 组件宿主 behind `wasm` feature，§5.3、§30）与 **多 agent 编排**（`harness-orchestration`：子 agent fork/spawn、agent 团队、workflow DAG、goal 状态机 + Intent/Task，§14）。编排与插件均以库层 + `harness-cli` 子命令暴露；`harness-server` 的 `intent/*`、`task/*` RPC 按 §31.3 归 M6，本里程碑不暴露。L2（跨进程 JSON-RPC 通道 `harness-server`）自 M3 起可用；会话真源仍是 SQLite（WAL），JSONL 仅作导出格式（§7）。安全基础（凭据加密存储、审批策略、密钥遮蔽，§13）随 `harness-security` 落地，工具流水线的 `approval` 阶段已接通。L3 的 Bundle 打包 / OTA 对外契约本文 §6 已提前列出，消费者可据此预埋适配层，但**不要**在生产代码里假设其可用。
 
@@ -183,7 +183,7 @@ let out = handle.join().await?;   // 收尾：本轮真正的 TurnOutcome
 | `TurnOutcome::{events, status, steps, final_text, usage}` | 一轮的结果 |
 | `LlmAdapter::chat_stream(ChatRequest) -> ChunkStream` | 事件流式协议；`ChatChunk::Usage` 会被累加进 `usage` |
 | `ToolInvoker::{tool_specs, has_tool, invoke}` | 消费者自定义工具后端的桥接口 |
-| `harness_tools::RegistryInvoker::from_config(cfg, registry, sandbox)` | 现成桥实现；默认 registry 含 `fs.read` / `fs.write` / `fs.list` |
+| `harness_tools::RegistryInvoker::from_config(cfg, registry, sandbox)` | 现成桥实现；默认 registry 含 `fs.read` / `fs.write` / `fs.list` / `fs.grep` / `verify.run`（`verify.run` 自 M7 由 opt-in 转正为默认面工具，见 §11；`bash` 仍默认关） |
 | `harness_sandbox::build(&SandboxConfig, workspace)` | `auto` 探测 bwrap，不可用则回退 local |
 | `harness_context::ContextWiring::for_config(cfg)` | 一次性构造 estimator / spill / compaction 三件套 |
 
@@ -328,7 +328,7 @@ M3 起 `harness-server` 落地 L2 通道（JSON-RPC 2.0 over WebSocket），下�
 | Tool | `tools/list` `tools/call` | **已实现** | — |
 | Approval | `approval/respond` | **已实现**（策略引擎 + pending resolve） | M4（§13 更完整规则 UI） |
 | Admin | `health/ping` `config/get`（脱敏） | **已实现** | — |
-| Update | `update/status` `update/trigger` `update/rollback` | 未实现（调用回 `-32601`） | **M7**（§11 OTA 本体，不在 M6 内；旧版本本节误标 M5） |
+| Update | `update/check` `update/apply` `update/rollback` `update/status` | **已实现（M7 A5）**，且 SDK 已包装：`updateCheck/Apply/Rollback/Status` | — （§11 OTA 本体；`check` 走 §27 rollout 闸门按 scope 拒，`apply`/`rollback` 在 `[update].enabled=false` 时拒绝，`status` 纯读；实际方法名为 check/apply/rollback/status，非早期设计的 status/trigger/rollback） |
 | Intent | `intent/create` `intent/get` `intent/list` `intent/update` | **已实现（M6 清账 PR-G）**，且 **SDK 已包装**：`intentCreate(sessionId, statement, {source?})` / `intentGet(sessionId, intentId)` / `intentList(sessionId)` / `intentUpdate(sessionId, intentId, statement, intentVersion, {source?})` | — （读投影来自 `harness-orchestration` 的 `Orchestrator`，durable 仍是 `intent/version@1` 事件） |
 | Task | `task/list` `task/get` `task/state/set` | **已实现（M6 清账 PR-G）**，且 **SDK 已包装**：`taskList(sessionId, {limit?})` / `taskGet(sessionId, taskId)` / `taskStateSet(sessionId, taskId, to, {reason?, actor?})` | — （§24.1 无 `task/create`：task 诞生于 loop / 子 agent 而非面板） |
 | Attribution | `attribution/lookup` `attribution/history` | **已实现（M6 清账 PR-D）**，且 **SDK 已包装**：`attributionLookup(sessionId, file, line)` / `attributionHistory(sessionId, {taskId?, eventId?, limit?})` | — （§32 以 `harness-core` 模块形态落地，**不新建 crate**） |
@@ -467,7 +467,9 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 
 ---
 
-## 9. 当前 M5 已知未收口项（供消费者预留）
+## 9. 当前已知未收口项（供消费者预留）
+
+> **现状提示**：本节标题原为「当前 M5」，正文多数行的「仍 / 未实现 / 无 wire 导出」措辞属 M5/M6 快照。**`update/*`、`skill/*`、`audit/*` 已于 M7 落地，L1 默认工具面已含 `verify.run`**——当前真值以 §11 为准，本节仅留历史缺口脉络。
 
 | 项 | 状态 | 影响 |
 |---|---|---|
@@ -514,6 +516,35 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 
 ---
 
+## 11. M7 增量（0.6.0 → 0.7.0，当前权威状态）
+
+> 本节是截至 `0.7.0` 的**当前真值**，逐条取自代码（非规划稿）。凡前文 M5/M6 各表中标「仍…」「未实现」「`-32601`」「无 `audit/*`」等**现状措辞**，以本节为准；历史 PR 快照本身不改。
+
+**协议面计数（现值 vs 前文）**
+
+| 维度 | M6 收口（前文） | M7 / 0.7.0 现值 | 权威来源 |
+|---|---|---|---|
+| crate 版本 | 0.6.0 | **0.7.0** | `Cargo.toml` `workspace.package.version` |
+| §24 已注册 RPC | 31 | **42** | `harness-server/src/handlers/mod.rs` 的 `dispatch` 表 |
+| §17 事件 kind | 27 | **38** | `harness_core::event::EventPayload::KINDS` |
+| `SCHEMA_VERSION` | 12 | **14** | `harness_persist::schema::MIGRATIONS.len()`（+V13 `update_manifests`、+V14 `skills`） |
+| §24.2 错误码 | 1001–1012 | **1001–1015** | `harness_core::error::codes`（+1013 `UPDATE_UNAVAILABLE`、+1014 `SKILL_NOT_FOUND`、+1015 `SKILL_DENIED`） |
+| SDK 包装方法 | 31（PR-G） | **42** | `sdk/src/client.ts`（`@open-harness/sdk` `0.7.0`） |
+
+**M7 新增 RPC 组（此前文档标未实现/归后续，现均 `[code]`）**
+
+- **`update/*`（§11 OTA，A5）**：`update/check`（经 §27 rollout 闸门、可按 scope 拒）· `update/apply` · `update/rollback`（`[update].enabled=false` 时拒绝）· `update/status`（纯读）。**取代 §6 表「update/* 未实现、回 `-32601`」那行**；实际方法是 `check/apply/rollback/status` 四个，不是早期设计的 `status/trigger/rollback`。
+- **`skill/*`（§11 技能子系统，B4）**：`skill/list` · `skill/get` · `skill/toggle`（翻 `enabled`，会持久化 plugin 来源技能）· `skill/install` · `skill/uninstall`。scope 过滤读；不 append 会话事件；本组自带错误码 1014/1015。
+- **`audit/*`（§18 审计链上 wire，C1）**：`audit/list` · `audit/verify`——把 §18 的链式哈希审计账本**经 wire 读回**。**此前文档多处写「审计无 wire 导出、§24.1 无 `audit/*`」，M7 起该断言作废。** 两个都是 scope 可达读（越权 1003），本身 audit-silent、不 append 事件（审计通道与事件日志分开）。
+
+**新增事件 kind（27 → 38，共 +11）**：`workflow/unit-output@1`、`plugin/loaded@1`、`plugin/unloaded@1`、`skill/loaded@1`、`skill/unloaded@1`、`skill/invoked@1`、`skill/toggle@1`、`update/check@1`、`update/apply@1`、`update/abort@1`、`update/rollback@1`。SDK `EVENT_KINDS`（`sdk/src/types.ts`）已同步为 38 项。
+
+**L1 默认工具面（对 embedder 直接受影响）**：`harness_tools::registry_for(&cfg)`（未显式关闭时）现含 **`fs.read` / `fs.write` / `fs.list` / `fs.grep` / `verify.run`** 五个；`bash` 仍默认关。`verify.run`（§8.3 自我验证）已从 opt-in **转正为默认面工具**（config 默认 `enabled=true`，但保持 `dangerous=true` + `needs_sandbox=true`，裸调用收窄到 L0=格式）。**命令 argv 来自操作员 `[gate]` 配置而非模型输入，模型只能选 level**——故它是「有界敞口」，非任意命令注入面；`HARNESS_ENABLE_VERIFY=0` / config 可一键关。自带后端 / 流水线若对默认工具集数量有严格断言需同步。
+
+**不变量**：M7 全程守 §8 语义化（0.6.0 → 0.7.0 一次 minor bump 结算），事件 kind 只增不改、`SCHEMA_VERSION` 单调、旧库原地升级可读回。
+
+---
+
 ## 变更历史
 
 | 日期 | harness 版本 | 变更 |
@@ -535,3 +566,4 @@ M3 已落地 JSON-RPC 2.0 over WebSocket 的 **Rust 服务端**（`harness-serve
 | M6 清账 PR-D | 0.5.0（未 bump） | **§32 归因索引**：新模块 `harness-core::attribution`（`ChangeBlock` / `LineRange` / `ChangeId` / `AttributionIndex` 的行级倒排 + `supersedes` 漂移链 + `AttributionStore` trait，**不建 `harness-attribution` crate**）；新事件 `file/change@1`（kind **24 → 25**）且只有一个生产者——§23 `post_process` 阶段用 `similar`（新依赖）算差异，所有写入都从 `ToolRecord.changes` / `InvokeOutcome.changes` 上报（**两处 ❗ Rust API 破坏**：两个 pub 结构体多了一个字段）；落盘迁移 **V9** `change_blocks` + **V10** `attribution_checkpoint`（`SCHEMA_VERSION` **8 → 10**）与 `impl AttributionStore for SqliteAttributionStore`；`attribution/{lookup,history}` 两个 RPC（已注册 **15 → 17**）+ **1012 首次可达**（措辞只有一个出口，lookup 报错而 history 回 `count: 0`）+ 跳租户 1003；§15.2 步 3 真接上：`SessionManager::open_in` 重开已存在会话时从水位之后重建索引（失败只 `WARN`）；新增 `[attribution]` 四字段配置；SDK `attributionLookup/History` + 类型与 `rangeIsEmpty/rangeCovers`（包装方法 **17 : 17**），UI 工具结果面板加「这行是谁改的」跳转与 1012 展示；§20 两项预算（lookup < 5 ms / 冷重建 < 3 s，10⁵ 块）进 CI `perf` job；§19 两条契约（归因跳转 / 索引重建）已交付；§5/§6/§7/§8/§9/§10 与架构稿 §7/§17.3/§19/§20/§24/§29/§32/§36 同步 |
 | M6 清账 PR-E | 0.5.0（未 bump） | **§33 门禁运行器**：新模块 `harness-core::gate`（`GateLevel` / `GateKind` / `VerificationStatus` / `TestFailure` / `CommandSpec` / `PlannedRun` / `TaskDependency` / `VerificationRun` / `GateOutcome` / `trait GateRunner` / `trait GateStore` / `GateLedger` / `GateRecorder` / `run_batch` / `GateReport`，**不建 `harness-gate` crate**）；执行器 `harness-tools::ShellGateRunner` **复用工具流水线的同一个 `Arc<dyn Sandbox>`**（不新造执行路径），默认两条命令与 `.github/workflows/ci.yml` 头两步逐字节相同——§33「门禁 = CI 微化」的字面兑现；新事件 `gate/result@1`（kind **25 → 26**，八字段，不带 `command` / `session_id`，**只有一个生产者：`Session::run_gate`**）；落盘迁移 **V11** `verification_runs`（`SCHEMA_VERSION` **10 → 11**）+ 两个索引 + `impl GateStore for SqliteGateStore`；`gate/{run,status,list}` 三个 RPC（已注册 **17 → 20**）+ **1009 首次可达**（措辞只有一个出口：`GateLedger::require_can_start`，写侧与读侧引同一句；**1009 是对一个 task 的裁决而不是失败**）+ 跳租户 1003；编排 DAG 阻塞在 `harness-orchestration` 的 `set_state(→running)`，失败按 `failure_generates_regression` 喂回一条 `regression_of` 指向原事件的回归 run；新增 `[gate]` 七字段配置；SDK `gateRun/Status/List` + 12 个类型 + `runIsOpen()`（包装方法 **20 : 20**），UI 新增 `gate` 切片与任务面板门禁状态条（五态不塌缩、`blocked` 直引 core 整句）+ 时间线 gate-badge；§20 两项预算（`gate_l0_under_100ms` / `gate_l1_startup_under_5s`）进 CI `perf` job；§19 契约 `gate_dependency_contract` 已交付；**两处 ❗ Rust API 破坏**（`EventPayload` 第 26 臂、`CoreError` 两新变体），而 `SessionPersistence::gate_store()` 带默认实现所以旧实现不用改；**仍 `[spec]` 的一条**：§33 的「L2 失败升级 §13 审批」无产生点；§5/§6/§7/§8/§9 与架构稿 §17.3/§19/§20/§24/§26/§29/§33/§36 同步 |
 | M6 清账 PR-F | 0.5.0（未 bump） | **§34 重放 + §15.3 快照**：新模块 `harness-core::replay`（`ReplayId` / `ReplayStatus` / `ReplayRecord` / `BranchDiff` / `SnapshotState` / `trait SnapshotStore`（`save/load_at/load_latest/gc_before/keep_last`）/ `trait ReplayStore` / `ReplayEngine::{replay,diff,status,promote}`，**不建 `harness-replay` crate**）；新事件 `session/branch_promoted@1`（kind **26 → 27**，七字段，v0.15 草图五字段全作废，**只有一个生产者：`ReplayEngine::promote`**）；§15.1 预留的 `replay_snapshots` 表**本轮真正写入**（checksum 不符的行读时删除，torn row 不重现）+ V12 `replays`（`SCHEMA_VERSION` **11 → 12**）+ `impl SnapshotStore/ReplayStore for Sqlite*`；`replay/{start,status,diff,promote}` 四个 RPC（已注册 **20 → 24**）+ **1010 首次可达**（唯一措辞出口 `Session::ensure_writable`）+ 跳租户 1003；`Session::for_branch(branch, fork_seq, readonly)` / `visible_events()` / `promoted_branches()` / `branch_events()` 使 `derive_history` / `session/export` 按句柄绑定分支过滤（修了一个真 bug：`session/export` 旧走 `read_all()` 混主干与分支，现走 `visible_events()`）；新增 `[replay]` 四字段配置；SDK `replayStart/Status/Diff/Promote` + 9 个类型 + `branchIsReadonly()`（包装方法 **24 : 24**），UI 新分支对照视图（双轨迹 + promote）；§19 六条契约全部 `[code]`（补上最后两条：分支对照 / 快照一致性）、§20 重放与快照三项 benchmark 转 `[code]`（replay start 20.65 ms 首事件 / 50.41 ms 整次、diff 283.89 ms、snapshot_save 26.05 ms）；**两处 ❗ Rust API 破坏**（`EventPayload` 第 27 臂、`CoreError` 两新变体 `Replay`/`ReplayReadonly`），而 `SessionPersistence::replay_store()`/`snapshot_store()` 带默认实现所以旧实现不用改；§5/§6/§7/§8/§9 与架构稿 §15.2/§15.3/§17.3/§19/§20/§24/§26/§29/§31/§34/§36 同步 |
+| M7 | 0.7.0 | **OTA 自更新 + 技能子系统 + 审计上 wire + `verify.run` 转正**：新增三组 RPC——`update/*`（A5：`check`/`apply`/`rollback`/`status`，§11）、`skill/*`（B4：`list`/`get`/`toggle`/`install`/`uninstall`，§11）、`audit/*`（C1：`list`/`verify`，把 §18 审计账本首次经 wire 读回，推翻前文「无 `audit/*`」断言）；已注册 RPC **31 → 42**；错误码 **1001–1012 → 1001–1015**（+1013 `UPDATE_UNAVAILABLE`、+1014 `SKILL_NOT_FOUND`、+1015 `SKILL_DENIED`）；事件 kind **27 → 38**（+`workflow/unit-output@1`、`plugin/loaded·unloaded@1`、`skill/loaded·unloaded·invoked·toggle@1`、`update/check·apply·abort·rollback@1`）；`SCHEMA_VERSION` **12 → 14**（V13 `update_manifests`、V14 `skills`，旧库原地升级）；L1 默认工具面新增 `fs.grep` 且 `verify.run` 由 opt-in 转正为默认面（仍 `dangerous`+`sandbox`、裸调用收窄 L0、argv 来自操作员 `[gate]`）；SDK `@open-harness/sdk` `0.7.0` 包装方法 **→ 42**（`update*`/`skill*`/`audit*`）、`EVENT_KINDS` 38 项；M8 认知层（planner 默认 off、`verify.run` 自我验证）见 `docs/cognitive-layer-findings.md` 与 `docs/harness-减法路线图与现状困境.md`；§1/§4/§6/§9/§11 同步 |
