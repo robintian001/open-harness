@@ -368,6 +368,8 @@ use recorder::TurnAnchors;
 use recorder::{drain_halt, TurnPublisher, TurnRecorder};
 mod llm_step;
 use llm_step::StepOutcome;
+mod context;
+mod messages;
 
 impl AgentLoop {
     pub fn new(llm: Arc<dyn LlmAdapter>, tools: Arc<dyn ToolInvoker>, llm_cfg: &LlmConfig) -> Self {
@@ -1218,71 +1220,6 @@ impl AgentLoop {
         })
     }
 
-    /// §12 derive → compact → derive: measure the history against the window and,
-    /// when it no longer fits, record one fold and re-derive.
-    ///
-    /// The fold is written to the log as `compaction/apply@1` and the history is
-    /// then re-derived, so what the loop sends is exactly what a later replay
-    /// rebuilds — a patched-in-place view would drift from the log (§5.1).
-    /// Returns the history to use and whether an event was written.
-    async fn fit_history(
-        &self,
-        session: &Session,
-        rec: &mut TurnRecorder<'_>,
-        history: Vec<ChatMessage>,
-    ) -> Result<(Vec<ChatMessage>, bool), LoopError> {
-        let Some(compaction) = self.compaction.as_deref() else {
-            return Ok((history, false));
-        };
-        // Whether a fold is warranted is the strategy's own call, not the loop's:
-        // `Basic` triggers only once the history crosses the window, while
-        // `ToolResultPrune` triggers on stale tool-output size even under budget.
-        // The budget is still handed down so a window-aware strategy can consult
-        // it; gating it here would recreate the bug where a tool-heavy turn never
-        // compacts because the window was never full (§12, the compaction finding).
-        // The range a compactor picks is expressed in message positions, so the
-        // seqs behind them have to come from a cold replay.
-        let (numbered, seqs) = session.derive_history_provenance().await?;
-        let used = self.estimator.estimate_messages(&numbered);
-        let Some(plan) = compaction.maybe_apply(&numbered, &Budget::new(&self.context, used))
-        else {
-            return Ok((history, false));
-        };
-        let (from, to) = seq_range(&seqs, plan.range);
-        rec.emit(EventPayload::CompactionApply(CompactionApplyPayload {
-            // Derived from the folded range rather than random, so the same fold
-            // always carries the same id (§19 replay stability).
-            compaction_id: CompactionId::new(format!("cmp_{from}_{to}")),
-            strategy: compaction.strategy(),
-            range: (from, to),
-            summary_ref: plan.summary_ref.clone(),
-            saved_tokens: plan.saved_tokens,
-        }))
-        .await?;
-        tracing::info!(
-            tokens_before = used,
-            saved_tokens = plan.saved_tokens,
-            range = ?(from, to),
-            "compacted the derived history (§12)"
-        );
-        // §17.2: the fold is also stated on the system channel, so the model is told
-        // in words that its context was shortened instead of only noticing a smaller
-        // history. `prompt_segment` is the honest reason — the message exists because
-        // of how this request was assembled, not because the user said anything.
-        rec.emit(EventPayload::SystemMessage(SystemMessagePayload {
-            message_id: MessageId::new(),
-            content: Content::text(format!(
-                "Context compacted: events {from}..{to} were folded into a summary, freeing \
-                 about {} tokens. Earlier detail may be missing; ask for a specific range if \
-                 you need it verbatim.",
-                plan.saved_tokens
-            )),
-            reason: SystemMessageReason::PromptSegment,
-        }))
-        .await?;
-        Ok((session.derive_history().await?, true))
-    }
-
     /// §23 `tools/post-execute`: let a hook rewrite or reject a completed
     /// invocation before its `tool/result@1` reaches the log.
     async fn run_post_execute(
@@ -1314,26 +1251,6 @@ impl AgentLoop {
             HookOutcome::Proceed => {}
         }
         outcome
-    }
-
-    fn build_messages(&self, history: &[ChatMessage]) -> Vec<ChatMessage> {
-        let mut out = Vec::with_capacity(history.len() + 2);
-        if let Some(sp) = &self.system_prompt {
-            out.push(ChatMessage::system(sp.clone()));
-        }
-        // §11 / M7 B3: append the enabled-skill summaries as their own system turn,
-        // after the host's prompt so they read as standing context. The short read
-        // lock is dropped at the end of the statement, before any `await` (there are
-        // none here) and before `history` is cloned.
-        if let Some(section) = self
-            .skills
-            .as_ref()
-            .and_then(|reg| reg.read().ok().and_then(|g| g.prompt_section()))
-        {
-            out.push(ChatMessage::system(section));
-        }
-        out.extend(history.iter().cloned());
-        out
     }
 }
 
