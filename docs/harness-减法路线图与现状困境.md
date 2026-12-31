@@ -157,8 +157,38 @@ CI 命令（fmt/check/test） unprompted」，且仍受 §5.2 沙箱约束、可
 1. **无回归**：verify.run 上默认面未破聊天主 loop / 工具面 / 沙箱链——转正安全。
 2. **小噪声**：agent 会去探 l1/l2（花 2 次 tool call）才得知未配置。可选改进：无配置的 rung 在 schema
   `enum` 里就不暴露（但需运行时构 schema，当前 schema 静态）——低优先，不阻塞。
-3. **下一个真战场**（本轮未覆盖）：一次经 `agent.spawn` 自主派生子 agent、且子 agent 在循环里改代码
-   调 verify.run 自验的**完整集成场景**——才能压测编排工具面 + 默认危险面的联动。
+3. **下一个真战场**：一次经 `agent.spawn` 自主派生子 agent、且子 agent 在循环里改代码
+   调 verify.run 自验的**完整集成场景**——压测编排工具面 + 默认危险面的联动。**本会话已打，见 §8.1。**
+
+### 8.1 agent.spawn → 子 agent verify.run 自验（2026-12-31 · 完整集成战场）
+
+承 §8 item 3，跑第二次真模型（DeepSeek-V4-Flash）压测多 agent 联动。**变量**：
+`--workspace` 锁自包含 scratch（坏格式 `src/main.rs`），**不注入 `--set tools`**（verify.run 靠转正默认
+出现在子 agent 面上），L0 = `rustfmt --check src/main.rs`，`max_steps_per_turn=8`、timeout 240s、bwrap。
+prompt **强制主 agent 只派单不碰文件**（禁其调 fs.write/verify.run），把改代码+自验下沉给子 agent。
+脚本：`.demo-real/spawn_selfverify.sh`。
+
+**硬数据**（非 agent 自述，两 session 交叉归因）：exit=0、wall=25s、**tokens 26,588 in / 3,860 out = 30,448**（低于 40–70K 预估下沿）。
+
+| session | 角色 | agent.spawn | fs.read | fs.write | verify.run |
+|---|---|---|---|---|---|
+| 父（编排） | 派单/汇总 | **2（=1 次调用）** | 0 | **0** | 0 |
+| 子（干活） | 改码/自验 | 0 | 2 | **2（=1 次）** | **2（=1 次）** |
+
+**逐帧核实**：
+- **主 agent 守纪律**：父 session 只有 `agent.spawn`，0 次 fs.write/verify.run → 代码不可能是它改的，
+  委托真实发生（非表面话术）。
+- **子 agent 走完整链**：`fs.read → fs.write（仅修格式）→ verify.run l0`，子 session 事件里
+  `verify.run level l0 => PASSED (1 passed, 0 failed, 0 skipped)`。
+- **独立复核**：沙箱外 `rustfmt --check` = **CLEAN** → 代码真被格式化，坐实子 agent 的 PASSED 非幻觉。
+  （`grep` 命中的 `FAIL`×6 经核为任务指令文本「PASS 还是 FAIL」的字符串噪声，非真实红灯。）
+- **§5 有界敞口在 multi-agent 路径 live 复验**：子 agent 直接跑门禁、**无任何审批弹窗**，实际 argv 仍
+  来自操作员 `[gate]`（模型只传 `level`）；复用同一 loop_engine + 共享 registry + 同一沙箱（subagent.rs 实测）。
+- **不变量守住**：0 新 event kind / 0 新 RPC / 0 DDL（agent.spawn+subagent 事件 M8-A 已有，verify.run 默认面 d6d6a78 已发），SCHEMA_VERSION 仍 14。
+- **诚实旁注**：主 agent 最终回复主动声明「这是基于子 agent 自述、我未独立复核」，未冒领独立验证。
+
+**结论**：`agent.spawn 自主派生 → 子 agent 循环内 verify.run 自验` 的完整集成场景端到端成立，
+转正的默认危险面在多 agent 路径同样有效且安全边界不劣化。
 
 ---
 
