@@ -26,13 +26,15 @@
 
 ## 2. 现状困境（核心——把问题讲透，不粉饰）
 
-### 困境一：「建而未验」的惯性仍在，使用驱动还停在口号
-既有的方向决策是「从能力驱动转向使用驱动」，验收点定为**「第一个 agent 端到端跑通 +
-至少暴露一轮 API 设计反馈」**。M8-A 把编排接进了工具面（agent.spawn / task.create /
-task.transit、SubAgentPhaseRunner 替代 EchoRunner）——**这是「能力」，不是「用」**。
-「代码仓库周报 agent」作为验证靶子，尚无「端到端跑通并产出 API 反馈清单」的可交付证据。
-> 症结：决策是使用驱动，但近期日常产出仍滑回能力/开关层。那个验收点没达到之前，
-> 「转向前」的所有判断都只是意图，不是事实。
+### 困境一：「建而未验」的惯性**部分已破**，但新态仍需逐次上战场
+既有的方向决策是「从能力驱动转向使用驱动」。需如实更正本稿早前的一次过度断言：
+**workflow / 编排路径的端到端其实已经在 M8-A/M8-B 真跑过**（`workflow run --live examples/weekly-report.toml`
+四子 agent 全 Completed；tech-health 靶还揪出并修好了「DAG 零容错」缺陷），且那一轮就暴露并
+修复了三个真缺口（子 agent 错误透传、step 预算可配、阶段间 pipeline relay）——**使用驱动不是空口号，
+已经开过第一枪**。
+> 但仍成立的症结：每次**新的默认态**（如本轮把 `verify.run` 转正上默认面）若不重新上战场跑一次，
+> 就仍是「改而未验」。这类「转正/默认变更」必须配一次真模型实战（见 §8），否则里程碑会退化成
+> 「凭代码自信」。**本会话已按此补齐 verify.run 默认面的实战。**
 
 ### 困境二：认知层这条线，已经被你自己证伪，却还在追加投入
 「认知层四证伪定律」已四次同证：隔离环境测出的收益会被自适应 agent 抵消，harness 给的是
@@ -86,8 +88,13 @@ replay + checkpoint + telemetry。每一块单独都够一个团队。没有第�
 3. 产出一份**API 设计反馈清单**：哪些 runtime API 反直觉、哪些编排抽象不够用、哪些缺口真挡路；
 4. 逐帧核实结论（对事件流/代码，不信 agent 自述）。
 
-> 这份反馈清单是决定「下一步回不回能力驱动补 M8、还是继续迭代 agent」的**唯一有效证据**。
-> 在此之前，任何新「建」都默认推迟。
+这份反馈清单是决定「下一步回不回能力驱动补 M8、还是继续迭代 agent」的**唯一有效证据**。
+在此之前，任何新「建」都默认推迟。
+
+> **进度更正（2026-12-31）**：判据①③对 workflow/编排路径已由 M8-A/M8-B 满足（见困境一），本会话
+> 又对「verify.run 转正默认面」这一**新态**补了一次真模型实战（见 §8）。尚未覆盖的是：一次经由
+> ToolRegistry 编排工具面（agent.spawn）自主派生、且子 agent 在循环里调 verify.run 改代码自验的
+> **完整集成场景**——这是下一个值得上的战场，而非再跑一遍已消毒的 weekly-report 脚本。
 
 ## 5. 被本轮改动激活的一笔债（不该赖账）
 
@@ -125,6 +132,33 @@ CI 命令（fmt/check/test） unprompted」，且仍受 §5.2 沙箱约束、可
 3. **裁决落地**：把 §3 三档表在 `docs/harness-rust-architecture.md` §7/§36 打上 deferred/frozen 标记，让账实一致。
 4. **微修**：补 `m7-complete` tag 或纠正 README；两份未跟踪差距/插件文档标注「非里程碑、不落地」。
 5. **停手项**（明确不做）：新认知开关、sdk/desktop 扩展、企业 gap 续做——除非触发 §6 条件。
+
+## 8. 主线实战记录（2026-12-31 · verify.run 转正默认面）
+
+承「每次新默认态必须上战场」的原则，本会话跑了一次真实模型（DeepSeek-V4-Flash）
+验证转正默认面。**变量**：`--workspace` 锁到一个自包含 scratch（故意写坏格式的 `src/main.rs`），
+**不注入任何 `--set tools`**（即纯靠 config 默认），L0 门禁命令配为 `rustfmt --check src/main.rs`，
+`max_steps_per_turn=8`，sandbox backend=bwrap，prompt 中性（不告诉模型有没有验证工具）。
+脚本：`.demo-real/verify_default.sh`。
+
+**硬数据**（非 agent 自述）：exit=0、wall=12s、**tokens 16,180 in / 1,358 out = 17,538**（在 15–40K 预估区间）。
+事件层 tool 调用：**fs.read×1、fs.write×1、verify.run×3**。
+
+**逐帧核实**：
+- 模型**自主调了 verify.run×3**（未提示其存在）→ 转正默认面开箱即用成立（`tools list` 也已核实
+  默认 `verify.run enabled=yes dangerous=yes sandbox=yes`）。
+- verify.run l0 → **PASSED**；**沙箱外独立复核 `rustfmt --check` = CLEAN** → PASS 非幻觉，fs.write 真改了。
+- **§5 接受敞口决定 live 验证**：模型试了 l1/l2，但只有操作员配的 l0 真跑，l1/l2 得到诚实的
+  「configured: l0、没有实际运行任何东西」回复——**模型无法借 verify.run 注入任意命令**；全程
+  无审批弹窗、跑在 bwrap 里。残余风险与 §5 描述一致。
+- agent **如实标注了未验证边界**（类型/测试级未配置故未验），没假称通过。
+
+**本轮暴露的 API / 产品反馈清单**：
+1. **无回归**：verify.run 上默认面未破聊天主 loop / 工具面 / 沙箱链——转正安全。
+2. **小噪声**：agent 会去探 l1/l2（花 2 次 tool call）才得知未配置。可选改进：无配置的 rung 在 schema
+  `enum` 里就不暴露（但需运行时构 schema，当前 schema 静态）——低优先，不阻塞。
+3. **下一个真战场**（本轮未覆盖）：一次经 `agent.spawn` 自主派生子 agent、且子 agent 在循环里改代码
+   调 verify.run 自验的**完整集成场景**——才能压测编排工具面 + 默认危险面的联动。
 
 ---
 
