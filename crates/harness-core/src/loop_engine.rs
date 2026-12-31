@@ -2858,6 +2858,69 @@ mod tests {
         assert_eq!(out.steps, 1);
     }
 
+    /// A model that obeys the planning step but then answers the acting step with
+    /// an empty message. This is the exact shape DeepSeek produced for a synthesis
+    /// sub-agent in the planner A/B: it wrote the plan, then considered itself done
+    /// and returned nothing on the follow-up. It proves the loop's output contract
+    /// is *faithful*, not fragile — an empty answer stays empty and is never
+    /// silently back-filled with the plan text (which would masquerade a plan as a
+    /// deliverable and corrupt any downstream quality metric).
+    struct BlanksAfterPlanning;
+    #[async_trait]
+    impl LlmAdapter for BlanksAfterPlanning {
+        fn name(&self) -> &'static str {
+            "blanks-after-planning"
+        }
+        async fn chat_stream(
+            &self,
+            req: ChatRequest,
+        ) -> Result<crate::llm::ChunkStream<'static>, LlmError> {
+            let last = req
+                .messages
+                .last()
+                .map(|m| m.content.as_text().unwrap_or_default().to_string())
+                .unwrap_or_default();
+            let chunks = if last.contains("[planning step]") {
+                vec![
+                    ChatChunk::TextDelta("PLAN: synthesize the upstream reports".into()),
+                    ChatChunk::Done,
+                ]
+            } else {
+                // Acting step: no text, no tool call — a blank completion.
+                vec![ChatChunk::Done]
+            };
+            Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_acting_step_after_a_plan_does_not_fabricate_output() {
+        let session = session().await;
+        let llm = Arc::new(BlanksAfterPlanning);
+        let cfg = LlmConfig {
+            max_steps_per_turn: 4,
+            planner_enabled: true,
+            ..LlmConfig::default()
+        };
+        let loop_engine = AgentLoop::new(llm.clone(), Arc::new(FixedTools), &cfg);
+        let out = loop_engine.run_turn(&session, "compose").await.unwrap();
+        // The turn completes honestly with an empty deliverable: the plan is kept
+        // on the log (reachable via the session), but it is NOT laundered into
+        // final_text. Downstream aggregation must see "completed, no output".
+        assert_eq!(out.status, TurnStatus::Completed);
+        assert!(
+            out.final_text.is_empty(),
+            "a blank acting step must not fabricate a final answer, got: {:?}",
+            out.final_text
+        );
+        // The plan itself is preserved in the event log so the run stays auditable.
+        assert!(out.events.iter().any(|e| matches!(
+            &e.payload,
+            EventPayload::AssistantMessage(p)
+                if p.content.as_text().map(|t| t.contains("PLAN:")).unwrap_or(false)
+        )));
+    }
+
     /// The nth event of one kind, by wire name (§17.2).
     fn event_at<'a>(ev: &'a [SessionEvent], kind: &str, n: usize) -> &'a SessionEvent {
         ev.iter()

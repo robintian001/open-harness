@@ -1075,3 +1075,73 @@ async fn clean_run_reports_no_failed_units() {
     );
     assert_eq!(report.outputs["collect/u1"], "collect::u1-output");
 }
+
+/// A runner that *succeeds* on every unit yet returns a blank/whitespace string
+/// for units in `blanking` (and `"   "` for a unit named `ws`). This is the shape
+/// of a sub-agent that completes but produces no text — a plan-then-blank
+/// synthesis step — which is a silent blank deliverable, not a data error.
+struct BlankRunner {
+    blanking: Vec<&'static str>,
+}
+
+#[async_trait]
+impl PhaseRunner for BlankRunner {
+    async fn run_unit(&self, _phase: &str, _unit: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    async fn run_unit_with_context(
+        &self,
+        phase: &str,
+        unit: &str,
+        _ctx: &UnitContext<'_>,
+    ) -> std::result::Result<String, String> {
+        if self.blanking.contains(&unit) {
+            Ok(String::new())
+        } else if unit == "ws" {
+            Ok("   ".to_string())
+        } else {
+            Ok(format!("{phase}::{unit}-output"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn completed_but_blank_unit_is_reported_as_empty_not_failed() {
+    let sess = session().await;
+    let mut spec = WorkflowSpec::new();
+    spec.phase(Phase::new("analyze", PhaseKind::Pipeline).with_units(["ok", "blank", "ws"]));
+    spec.phase(Phase::new("compose", PhaseKind::Pipeline).with_units(["c1"]));
+    spec.edge("analyze", "compose");
+    let wf = Workflow::new(WorkflowId::new(), spec);
+
+    let report = wf
+        .run_and_collect_report(
+            &sess,
+            Arc::new(BlankRunner {
+                blanking: vec!["blank"],
+            }),
+        )
+        .await
+        .expect("a blank unit must not abort the run");
+
+    // Nothing errored: a blank is a success in name, so it is NOT a failed_unit.
+    assert!(
+        report.failed_units.is_empty(),
+        "no unit returned Err: {:?}",
+        report.failed_units
+    );
+    // ...but both the empty and the whitespace-only output are surfaced (trim),
+    // in BTreeMap key order, so a silent blank is never counted as a delivery.
+    assert_eq!(
+        report.empty_units,
+        vec!["analyze/blank".to_string(), "analyze/ws".into()]
+    );
+    // The real-output sibling is not flagged.
+    assert_eq!(report.outputs["analyze/ok"], "analyze::ok-output");
+    assert!(!report.empty_units.iter().any(|k| k == "analyze/ok"));
+    // The whole DAG still completed cleanly (a blank is not a control-flow break).
+    assert_eq!(
+        report.completed,
+        vec!["analyze".to_string(), "compose".into()]
+    );
+}

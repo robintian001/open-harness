@@ -369,11 +369,21 @@ fn mark_failed(failed: &SharedFailed, phase: &str, unit: &str) {
 /// means the whole DAG succeeded cleanly. A non-empty `failed_units` with a
 /// returned `Ok` is the point of M8-C tolerance: the run finished, but not every
 /// leaf produced real content.
+///
+/// `empty_units` is a distinct signal from `failed_units`: it lists keys whose
+/// runner *succeeded* (`Ok`) but handed back an empty/whitespace-only string, so
+/// the unit is `Completed` yet delivered nothing. This is a real failure mode of
+/// cognitive-layer switches — e.g. a sub-agent that emits a plan then blanks on
+/// the acting step comes back `Ok("")` rather than an error — and counting it as
+/// an ordinary success silently corrupts any downstream quality metric. Surfacing
+/// it here makes a "silent blank deliverable" visible without the loop having to
+/// fabricate content to fill the gap (the honest contract keeps `final_text` empty).
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub completed: Vec<String>,
     pub outputs: BTreeMap<String, String>,
     pub failed_units: Vec<String>,
+    pub empty_units: Vec<String>,
 }
 
 /// Runs a [`WorkflowSpec`] against a session, emitting the phase lifecycle events.
@@ -430,10 +440,20 @@ impl Workflow {
         runner: Arc<dyn PhaseRunner>,
     ) -> Result<RunReport> {
         let (completed, outputs, failed_units) = self.run_graph(session, runner, None).await?;
+        // A unit can come back `Ok` yet empty (e.g. a plan-then-blank sub-agent):
+        // that is a silent blank deliverable, distinct from a data error. Flag it
+        // so the operator/metric sees it rather than counting it as a real output.
+        // Failed units are excluded — their value is already error text.
+        let empty_units: Vec<String> = outputs
+            .iter()
+            .filter(|(k, v)| !failed_units.contains(k) && v.trim().is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
         Ok(RunReport {
             completed,
             outputs,
             failed_units,
+            empty_units,
         })
     }
 

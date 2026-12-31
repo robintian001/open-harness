@@ -1145,6 +1145,18 @@ async fn workflow_cmd(sub: WorkflowCmd, cfg: &HarnessConfig) -> Result<()> {
             println!("    ! {k}");
         }
     }
+    // A unit can also come back Ok but empty (e.g. a plan-then-blank sub-agent).
+    // That is a silent blank deliverable — a success only in name — so flag it
+    // separately from real failures rather than letting it count as a delivery.
+    if !report.empty_units.is_empty() {
+        println!(
+            "  empty-output units (completed but produced nothing): {}",
+            report.empty_units.len()
+        );
+        for k in &report.empty_units {
+            println!("    ~ {k}");
+        }
+    }
     println!("  session id: {}", session.id());
     for ev in session.read_all().await? {
         if let harness_core::EventPayload::WorkflowPhase(p) = &ev.payload {
