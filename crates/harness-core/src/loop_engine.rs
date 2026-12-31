@@ -1383,6 +1383,15 @@ impl AgentLoop {
                 if plan_watch && text.is_empty() && !final_step {
                     plan_watch = false;
                     plan_exec_pending = true;
+                    // The directive is transient (never enters history/events, so a
+                    // replay stays byte-identical), which would make this fire
+                    // invisible. Emit a structured log line under the turn span so an
+                    // operator can still confirm a plan→blank repush actually happened
+                    // without adding an event kind or a payload schema version.
+                    tracing::info!(
+                        step = %step_id,
+                        "planner blank-after-plan: issuing one-shot plan-execution repush"
+                    );
                     rec.emit(step_end(step_id, 0, StepStatus::Completed))
                         .await?;
                     history = session.derive_history().await?;

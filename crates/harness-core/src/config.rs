@@ -1310,18 +1310,15 @@ impl HarnessConfig {
             }
         }
         if let Ok(v) = std::env::var("HARNESS_ENABLE_BASH") {
-            let on = matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            );
-            match cfg.tools.iter_mut().find(|t| t.name == "bash") {
-                Some(t) => t.enabled = on,
-                None => {
-                    let mut t = ToolConfig::new("bash", on);
-                    t.max_concurrency = DEFAULT_TOOL_CONCURRENCY;
-                    cfg.tools.push(t);
-                }
-            }
+            apply_enable_flag(&mut cfg.tools, "bash", Some(v.as_str()));
+        }
+        // §8.3: `verify.run` is a first-class opt-in tool like `bash`, not a
+        // default. Its name carries a dot, so the `HARNESS_TOOLS__...` figment
+        // path cannot address its array entry (like `bash`, whose dotted-free
+        // name still only reaches it through this legacy hook); a dedicated env
+        // name is the honest one-switch path (§21).
+        if let Ok(v) = std::env::var("HARNESS_ENABLE_VERIFY") {
+            apply_enable_flag(&mut cfg.tools, "verify.run", Some(v.as_str()));
         }
         if let Ok(v) = std::env::var("HARNESS_TOOL_CONCURRENCY") {
             match v.trim().parse::<usize>() {
@@ -1374,6 +1371,27 @@ impl HarnessConfig {
     /// (§23 `capability`).
     pub fn tool(&self, name: &str) -> Option<&ToolConfig> {
         self.tools.iter().find(|t| t.name == name)
+    }
+}
+
+/// Toggle one tool's entry by name from a legacy `HARNESS_ENABLE_*` value:
+/// present-and-truthy enables, present-and-falsy disables, absent is a no-op; a
+/// tool with no existing entry gains one only when the flag is set. Kept as a
+/// pure function (no env read) so both the legacy-env hook and a unit test drive
+/// the same branch table. Truthy spelling matches the enum `parse` convention.
+fn apply_enable_flag(tools: &mut Vec<ToolConfig>, name: &str, raw: Option<&str>) {
+    let Some(v) = raw else { return };
+    let on = matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    );
+    match tools.iter_mut().find(|t| t.name == name) {
+        Some(t) => t.enabled = on,
+        None => {
+            let mut t = ToolConfig::new(name, on);
+            t.max_concurrency = DEFAULT_TOOL_CONCURRENCY;
+            tools.push(t);
+        }
     }
 }
 
@@ -1558,6 +1576,28 @@ mod tests {
         assert!(cfg.tool("bash").is_some_and(|t| !t.enabled));
         // §8.3 self-verification ships configured but off, like the shell.
         assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
+    }
+
+    /// The one-switch legacy toggle, driven through the same pure helper the
+    /// `HARNESS_ENABLE_*` env hook uses, so no process env is mutated (parallel
+    /// safe). Truthy enables an existing entry, falsy disables it, a name with no
+    /// entry is appended only when the flag is set, and absent is a no-op.
+    #[test]
+    fn enable_flag_toggles_a_tool_entry_by_name() {
+        let mut cfg = HarnessConfig::default();
+        assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
+        apply_enable_flag(&mut cfg.tools, "verify.run", Some("1"));
+        assert!(cfg.tool("verify.run").is_some_and(|t| t.enabled));
+        apply_enable_flag(&mut cfg.tools, "verify.run", Some("off"));
+        assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
+        // Absent flag is a no-op: still present, still off.
+        apply_enable_flag(&mut cfg.tools, "verify.run", None);
+        assert!(cfg.tool("verify.run").is_some_and(|t| !t.enabled));
+        // A tool with no default entry is appended only when the flag is truthy.
+        let n = cfg.tools.len();
+        apply_enable_flag(&mut cfg.tools, "mystery.tool", Some("true"));
+        assert_eq!(cfg.tools.len(), n + 1);
+        assert!(cfg.tool("mystery.tool").is_some_and(|t| t.enabled));
     }
 
     #[test]
