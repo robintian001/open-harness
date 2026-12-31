@@ -181,6 +181,38 @@ compaction、in-loop planner、tool-result prune）。**若以「净省 token」
 
 **净结论**：清账后不是「四个开关都白做」，而是「三个真增益（收口/容错+可见/prune 撑窗口）+ 一个条件性候选（planner 待解根因后长程转正）+ 一个确认为负（编排短任务 planner）」。真正没兑现的只是「省 token」这一个维度，而它本就不该当纲。
 
+### 7.2 §7.1 两条后续动作的实现与真实模型 A/B（本轮新证据）
+
+承 §7.1 里「先解 §4 抢作答位根因」与 §8.3「自我验证前置」两条待办，已各自落地为默认 off 的改动并跑真实模型 A/B（DeepSeek-V4-Flash，背靠背、隔离 store、唯一变量）。
+
+**A（planner 抢作答位根因）** — 靶 `examples/tech-health.toml`，唯一变量 `planner_enabled`：
+
+| | off（基线） | on（planner） |
+|---|---|---|
+| compose 终稿 | 787 字 | **633 字（不再是旧账 §4 的 0 字空）** |
+| empty units | 无 | 无 |
+| tokens | 378,480 | 406,662（+7.4%） |
+
+- **诚实边界（关键）**：这一跑 on 臂 compose **本就没走空**，`PLAN_EXECUTION_DIRECTIVE` 二次催**未被触发**（directive 按设计只进 transient request、不进事件，全库 grep 命中 0 即印证）。旧账 §4 的「0 字」很可能是模型非确定性。→ 二次催机制的**确定性证据只来自单元测试**（mock 的 plan→blank 确定命中、至多 1 次、不回填）；真实模型此跑只证明「planner on 端到端无空交付、无回归、token 便宜到可控」，**不能声称当场救回了空稿**。
+
+**B（自我验证前置 `verify.run`）** — 自包含 scratch 单文件工程（`rustfmt --check` 当 L0 门），唯一变量 `verify.run` 注册：
+
+| | off | on |
+|---|---|---|
+| 工具面 | fs.* | + `verify.run` |
+| 实调 verify.run | 0 | **2 次，经 bwrap 真跑 `rustfmt --check`** |
+| agent 结论 | 「我并未真正验证，PASS 需 rustfmt 确认」 | 「verify.run l0 => **PASS**；l1/l2 未配置、逻辑未经编译验证」 |
+| tokens | 11,928 | 21,802（+~10K） |
+
+- 独立复核：agent 格式化后的 `main.rs` 再跑 `rustfmt --check` 返回 CLEAN（自述与事实相符，非假 PASS）。
+- **质量赢面（非 token）**：把「声称完成但未验证」翻成「交付前真跑门禁 + 如实回报 + 正确标注未验证边界」；代价 +~10K token。§8.3 目标兑现。
+
+**实现时暴露并补齐的两个真实缺口**：
+1. **开启途径**：`tools` 是 `Vec<ToolConfig>` 且 `verify.run` 名含点，`--set tools.verify.run.enabled` / env 嵌套路径都无法命中数组项（`set_dotted` 只建对象）。→ 抽纯函数 `apply_enable_flag`，在 legacy-env 钩子加 `HARNESS_ENABLE_VERIFY`（镜像 `HARNESS_ENABLE_BASH`）。
+2. **repush 可观测**：transient directive 不进任何事件，运行态无法证明二次催是否真触发。→ repush 触发点加 `tracing::info!`（保 replay 逐字节不变，0 载荷版本改动）。
+
+**现状**：两改动均默认 off，不影响 Basic/off 路径；单测 core 272 / tools 103 全绿，clippy --workspace 净，SCHEMA_VERSION 仍 14、0 新 kind/RPC/DDL。**是否把 planner 从「候选」升级为「长程推荐可开」、把 verify.run 从「默认 off」升级为「推荐开」尚未定**——质量收益已明，转正范围待定。
+
 ---
 
 ## 8. 战略转向：从「加能力」到「加触发器」
